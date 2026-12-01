@@ -65,8 +65,8 @@ jobs:
             artifact: target/release/hacienda
 
           # --- WASM --------------------------------------------------------
-          # `--profile wasm-release` is required by Cargo.toml's
-          # [profile.wasm-release] (fat LTO, scoped to hacienda-wasm only).
+          # wasm-pack adds `--release` itself, so Cargo rejects a second
+          # `--profile` argument. Set fat LTO only for this command instead.
           # wasm-pack expects to run from the crate directory; passing the
           # path from the workspace root makes it read the root manifest,
           # which has [workspace] but no [package].
@@ -74,7 +74,7 @@ jobs:
             runner: ubuntu-24.04
             targets: wasm32-unknown-unknown
             workdir: crates/hacienda-wasm
-            cmd: wasm-pack build --target web --no-default-features --profile wasm-release
+            cmd: CARGO_PROFILE_RELEASE_LTO=fat wasm-pack build --target web --no-default-features --release
             artifact: crates/hacienda-wasm/pkg/**
 
           # --- Language bindings (alef) ------------------------------------
