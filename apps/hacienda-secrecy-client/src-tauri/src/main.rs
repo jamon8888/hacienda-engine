@@ -200,9 +200,9 @@ const ONNXRUNTIME_RESOURCE_TARGET: &str = "windows-x86_64";
 const ONNXRUNTIME_RESOURCE_TARGET: &str = "windows-aarch64";
 
 #[cfg(target_os = "macos")]
-const ONNXRUNTIME_LIBRARY_FILE: &str = "libonnxruntime.1.23.2.dylib";
+const ONNXRUNTIME_LIBRARY_FILE: &str = "libonnxruntime.dylib";
 #[cfg(target_os = "linux")]
-const ONNXRUNTIME_LIBRARY_FILE: &str = "libonnxruntime.so.1.23.2";
+const ONNXRUNTIME_LIBRARY_FILE: &str = "libonnxruntime.so";
 #[cfg(target_os = "windows")]
 const ONNXRUNTIME_LIBRARY_FILE: &str = "onnxruntime.dll";
 const LOCAL_EMBEDDING_COLLECTION: &str = "documents-multilingual-v1";
@@ -3981,18 +3981,21 @@ async fn team_viewer_audit(
         )
     )
 ))]
-fn configure_bundled_onnxruntime(app: &tauri::App) {
-    let library = app.path().resource_dir().ok().map(|resource_dir| {
-        resource_dir
-            .join("resources/onnxruntime")
-            .join(ONNXRUNTIME_RESOURCE_TARGET)
-            .join("lib")
-            .join(ONNXRUNTIME_LIBRARY_FILE)
-    });
-    if let Some(library) = library.filter(|path| path.is_file()) {
-        // This runs during Tauri setup, before any local model is initialized.
-        env::set_var("ORT_DYLIB_PATH", library);
+fn configure_bundled_onnxruntime(app: &tauri::App) -> Result<(), String> {
+    let library = app
+        .path()
+        .resource_dir()
+        .map_err(|_| "Bundled ONNX Runtime resource directory is unavailable")?
+        .join("resources/onnxruntime")
+        .join(ONNXRUNTIME_RESOURCE_TARGET)
+        .join("lib")
+        .join(ONNXRUNTIME_LIBRARY_FILE);
+    if !library.is_file() {
+        return Err("Bundled ONNX Runtime library is unavailable".into());
     }
+    // This runs during Tauri setup, before any local model is initialized.
+    env::set_var("ORT_DYLIB_PATH", library);
+    Ok(())
 }
 
 #[cfg(all(
@@ -4012,13 +4015,15 @@ fn configure_bundled_onnxruntime(app: &tauri::App) {
         )
     ))
 ))]
-fn configure_bundled_onnxruntime(_app: &tauri::App) {}
+fn configure_bundled_onnxruntime(_app: &tauri::App) -> Result<(), String> {
+    Err("Bundled ONNX Runtime is unsupported on this platform".into())
+}
 
 #[cfg(not(test))]
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            configure_bundled_onnxruntime(app);
+            configure_bundled_onnxruntime(app)?;
             configure_bundled_tessdata(app)?;
             let app_data_dir = app
                 .path()
