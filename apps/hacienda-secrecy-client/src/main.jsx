@@ -412,7 +412,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           </button>
           <button type="button" onClick={() => void pickDossier()} disabled={busy}>Choisir un dossier</button>
           <button type="button" onClick={() => void pick()} disabled={busy}>{busy ? "Traitement…" : "Choisir un fichier"}</button>
-          <button type="button" onClick={() => void save()} disabled={busy || !embeddingReady || !projection || projection.review_required || !editor}>Enregistrer une version</button>
+          <button type="button" onClick={() => void save()} disabled={busy || !projection || projection.review_required || !editor}>Enregistrer une version</button>
           <button type="button" onClick={() => void openOriginal()} disabled={busy || !projection}>Viewer natif</button>
         </div>
       </div>
