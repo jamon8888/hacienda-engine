@@ -3982,16 +3982,21 @@ async fn team_viewer_audit(
     )
 ))]
 fn configure_bundled_onnxruntime(app: &tauri::App) -> Result<(), String> {
-    let library = app
-        .path()
-        .resource_dir()
-        .map_err(|_| "Bundled ONNX Runtime resource directory is unavailable")?
+    let resource_dir = app.path().resource_dir().map_err(|error| {
+        format!(
+            "Could not resolve the application resource directory for bundled ONNX Runtime: {error}. Reinstall the desktop application or run it from a supported Tauri bundle."
+        )
+    })?;
+    let library = resource_dir
         .join("resources/onnxruntime")
         .join(ONNXRUNTIME_RESOURCE_TARGET)
         .join("lib")
         .join(ONNXRUNTIME_LIBRARY_FILE);
     if !library.is_file() {
-        return Err("Bundled ONNX Runtime library is unavailable".into());
+        return Err(format!(
+            "Bundled ONNX Runtime library is missing or unreadable at {}. Reinstall the application with its platform ONNX Runtime resource, or rebuild the bundle for this platform.",
+            library.display()
+        ));
     }
     // This runs during Tauri setup, before any local model is initialized.
     env::set_var("ORT_DYLIB_PATH", library);
@@ -4016,7 +4021,11 @@ fn configure_bundled_onnxruntime(app: &tauri::App) -> Result<(), String> {
     ))
 ))]
 fn configure_bundled_onnxruntime(_app: &tauri::App) -> Result<(), String> {
-    Err("Bundled ONNX Runtime is unsupported on this platform".into())
+    Err(format!(
+        "Bundled ONNX Runtime is unsupported on {}-{}. Install a build targeting a supported desktop platform (macOS, Linux, or Windows on x86_64 or aarch64).",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ))
 }
 
 #[cfg(not(test))]
