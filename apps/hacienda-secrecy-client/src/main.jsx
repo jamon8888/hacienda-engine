@@ -217,6 +217,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [status, setStatus] = useState("");
   const dossierSelectionRef = useRef(0);
   const [editorRevision, setEditorRevision] = useState(0);
+  const cancelDossierBatch = useRef(false);
+  const [dossierProgress, setDossierProgress] = useState(null);
   const editor = useEditor({
     extensions: [StarterKit.configure({ history: true }), SensitiveMark],
     content: { type: "doc", content: [{ type: "paragraph" }] },
@@ -511,13 +513,21 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       return;
     }
     setBusy(true);
+    cancelDossierBatch.current = false;
+    setDossierProgress(null);
     setStatus("Traitement Hacienda du dossier…");
     let ready = 0;
     let needsReview = 0;
     let failed = 0;
     let uncertain = 0;
     let capacityBlocked = 0;
+    let stopped = false;
     for (const [index, entry] of entries.entries()) {
+      if (cancelDossierBatch.current) {
+        stopped = true;
+        break;
+      }
+      setDossierProgress({ current: index + 1, total: entries.length });
       setStatus(
         `Pipeline Hacienda locale · ${index + 1}/${entries.length} · ${entry.relative_path}`,
       );
@@ -588,10 +598,15 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         );
       }
     }
-    setStatus(
-      `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertain ? ` dont ${uncertain} résultat(s) incertain(s) à vérifier avant toute relance` : ""}${capacityBlocked ? `. ${capacityBlocked} fichier(s) non traité(s) : dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.` : ". Recherche RAG facultative."}`,
-    );
+    stopped = stopped ||
+      (!capacityBlocked &&
+        cancelDossierBatch.current &&
+        ready + needsReview + failed < entries.length);
+    setStatus(stopped
+      ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Le fichier actif est terminé; les autres restent à traiter.`
+      : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertain ? ` dont ${uncertain} résultat(s) incertain(s) à vérifier avant toute relance` : ""}${capacityBlocked ? `. ${capacityBlocked} fichier(s) non traité(s) : dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.` : ". Recherche RAG facultative."}`);
     await refreshSavedDocuments();
+    setDossierProgress(null);
     setBusy(false);
   }
 
@@ -935,6 +950,22 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
               {inventory.entries.length} entrée(s) · le scan est distinct du
               traitement. Les fichiers sont ensuite traités séquentiellement.
             </span>
+            {dossierProgress && (
+              <span role="status" aria-live="polite">
+                Progression du lot : {dossierProgress.current}/
+                {dossierProgress.total}
+              </span>
+            )}
+            {busy && dossierProgress && (
+              <button
+                type="button"
+                onClick={() => {
+                  cancelDossierBatch.current = true;
+                }}
+              >
+                Arrêter après le fichier actif
+              </button>
+            )}
             {inventory.complete &&
               inventory.entries.some(
                 (entry) =>

@@ -1056,9 +1056,16 @@ mod tests {
         fs::create_dir_all(&root).expect("create synthetic dossier");
         let source = root.join("brief.txt");
         fs::write(&source, b"first version").expect("create synthetic file");
+        fs::write(root.join("notes.md"), b"second file").expect("create second file");
 
         let (inventory, indexed) = scan(&root).expect("scan synthetic dossier");
-        let entry_ref = inventory.entries[0].reference.clone();
+        let entry_ref = inventory
+            .entries
+            .iter()
+            .find(|entry| entry.relative_path == "brief.txt")
+            .expect("active entry")
+            .reference
+            .clone();
         let dossier_ref = inventory.dossier_ref.clone();
         let state = LocalDossierState::default();
         state.replace(indexed).expect("store inventory");
@@ -1086,11 +1093,19 @@ mod tests {
             .expect("set in-progress state");
         let (interrupted, _) = restore(state.snapshot().expect("snapshot in-progress dossier"))
             .expect("restore interrupted dossier");
-        assert_eq!(interrupted.entries[0].status, "failed");
-        assert_eq!(
-            interrupted.entries[0].reason.as_deref(),
-            Some("outcome_uncertain")
-        );
+        let active = interrupted
+            .entries
+            .iter()
+            .find(|entry| entry.reference == changed_ref)
+            .expect("active entry");
+        let unprocessed = interrupted
+            .entries
+            .iter()
+            .find(|entry| entry.relative_path == "notes.md")
+            .expect("unprocessed entry");
+        assert_eq!(active.status, "failed");
+        assert_eq!(active.reason.as_deref(), Some("outcome_uncertain"));
+        assert_eq!(unprocessed.status, "discovered");
 
         drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
