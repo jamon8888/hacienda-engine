@@ -22,6 +22,23 @@ test("local dossier folder navigation returns only direct children", () => {
   assert.deepEqual(listDossierFolder(entries, "a").map(({ relative_path }) => relative_path), ["a/one.md", "a/nested"]);
 });
 
+test("local dossier folder navigation normalizes Windows separators", async () => {
+  const inventory = {
+    dossier_ref: "dossier_opaque",
+    complete: true,
+    entries: [
+      { reference: "entry_dir", relative_path: "a\\nested", kind: "directory", status: "discovered", reason: null },
+      { reference: "entry_file", relative_path: "a\\nested\\brief.pdf", kind: "file", status: "ready", reason: null },
+    ],
+  };
+  const bridge = createRendererBridge(async () => inventory);
+  const restored = await bridge.pickLocalDossier();
+  assert.deepEqual(
+    listDossierFolder(restored.entries, "a/nested").map(({ relative_path }) => relative_path),
+    ["a/nested/brief.pdf"],
+  );
+});
+
 test("provider requests use the exact Tauri command and DTO wire shape", async () => {
   const calls = [];
   const bridge = createRendererBridge((...args) => {

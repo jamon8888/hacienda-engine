@@ -592,12 +592,11 @@ function WorkbookSearchPopover({
   }, [])
   React.useEffect(() => {
     if (!activeResult) return
+    if (appliedResultKeyRef.current === activeResultKey) return
     if (controller.activeSheetIndex !== activeResult.sheetIndex) {
-      appliedResultKeyRef.current = ""
       controller.setActiveSheetIndex(activeResult.sheetIndex)
       return
     }
-    if (appliedResultKeyRef.current === activeResultKey) return
     appliedResultKeyRef.current = activeResultKey
     controller.selectCell(activeResult.cell)
     const frame = window.requestAnimationFrame(() => {

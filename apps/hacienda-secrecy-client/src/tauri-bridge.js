@@ -255,7 +255,7 @@ function readLocalDossierInventory(response) {
     }
     return {
       reference: entry.reference,
-      relative_path: entry.relative_path,
+      relative_path: entry.relative_path.replace(/\\/g, "/"),
       kind: entry.kind,
       status: entry.status,
       reason: entry.reason,

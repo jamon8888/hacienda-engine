@@ -1,5 +1,4 @@
-const PDFIUM_VERSION = "2.15.0"
-const PDFIUM_WASM_URL = `https://cdn.jsdelivr.net/npm/@embedpdf/pdfium@${PDFIUM_VERSION}/dist/pdfium.wasm`
+export const PDFIUM_WASM_URL = "/pdfium.wasm"
 
 let sharedEnginePromise = null
 const pdfDocumentCache = new Map()
@@ -16,7 +15,8 @@ export function getPdfSourceUrl(src) {
 
 export function loadSharedPdfEngine() {
   sharedEnginePromise ??= import("@embedpdf/engines/pdfium-worker-engine").then(
-    ({ createPdfiumEngine }) => createPdfiumEngine(PDFIUM_WASM_URL, {})
+    ({ createPdfiumEngine }) =>
+      createPdfiumEngine(PDFIUM_WASM_URL, { fontFallback: null })
   )
 
   return sharedEnginePromise
