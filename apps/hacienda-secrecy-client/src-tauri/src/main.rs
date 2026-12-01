@@ -3005,8 +3005,25 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
         // Write to a temporary file and open it
         let temp_path =
             std::env::temp_dir().join(format!("hacienda-original-{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&temp_path, original_bytes.as_slice())
+        let mut temp_options = std::fs::OpenOptions::new();
+        temp_options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            temp_options.mode(0o600);
+        }
+        let temp_file = temp_options
+            .open(&temp_path)
             .map_err(|_| OriginalViewerError::OpenFailed)?;
+        let write_result = {
+            use std::io::Write as _;
+            let mut temp_file = temp_file;
+            temp_file.write_all(original_bytes.as_slice())
+        };
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(OriginalViewerError::OpenFailed);
+        }
 
         let open_result = self.opener.open(&temp_path);
 
