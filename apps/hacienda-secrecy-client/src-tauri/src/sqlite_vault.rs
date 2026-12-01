@@ -513,6 +513,8 @@ pub enum VaultError {
         /// Which value was rejected.
         field: &'static str,
     },
+    /// The persisted vault key check is not a 32-byte value.
+    KeyCheckInvalid,
 }
 
 impl fmt::Display for VaultError {
@@ -614,6 +616,7 @@ impl fmt::Display for VaultError {
             VaultError::InvalidUtf8 { field } => {
                 write!(f, "stored value for '{field}' is not valid UTF-8")
             }
+            VaultError::KeyCheckInvalid => write!(f, "stored vault key check is invalid"),
         }
     }
 }
@@ -678,13 +681,13 @@ impl SqliteVault {
     /// Create a **new** vault at `path`.
     ///
     /// This is the only function that creates schema. It refuses to run over
-    /// an existing, non-empty file, so an existing vault is never silently
-    /// re-created (and never silently replaced by an empty one).
+    /// any existing SQLite file with user objects, while allowing recovery of a
+    /// valid but schema-less file left by an interrupted first initialization.
     ///
     /// # Errors
     ///
     /// Returns [`VaultError::AlreadyInitialized`] when the path already holds
-    /// data, and [`VaultError::PragmaMismatch`] when the required SQLite
+    /// user objects, and [`VaultError::PragmaMismatch`] when the required SQLite
     /// settings cannot be applied.
     pub fn init(
         path: &Path,
@@ -695,9 +698,23 @@ impl SqliteVault {
         if path.exists() {
             let size = fs::metadata(path)?.len();
             if size > 0 {
-                return Err(VaultError::AlreadyInitialized {
-                    path: path.display().to_string(),
-                });
+                let existing = Connection::open_with_flags(
+                    path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                        | OpenFlags::SQLITE_OPEN_URI,
+                )?;
+                let user_objects: i64 = existing.query_row(
+                    "SELECT count(*) FROM sqlite_master
+                     WHERE name NOT LIKE 'sqlite_%'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if user_objects != 0 {
+                    return Err(VaultError::AlreadyInitialized {
+                        path: path.display().to_string(),
+                    });
+                }
             }
         }
 
@@ -1119,6 +1136,46 @@ impl SqliteVault {
 
         tx.rollback()?;
         Ok(bytes)
+    }
+
+    /// Return all version references in insertion order for vault key validation.
+    pub fn version_refs(&self) -> Result<Vec<String>, VaultError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT version_ref FROM versions ORDER BY id")?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Read the authenticated key check, creating its table for older vaults.
+    pub fn vault_key_check(&self) -> Result<Option<[u8; 32]>, VaultError> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vault_key_check (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 check_value BLOB NOT NULL CHECK (length(check_value) = 32)
+             ) STRICT;",
+        )?;
+        let stored: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT check_value FROM vault_key_check WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        stored
+            .map(|bytes| bytes.try_into().map_err(|_| VaultError::KeyCheckInvalid))
+            .transpose()
+    }
+
+    /// Establish the authenticated key check after existing originals were verified.
+    pub fn establish_vault_key_check(&self, proposed: &[u8; 32]) -> Result<[u8; 32], VaultError> {
+        self.conn.execute(
+            "INSERT INTO vault_key_check (id, check_value) VALUES (1, ?1)
+             ON CONFLICT(id) DO NOTHING",
+            [proposed.as_slice()],
+        )?;
+        self.vault_key_check()?.ok_or(VaultError::KeyCheckInvalid)
     }
 
     /// Read the token-only projection of a version.

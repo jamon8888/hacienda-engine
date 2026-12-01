@@ -215,7 +215,7 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
                 let supported = is_supported_document(&file_name);
                 let reference = uuid::Uuid::new_v4().to_string();
                 if supported {
-                    paths.insert(reference.clone(), relative_path);
+                    paths.insert(reference.clone(), relative_path.clone());
                 }
                 entries.push(entry(
                     &relative_path,

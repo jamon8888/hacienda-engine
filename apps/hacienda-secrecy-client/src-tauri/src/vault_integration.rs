@@ -15,6 +15,7 @@ use crate::sqlite_vault::{
     VersionRecord,
 };
 use hacienda_core::audit::{AuditEntry, AuditEntryInput, EntitySource, RedactionAction};
+use rusqlite::{Connection, OpenFlags};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{fmt, fs, io, path::Path, sync::Arc};
@@ -98,24 +99,73 @@ impl VaultIntegration {
             audit_config_hash: audit_config_hash.clone(),
         };
 
-        let vault = if db_exists {
-            SqliteVault::open_existing(&db_path, Some(&identity), limits)?
+        let recoverable_initialization = if db_exists && db_path.is_file() {
+            let connection = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            )
+            .map_err(crate::sqlite_vault::VaultError::from)?;
+            let user_objects: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(crate::sqlite_vault::VaultError::from)?;
+            user_objects == 0
         } else {
+            false
+        };
+
+        let vault = if !db_exists || recoverable_initialization {
+            // SQLite may leave a nonempty file if the process exits after switching
+            // to WAL but before the first schema transaction commits. Reinitialize
+            // only when SQLite can read the file and it contains no user objects.
             SqliteVault::init(&db_path, &identity, limits)?
+        } else {
+            SqliteVault::open_existing(&db_path, Some(&identity), limits)?
         };
         #[cfg(unix)]
         fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
             VaultIntegrationError::SqliteVault(crate::sqlite_vault::VaultError::Io(error))
         })?;
 
-        Ok(Self {
+        let integration = Self {
             vault,
             key_resolver: Arc::new(key_resolver),
             installation_id,
             vault_id,
             tenant,
             audit_config_hash,
-        })
+        };
+        integration.verify_vault_key()?;
+        Ok(integration)
+    }
+
+    fn verify_vault_key(&self) -> Result<(), VaultIntegrationError> {
+        let key = self.key_resolver.key();
+        let proposed = *blake3::keyed_hash(&**key, b"hacienda-local-full-vault-key-v1").as_bytes();
+        if let Some(stored) = self.vault.vault_key_check()? {
+            if stored != proposed {
+                return Err(VaultIntegrationError::KeyMismatch);
+            }
+            return Ok(());
+        }
+
+        // Legacy vaults do not have a key check. Authenticate every original before
+        // recording one, so a valid but unrelated replacement key cannot bless the
+        // existing catalogue or permit new versions to be written under that key.
+        for version_ref in self.vault.version_refs()? {
+            let mut plaintext = Zeroizing::new(Vec::new());
+            self.read_original(&version_ref, &mut plaintext)?;
+        }
+        let stored = self.vault.establish_vault_key_check(&proposed)?;
+        if stored != proposed {
+            return Err(VaultIntegrationError::KeyMismatch);
+        }
+        Ok(())
     }
 
     /// Get the current audit chain tip for minting the next entry.
@@ -397,6 +447,8 @@ pub enum VaultIntegrationError {
     UnknownVersion { reference: String },
     /// Failed to mint audit entry.
     AuditMinting(String),
+    /// The key in the OS credential store does not authenticate this vault.
+    KeyMismatch,
 }
 
 impl fmt::Display for VaultIntegrationError {
@@ -411,6 +463,10 @@ impl fmt::Display for VaultIntegrationError {
                 write!(f, "version '{reference}' not found")
             }
             VaultIntegrationError::AuditMinting(msg) => write!(f, "audit minting failed: {msg}"),
+            VaultIntegrationError::KeyMismatch => write!(
+                f,
+                "the LocalFull vault key does not authenticate this vault; restore the original key from the OS credential store backup before continuing"
+            ),
         }
     }
 }
@@ -522,9 +578,15 @@ mod tests {
     }
 
     #[test]
-    fn opening_recovers_an_empty_database_file() {
+    fn opening_recovers_a_database_without_committed_schema() {
         let dir = tempdir().unwrap();
-        fs::write(dir.path().join("vault.sqlite"), []).unwrap();
+        let db_path = dir.path().join("vault.sqlite");
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch("CREATE TABLE interrupted (value TEXT); DROP TABLE interrupted;")
+            .unwrap();
+        drop(connection);
+        assert!(fs::metadata(&db_path).unwrap().len() > 0);
 
         let integration = VaultIntegration::open(
             dir.path(),
@@ -602,6 +664,20 @@ mod tests {
         assert_eq!(outcome.previous_active_version, None);
         assert_eq!(outcome.active_version, version_ref);
 
+        let wrong_key = crate::vault_key::VaultKeyResolver(Zeroizing::new([0x24; VAULT_KEY_BYTES]));
+        assert!(matches!(
+            VaultIntegration::open(
+                root,
+                wrong_key,
+                "install-test".to_string(),
+                "vault-test".to_string(),
+                "tenant-test".to_string(),
+                "test-config-hash".to_string(),
+                VaultLimits::default(),
+            ),
+            Err(VaultIntegrationError::KeyMismatch)
+        ));
+
         // Read the original back
         let mut output = Zeroizing::new(Vec::new());
         integration.read_original(version_ref, &mut output).unwrap();
@@ -662,11 +738,19 @@ mod tests {
                 version_ref: "ver-1",
                 parent_version: None,
                 expected_active_version: None,
-                review_required: false,
+                review_required: true,
                 index_collection: "documents",
             })
             .await
             .unwrap();
+        assert_eq!(
+            integration
+                .version_record("ver-1")
+                .unwrap()
+                .unwrap()
+                .approval_state,
+            "needs_review"
+        );
 
         // A revision changes the tokenized projection, not the preserved original.
         let outcome = integration
@@ -684,6 +768,14 @@ mod tests {
 
         assert_eq!(outcome.previous_active_version, Some("ver-1".to_string()));
         assert_eq!(outcome.active_version, "ver-2");
+        assert_eq!(
+            integration
+                .version_record("ver-2")
+                .unwrap()
+                .unwrap()
+                .approval_state,
+            "approved"
+        );
 
         // Read both versions
         let mut output = Zeroizing::new(Vec::new());

@@ -34,6 +34,9 @@ s3 = ["dep:reqwest", "dep:rusty-s3", "dep:url"]
 
 [dependencies]
 aes-siv = { workspace = true }
+
+# Argon2id for API key hashing (Phase 11).
+argon2 = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 chrono = { workspace = true }
@@ -46,24 +49,9 @@ hacienda-installation = { path = "../crates/hacienda-installation" }
 # Pinned NER model identities + local asset verification. The host downloads and
 # caches bytes; this leaf crate only checks them against the shared registry.
 hacienda-model-assets = { path = "../crates/hacienda-model-assets" }
-regex = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
-thiserror = { workspace = true }
-toml = { workspace = true }
-tracing = { workspace = true }
-unicode-normalization = { workspace = true }
-web-time = { workspace = true }
-zeroize = { workspace = true }
-
-# Argon2id for API key hashing (Phase 11).
-argon2 = { workspace = true }
 # Random number generation for API key entropy.
 rand = { workspace = true }
-
-# Postgres backend (Phase 9). Gated behind `postgres` feature.
-sqlx = { workspace = true, optional = true }
+regex = { workspace = true }
 
 # S3-compatible object storage (Phase 13 Task 4). Gated behind `s3` feature — see the
 # `s3` feature comment above and the workspace `Cargo.toml` comments on both crates for
@@ -71,7 +59,19 @@ sqlx = { workspace = true, optional = true }
 # rather than `aws-sdk-s3`.
 reqwest = { workspace = true, optional = true }
 rusty-s3 = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+# Postgres backend (Phase 9). Gated behind `postgres` feature.
+sqlx = { workspace = true, optional = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+unicode-normalization = { workspace = true }
 url = { workspace = true, optional = true }
+web-time = { workspace = true }
+zeroize = { workspace = true }
 
 # `axum` and `tokio` are native-only: `axum` is the auth middleware's server framework
 # (`auth/authz.rs`, gated out of the crate on wasm32 — see `lib.rs`), and `tokio`'s
@@ -111,12 +111,6 @@ xberg = { workspace = true }
 # `xberg` rather than linking a second copy — see the Track L2 note in
 # `docs/superpowers/plans/2026-07-30-hacienda-program-plan.md`).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-uuid = { workspace = true, features = ["js"] }
-# Keep the wasm target on the same upstream Xberg source and revision as the
-# workspace dependency; Cargo rejects different source paths per target.
-xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "507fca3d3cc5b8e71f0e416af4a8aec15e18d2cd", default-features = false, features = [
-    "ner",
-] }
 # `IndexedDbAuditStore` (Track L5, `audit/store_idb.rs`). `send_wrapper`'s "futures"
 # feature is not a workaround for a bug — `AuditStore` (like every trait using bare
 # `#[async_trait]`) returns `Send`-bounded futures by design, so file/database backends
@@ -130,14 +124,20 @@ xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "507fca3d3cc5b8e7
 # can never fire here.
 indexed_db_futures = { version = "0.6", features = ["serde"] }
 send_wrapper = { version = "0.6", features = ["futures"] }
+uuid = { workspace = true, features = ["js"] }
+# Keep the wasm target on the same upstream Xberg source and revision as the
+# workspace dependency; Cargo rejects different source paths per target.
+xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "507fca3d3cc5b8e71f0e416af4a8aec15e18d2cd", default-features = false, features = [
+    "ner",
+] }
 
 [dev-dependencies]
+# Only for hacienda-core/tests/lora_adapter_contract.rs's empty-directory fixture.
+tempfile = { workspace = true }
 # `ServiceExt::oneshot`, to drive the auth middleware through a real `Router`. Unit-testing
 # the route-matching helper alone cannot catch a middleware that forwards to `next` on the
 # path where it should refuse, which is precisely the bug this exercises.
 tower = { version = "0.5", features = ["util"] }
-# Only for hacienda-core/tests/lora_adapter_contract.rs's empty-directory fixture.
-tempfile = { workspace = true }
 
 # Note: `async-trait` is not repeated here. It used to be a dev-dependency for test doubles
 # implementing xberg's async `NerBackend` trait, but the `AuditStore`/`JobStore` traits made

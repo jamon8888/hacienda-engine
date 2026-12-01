@@ -61,8 +61,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       # macOS Universal needs both slices installed before Tauri bundles them.
@@ -72,24 +73,11 @@ jobs:
 
       - name: Install protoc (macOS)
         if: runner.os == 'macOS'
-        run: brew install protobuf libheif
+        run: brew install protobuf
 
       - name: Install protoc (Windows)
         if: runner.os == 'Windows'
         run: choco install protoc -y --no-progress
-
-      - name: Install libheif (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
-          $vcpkg = Join-Path $vcpkgRoot "vcpkg.exe"
-          if (-not (Test-Path $vcpkg)) { throw "vcpkg.exe not found at $vcpkg" }
-          $triplet = if ('${{ matrix.name }}' -eq 'windows-arm64') { 'arm64-windows-static-md' } else { 'x64-windows-static-md' }
-          & $vcpkg install "libheif:$triplet" --recurse
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg libheif install failed ($LASTEXITCODE)" }
-          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "VCPKGRS_TRIPLET=$triplet" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -211,7 +199,7 @@ jobs:
           pattern: desktop-*
           path: dist/
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           tag_name: ${{ github.ref_name }}
           draft: true
