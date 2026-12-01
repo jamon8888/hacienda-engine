@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "build": "vite build",
-    "check": "tsc --project tsconfig.json && node --check src/tauri-bridge.js && node --test src/tauri-bridge.test.js",
+    "check": "tsc --project tsconfig.json && node --check src/tauri-bridge.js && node --test src/tauri-bridge.test.js src/dossier-batch.test.js",
     "prepare:onnxruntime": "node scripts/prepare_onnxruntime.mjs",
     "prepare:tessdata": "node scripts/prepare_tessdata.mjs",
     "tauri:dev": "npm run prepare:onnxruntime && npm run prepare:tessdata && tauri dev",

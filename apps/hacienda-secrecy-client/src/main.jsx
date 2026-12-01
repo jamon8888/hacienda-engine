@@ -6,6 +6,7 @@ import { EditorContent, useEditor } from "@tiptap/react";
 import { Mark, mergeAttributes } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { canSendToProvider, createRendererBridge, createTurnRequest, normalizePiiClass, readTokenizedChunks, tokenizedTextToDocument } from "./tauri-bridge.js";
+import { getDossierBatchEntries, isDossierEntryRetryable, shouldStartDossierBatchEntry, shouldStopDossierBatch } from "./dossier-batch.js";
 import "./styles.css";
 
 const SensitiveMark = Mark.create({
@@ -266,8 +267,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function ingestDossierEntry(entry) {
-    const retryable = entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason);
-    if (busy || !inventory?.complete || (entry.status !== "discovered" && !retryable) || entry.kind !== "file") return;
+    if (busy || !inventory?.complete || (entry.status !== "discovered" && !isDossierEntryRetryable(entry)) || entry.kind !== "file") return;
     setBusy(true);
     setStatus("Traitement Hacienda du fichier…");
     setInventory((current) => current && ({
@@ -301,10 +301,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       setStatus("Inventaire incomplet : traitement interdit.");
       return;
     }
-    const entries = inventory.entries.filter((entry) => entry.kind === "file" && (
-      entry.status === "discovered" ||
-      (entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason))
-    ));
+    const entries = getDossierBatchEntries(inventory.entries);
     if (!entries.length) {
       setStatus("Aucun fichier pris en charge à traiter.");
       return;
@@ -317,7 +314,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     let failed = 0;
     let stopped = false;
     for (const [index, entry] of entries.entries()) {
-      if (cancelDossierBatch.current) {
+      if (!shouldStartDossierBatchEntry(cancelDossierBatch.current)) {
         stopped = true;
         break;
       }
@@ -345,7 +342,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         }));
       }
     }
-    stopped = stopped || (cancelDossierBatch.current && ready + needsReview + failed < entries.length);
+    stopped = stopped || shouldStopDossierBatch(cancelDossierBatch.current, ready + needsReview + failed, entries.length);
     setStatus(stopped
       ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Le fichier actif est terminé; les autres restent à traiter.`
       : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Recherche RAG facultative.`);
