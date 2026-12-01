@@ -438,6 +438,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         originalRef: projection.source.original_ref,
         viewerRef: projection.source.viewer_ref,
         capabilityRef: projection.source.capability_ref,
+        mimeType: projection.source.mime_type,
       });
       setStatus("Original ouvert dans le viewer natif autorisé.");
     } catch {
@@ -459,7 +460,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           <button type="button" onClick={() => void pickDossier()} disabled={busy}>Choisir un dossier</button>
           <button type="button" onClick={() => void pick()} disabled={busy}>{busy ? "Traitement…" : "Choisir un fichier"}</button>
           <button type="button" onClick={() => void save()} disabled={busy || dossierPreview || !embeddingReady || !projection || projection.review_required || !editor}>Enregistrer une version</button>
-          <button type="button" onClick={() => void openOriginal()} disabled={busy || !projection}>Viewer natif</button>
+          <button type="button" onClick={() => void openOriginal()} disabled={busy || !projection}>Ouvrir dans le viewer local</button>
         </div>
       </div>
       {savedDocuments.length > 0 && <nav className="saved-local-documents" aria-label="Documents du coffre local">

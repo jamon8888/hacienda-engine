@@ -38,6 +38,7 @@ use zeroize::Zeroizing;
 
 mod local_dossier;
 mod local_vault;
+mod original_viewer;
 mod sqlite_vault;
 mod team_email;
 mod vault_integration;
@@ -47,6 +48,9 @@ use crate::{sqlite_vault::VaultLimits, vault_key::VaultKeyResolver};
 use local_dossier::{
     is_supported_document, restore as restore_local_dossier, scan as scan_local_dossier,
     LocalDossierInventory, LocalDossierSnapshot, LocalDossierState,
+};
+use original_viewer::{
+    permits_viewer_navigation, source_uri, viewer_format, OriginalViewerSessions,
 };
 use team_email::{
     TeamAcceptedJob, TeamAuditResponse, TeamEmailClient, TeamEmailError, TeamIngestRequest,
@@ -76,13 +80,14 @@ use hacienda_rag::{
 
 /// Opaque references are resolved inside the desktop process.  The renderer is
 /// intentionally unable to send source bytes or extracted content here.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct OpenOriginalRequest {
     document_ref: String,
     version_ref: String,
     original_ref: String,
     viewer_ref: String,
     capability_ref: String,
+    mime_type: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,6 +102,7 @@ struct OriginalBinding {
     original_ref: String,
     viewer_ref: String,
     capability_ref: String,
+    mime_type: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1406,6 +1412,7 @@ impl LocalFullDocumentService {
                 {
                     return Err("Vault projection references do not match its catalogue".to_owned());
                 }
+                let mime_type = backend_document.editor().metadata.legal.mime_type.clone();
                 documents.insert(
                     document_ref.clone(),
                     StoredLocalDocument {
@@ -1416,6 +1423,7 @@ impl LocalFullDocumentService {
                             original_ref: opaque_reference("orig"),
                             viewer_ref: opaque_reference("viewer"),
                             capability_ref: opaque_reference("cap"),
+                            mime_type,
                         },
                         review_required: record.approval_state != "approved",
                     },
@@ -1534,6 +1542,7 @@ impl LocalFullDocumentService {
             original_ref: opaque_reference("orig"),
             viewer_ref: opaque_reference("viewer"),
             capability_ref: opaque_reference("cap"),
+            mime_type: document.editor().metadata.legal.mime_type.clone(),
         };
         let projection = document_projection(
             document.editor(),
@@ -1588,6 +1597,13 @@ impl LocalFullDocumentService {
             original_ref: opaque_reference("orig"),
             viewer_ref: opaque_reference("viewer"),
             capability_ref: opaque_reference("cap"),
+            mime_type: stored
+                .backend_document
+                .editor()
+                .metadata
+                .legal
+                .mime_type
+                .clone(),
         };
         let projection = document_projection(
             stored.backend_document.editor(),
@@ -2030,7 +2046,7 @@ fn document_projection(
         document_id: editor.document_ref.clone(),
         version_id: editor.version_ref.clone(),
         source: DocumentSourceResponse {
-            mime_type: editor.metadata.legal.mime_type.clone(),
+            mime_type: binding.mime_type.clone(),
             original_ref: binding.original_ref.clone(),
             viewer_ref: binding.viewer_ref.clone(),
             capability_ref: binding.capability_ref.clone(),
@@ -2830,6 +2846,7 @@ impl From<&OpenOriginalRequest> for OriginalBinding {
             original_ref: request.original_ref.clone(),
             viewer_ref: request.viewer_ref.clone(),
             capability_ref: request.capability_ref.clone(),
+            mime_type: request.mime_type.clone(),
         }
     }
 }
@@ -2839,7 +2856,6 @@ enum OriginalViewerError {
     Unavailable,
     InvalidRequest,
     Unauthorized,
-    OpenFailed,
 }
 
 impl std::fmt::Display for OriginalViewerError {
@@ -2850,7 +2866,6 @@ impl std::fmt::Display for OriginalViewerError {
             }
             Self::InvalidRequest => "original viewer request is invalid",
             Self::Unauthorized => "original viewer capability is unavailable",
-            Self::OpenFailed => "original viewer could not open the document",
         })
     }
 }
@@ -2887,39 +2902,12 @@ struct OriginalBindingEntry {
 
 struct NativeOriginalViewer {
     bindings: Mutex<HashMap<OriginalBinding, OriginalBindingEntry>>,
-    opener: Arc<dyn DesktopOpener>,
-    original_content: Arc<OriginalContentReader>,
 }
 
-type OriginalContentReader =
-    dyn Fn(&str) -> Result<Zeroizing<Vec<u8>>, OriginalViewerError> + Send + Sync;
-
 impl NativeOriginalViewer {
-    fn new(
-        opener: Arc<dyn DesktopOpener>,
-        vault: Arc<tokio::sync::Mutex<VaultIntegration>>,
-    ) -> Self {
-        Self::with_reader(
-            opener,
-            Arc::new(move |version_ref| {
-                let vault = vault.blocking_lock();
-                let mut output = Zeroizing::new(Vec::new());
-                vault
-                    .read_original(version_ref, &mut output)
-                    .map_err(|_| OriginalViewerError::Unavailable)?;
-                Ok(output)
-            }),
-        )
-    }
-
-    fn with_reader(
-        opener: Arc<dyn DesktopOpener>,
-        original_content: Arc<OriginalContentReader>,
-    ) -> Self {
+    fn new() -> Self {
         Self {
             bindings: Mutex::new(HashMap::new()),
-            opener,
-            original_content,
         }
     }
 
@@ -2936,7 +2924,7 @@ impl NativeOriginalViewer {
 
 trait OriginalViewerAdapter: Send + Sync {
     fn authorize_original(&self, request: &OpenOriginalRequest) -> Result<(), OriginalViewerError>;
-    fn open_original(&self, request: &OpenOriginalRequest) -> Result<(), OriginalViewerError>;
+    fn consume_original(&self, request: &OpenOriginalRequest) -> Result<(), OriginalViewerError>;
     fn register_original(&self, binding: OriginalBinding);
 }
 
@@ -2952,6 +2940,9 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
         if refs.iter().any(|reference| reference.trim().is_empty()) {
             return Err(OriginalViewerError::InvalidRequest);
         }
+        if request.mime_type.trim().is_empty() || request.mime_type.len() > 128 {
+            return Err(OriginalViewerError::InvalidRequest);
+        }
         let binding = OriginalBinding::from(request);
         let bindings = self
             .bindings
@@ -2964,7 +2955,7 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
         Ok(())
     }
 
-    fn open_original(&self, request: &OpenOriginalRequest) -> Result<(), OriginalViewerError> {
+    fn consume_original(&self, request: &OpenOriginalRequest) -> Result<(), OriginalViewerError> {
         let refs = [
             &request.document_ref,
             &request.version_ref,
@@ -2973,6 +2964,9 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
             &request.capability_ref,
         ];
         if refs.iter().any(|reference| reference.trim().is_empty()) {
+            return Err(OriginalViewerError::InvalidRequest);
+        }
+        if request.mime_type.trim().is_empty() || request.mime_type.len() > 128 {
             return Err(OriginalViewerError::InvalidRequest);
         }
         let binding = OriginalBinding::from(request);
@@ -2992,23 +2986,6 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
             .get_mut(&binding)
             .ok_or(OriginalViewerError::Unauthorized)?;
         entry.consumed = true;
-        drop(bindings);
-
-        // Read the original from the vault and write to a temporary file
-        let original_bytes = (self.original_content)(&request.version_ref)?;
-
-        // Write to a temporary file and open it
-        let temp_path =
-            std::env::temp_dir().join(format!("hacienda-original-{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&temp_path, original_bytes.as_slice())
-            .map_err(|_| OriginalViewerError::OpenFailed)?;
-
-        let open_result = self.opener.open(&temp_path);
-
-        // Clean up the temporary file
-        let _ = std::fs::remove_file(&temp_path);
-
-        open_result.map_err(|_| OriginalViewerError::OpenFailed)?;
         Ok(())
     }
 
@@ -3027,7 +3004,7 @@ impl OriginalViewerAdapter for FailClosedOriginalViewer {
         Err(OriginalViewerError::Unavailable)
     }
 
-    fn open_original(&self, _request: &OpenOriginalRequest) -> Result<(), OriginalViewerError> {
+    fn consume_original(&self, _request: &OpenOriginalRequest) -> Result<(), OriginalViewerError> {
         Err(OriginalViewerError::Unavailable)
     }
 
@@ -3047,15 +3024,9 @@ impl OriginalViewerCommandState {
         }
     }
 
-    fn native(
-        audit_store: Arc<dyn AuditStore>,
-        vault: Arc<tokio::sync::Mutex<VaultIntegration>>,
-    ) -> Self {
+    fn native(audit_store: Arc<dyn AuditStore>) -> Self {
         Self {
-            adapter: Arc::new(NativeOriginalViewer::new(
-                Arc::new(SystemDesktopOpener),
-                vault,
-            )),
+            adapter: Arc::new(NativeOriginalViewer::new()),
             audit_store: Some(audit_store),
         }
     }
@@ -3065,23 +3036,13 @@ impl OriginalViewerCommandState {
     }
 }
 
-#[tauri::command(rename = "open-original")]
-async fn open_original(
-    window: WebviewWindow,
-    state: tauri::State<'_, OriginalViewerCommandState>,
-    request: OpenOriginalRequest,
-) -> Result<OpenOriginalResponse, String> {
-    require_main_window(&window)?;
+async fn authorize_and_audit_original(
+    state: &OriginalViewerCommandState,
+    request: &OpenOriginalRequest,
+) -> Result<(), String> {
     let adapter = Arc::clone(&state.adapter);
-    let authorization = OpenOriginalRequest {
-        document_ref: request.document_ref.clone(),
-        version_ref: request.version_ref.clone(),
-        original_ref: request.original_ref.clone(),
-        viewer_ref: request.viewer_ref.clone(),
-        capability_ref: request.capability_ref.clone(),
-    };
-    let check_adapter = Arc::clone(&adapter);
-    tokio::task::spawn_blocking(move || check_adapter.authorize_original(&authorization))
+    let authorization = request.clone();
+    tokio::task::spawn_blocking(move || adapter.authorize_original(&authorization))
         .await
         .map_err(|_| "Original viewer authorization task failed".to_owned())?
         .map_err(|error| error.to_string())?;
@@ -3121,11 +3082,49 @@ async fn open_original(
             }],
         )
         .await
-        .map_err(|_| "Original viewer audit failed closed".to_owned())?;
-    tokio::task::spawn_blocking(move || adapter.open_original(&request))
+        .map_err(|_| "Original viewer audit failed closed".to_owned())
+}
+
+#[tauri::command(rename = "open-original-viewer")]
+async fn open_original_viewer(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, OriginalViewerCommandState>,
+    sessions: tauri::State<'_, OriginalViewerSessions>,
+    request: OpenOriginalRequest,
+) -> Result<OpenOriginalResponse, String> {
+    require_main_window(&window)?;
+    authorize_and_audit_original(&state, &request).await?;
+    let adapter = Arc::clone(&state.adapter);
+    let consume_request = request.clone();
+    tokio::task::spawn_blocking(move || adapter.consume_original(&consume_request))
         .await
-        .map_err(|_| "Original viewer launch task failed".to_owned())?
+        .map_err(|_| "Original viewer capability task failed".to_owned())?
         .map_err(|error| error.to_string())?;
+
+    let label = format!("original-viewer-{}", uuid::Uuid::new_v4().simple());
+    let session = sessions.registry.issue(
+        label.clone(),
+        request.document_ref,
+        request.version_ref,
+        request.mime_type,
+    )?;
+    let format = viewer_format(&session.mime_type).unwrap_or("unsupported");
+    let route = format!(
+        "original-viewer.html?session={}&format={}&source={}",
+        session.token,
+        format,
+        source_uri(&session.token, cfg!(target_os = "windows")),
+    );
+    let dev_origin = cfg!(debug_assertions).then_some("http://127.0.0.1:1420");
+    let build = WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::App(route.into()))
+        .title("Hacienda · Viewer local")
+        .on_navigation(move |url| permits_viewer_navigation(url.as_str(), dev_origin))
+        .build();
+    if build.is_err() {
+        sessions.registry.revoke_window(&label);
+        return Err("Original viewer window could not be opened".to_owned());
+    }
     Ok(OpenOriginalResponse { opened: true })
 }
 
@@ -4095,6 +4094,25 @@ fn configure_bundled_onnxruntime(_app: &tauri::App) {}
 #[cfg(not(test))]
 fn main() {
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol(
+            "hacienda-viewer",
+            |context, request, responder| {
+                let label = context.webview_label().to_owned();
+                if let Some(sessions) = context.app_handle().try_state::<OriginalViewerSessions>() {
+                    let sessions = sessions.inner().clone();
+                    std::thread::spawn(move || {
+                        responder.respond(sessions.respond(&label, request))
+                    });
+                } else {
+                    responder.respond(
+                        tauri::http::Response::builder()
+                            .status(tauri::http::StatusCode::SERVICE_UNAVAILABLE)
+                            .body(std::borrow::Cow::Borrowed(&[]))
+                            .expect("valid static protocol error response"),
+                    );
+                }
+            },
+        )
         .setup(|app| {
             configure_bundled_onnxruntime(app);
             configure_bundled_tessdata(app)?;
@@ -4118,6 +4136,7 @@ fn main() {
                 )
                 .map_err(|e| format!("Failed to open vault: {e}"))?,
             ));
+            app.manage(OriginalViewerSessions::new(vault.clone()));
 
             let (provider_state, viewer_state) =
                 ProviderCommandState::runtime_with_viewer(Some(&app_data_dir));
@@ -4156,14 +4175,14 @@ fn main() {
             // absent (commands fail closed) unless this is a TeamOnPremise install.
             app.manage(TeamEmailState::new(team_email_client_from_environment()));
             if let Some(store) = audit_store {
-                app.manage(OriginalViewerCommandState::native(store, vault));
+                app.manage(OriginalViewerCommandState::native(store));
             } else {
                 app.manage(OriginalViewerCommandState::fail_closed());
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            open_original,
+            open_original_viewer,
             stream_claude,
             stream_codex,
             open_local_viewer,
@@ -4197,6 +4216,15 @@ fn main() {
             team_viewer_open,
             team_viewer_audit
         ])
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed)
+                && window.label().starts_with("original-viewer-")
+            {
+                if let Some(sessions) = window.app_handle().try_state::<OriginalViewerSessions>() {
+                    sessions.registry.revoke_window(window.label());
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("failed to run Hacienda Secrecy Client");
 }
@@ -4822,23 +4850,6 @@ mod tests {
         ));
     }
 
-    struct RecordingOpener(Mutex<Option<PathBuf>>);
-
-    impl DesktopOpener for RecordingOpener {
-        fn open(&self, path: &Path) -> Result<(), ()> {
-            *self.0.lock().expect("opener lock") = Some(path.to_path_buf());
-            Ok(())
-        }
-    }
-
-    struct FailingOpener;
-
-    impl DesktopOpener for FailingOpener {
-        fn open(&self, _path: &Path) -> Result<(), ()> {
-            Err(())
-        }
-    }
-
     fn request() -> OpenOriginalRequest {
         OpenOriginalRequest {
             document_ref: "doc-opaque".into(),
@@ -4846,84 +4857,65 @@ mod tests {
             original_ref: "original-opaque".into(),
             viewer_ref: "viewer-opaque".into(),
             capability_ref: "capability-opaque".into(),
+            mime_type: "application/pdf".into(),
         }
     }
 
     #[test]
     fn fail_closed_runtime_never_opens_or_returns_a_path() {
         let state = OriginalViewerCommandState::fail_closed();
-        let error = state.adapter.open_original(&request()).unwrap_err();
+        let error = state.adapter.consume_original(&request()).unwrap_err();
         assert_eq!(error, OriginalViewerError::Unavailable);
         assert!(!error.to_string().contains('/'));
     }
 
     #[test]
     fn native_viewer_requires_exact_document_version_and_capability_binding() {
-        let opener = Arc::new(RecordingOpener(Mutex::new(None)));
-        let viewer = NativeOriginalViewer::with_reader(
-            opener.clone(),
-            Arc::new(|_| {
-                Ok(Zeroizing::new(
-                    b"synthetic PII must stay outside renderer".to_vec(),
-                ))
-            }),
-        );
+        let viewer = NativeOriginalViewer::new();
         viewer.register(OriginalBinding::from(&request()));
 
         let mut wrong_version = request();
         wrong_version.version_ref = "version-other".into();
         assert_eq!(
-            viewer.open_original(&wrong_version),
+            viewer.consume_original(&wrong_version),
             Err(OriginalViewerError::Unauthorized)
         );
 
-        viewer.open_original(&request()).expect("authorized open");
-        let opened_path = opener
-            .0
-            .lock()
-            .expect("opener lock")
-            .clone()
-            .expect("opener received a temporary file");
-        assert_ne!(
-            opened_path,
-            std::env::temp_dir().join("hacienda-original-viewer-test.txt")
+        viewer
+            .authorize_original(&request())
+            .expect("authorized capability");
+        viewer
+            .consume_original(&request())
+            .expect("one-shot capability consumed");
+        assert_eq!(
+            viewer.authorize_original(&request()),
+            Err(OriginalViewerError::Unauthorized)
         );
-        assert!(!opened_path.exists(), "temporary original must be removed");
         let response = serde_json::to_string(&OpenOriginalResponse { opened: true })
             .expect("response serializes");
         assert_eq!(response, "{\"opened\":true}");
-        assert!(!response.contains(opened_path.to_string_lossy().as_ref()));
     }
 
     #[test]
     fn native_viewer_rejects_empty_refs_before_resolution() {
-        let viewer = NativeOriginalViewer::with_reader(
-            Arc::new(RecordingOpener(Mutex::new(None))),
-            Arc::new(|_| Ok(Zeroizing::new(b"synthetic".to_vec()))),
-        );
+        let viewer = NativeOriginalViewer::new();
         let mut request = request();
         request.capability_ref.clear();
         assert_eq!(
-            viewer.open_original(&request),
+            viewer.consume_original(&request),
             Err(OriginalViewerError::InvalidRequest)
         );
     }
 
     #[test]
-    fn failed_original_launch_still_consumes_one_shot_binding() {
-        let viewer = NativeOriginalViewer::with_reader(
-            Arc::new(FailingOpener),
-            Arc::new(|_| Ok(Zeroizing::new(b"synthetic fixture".to_vec()))),
-        );
+    fn opening_an_original_session_consumes_its_capability_once() {
+        let viewer = NativeOriginalViewer::new();
         viewer.register(OriginalBinding::from(&request()));
 
         viewer.authorize_original(&request()).expect("authorized");
+        viewer.consume_original(&request()).expect("consumed");
         assert_eq!(
-            viewer.open_original(&request()),
-            Err(OriginalViewerError::OpenFailed)
-        );
-        assert_eq!(
-            viewer.open_original(&request()),
+            viewer.consume_original(&request()),
             Err(OriginalViewerError::Unauthorized)
         );
     }

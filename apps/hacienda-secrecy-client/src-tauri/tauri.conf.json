@@ -18,7 +18,8 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      "capabilities": ["default", "local-viewer"],
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost hacienda-viewer: http://hacienda-viewer.localhost; font-src 'self' data:; img-src 'self' data: blob: hacienda-viewer: http://hacienda-viewer.localhost; media-src 'self' blob: hacienda-viewer: http://hacienda-viewer.localhost; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:"
     }
   },
   "bundle": {

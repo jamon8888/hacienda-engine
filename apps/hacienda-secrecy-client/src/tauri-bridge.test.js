@@ -87,7 +87,7 @@ test("later turns carry prior messages in the Tauri context DTO", () => {
   });
 });
 
-test("open-original forwards opaque reference names without a reveal payload", async () => {
+test("open-original-viewer forwards opaque references and MIME without document bytes", async () => {
   let call;
   const bridge = createRendererBridge((...args) => {
     call = args;
@@ -99,15 +99,17 @@ test("open-original forwards opaque reference names without a reveal payload", a
     originalRef: "original-ref",
     viewerRef: "viewer-ref",
     capabilityRef: "capability-ref",
+    mimeType: "application/pdf",
   });
 
-  assert.deepEqual(call, ["open-original", {
+  assert.deepEqual(call, ["open-original-viewer", {
     request: {
       document_ref: "doc-ref",
       version_ref: "version-ref",
       original_ref: "original-ref",
       viewer_ref: "viewer-ref",
       capability_ref: "capability-ref",
+      mime_type: "application/pdf",
     },
   }]);
 });
