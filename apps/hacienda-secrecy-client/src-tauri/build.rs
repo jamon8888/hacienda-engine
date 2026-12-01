@@ -34,7 +34,44 @@ const APP_COMMANDS: &[&str] = &[
     "team-viewer-audit",
 ];
 
+fn validate_command_permissions() {
+    let source = include_str!("src/main.rs");
+    let mut declared = source
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("#[tauri::command(rename = \"")
+                .and_then(|value| value.strip_suffix("\")]"))
+        })
+        .collect::<Vec<_>>();
+    let mut configured = APP_COMMANDS.to_vec();
+    declared.sort_unstable();
+    configured.sort_unstable();
+    assert_eq!(
+        declared, configured,
+        "APP_COMMANDS must match renamed Tauri commands"
+    );
+
+    let default_capability = include_str!("capabilities/default.json");
+    for command in APP_COMMANDS {
+        assert!(
+            default_capability.contains(&format!("\"allow-{command}\"")),
+            "main capability is missing allow-{command}"
+        );
+    }
+    for capability in [
+        include_str!("capabilities/default.json"),
+        include_str!("capabilities/local-viewer.json"),
+    ] {
+        assert!(
+            !capability.contains("original-viewer-*"),
+            "original viewer windows must not receive IPC capabilities"
+        );
+    }
+}
+
 fn main() {
+    validate_command_permissions();
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS)),
