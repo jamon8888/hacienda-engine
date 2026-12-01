@@ -461,7 +461,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             {busy && !embeddingReady ? "Chargement du modèle…" : embeddingReady ? "Modèle RAG prêt" : "Installer / activer le modèle RAG"}
           </button>
           <button type="button" onClick={() => void pickDossier()} disabled={busy}>Choisir un dossier</button>
-          <button type="button" onClick={() => void publishTokenizedWorkspace()} disabled={busy || !savedProjectionIsCurrent || projection?.review_required}>
+          <button type="button" onClick={() => void publishTokenizedWorkspace()} disabled={busy || !!workspacePublication || !savedProjectionIsCurrent || projection?.review_required}>
             Publier cette sélection (partielle)
           </button>
           <button type="button" onClick={() => void pick()} disabled={busy}>{busy ? "Traitement…" : "Choisir un fichier"}</button>
