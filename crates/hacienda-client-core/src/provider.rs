@@ -887,6 +887,7 @@ impl ReqwestHttpClient {
     pub fn new() -> Result<Self, TransportError> {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| TransportError::Failed)?;
         Ok(Self { client })
@@ -2547,6 +2548,38 @@ mod tests {
                 _ => panic!("gateway returned the wrong provider response variant"),
             }
         }
+    }
+
+    #[test]
+    fn gateway_http_client_does_not_follow_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind gateway fixture");
+        let address = listener.local_addr().expect("fixture address");
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept gateway request");
+            let mut request = BufReader::new(socket.try_clone().expect("clone socket"));
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                request.read_line(&mut line).expect("read request headers");
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: https://provider.example/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .expect("write redirect");
+        });
+
+        let mut client = ReqwestHttpClient::new().expect("build gateway client");
+        let response = client
+            .send(ProviderHttpRequest::new(
+                "POST",
+                format!("http://{address}/v1/messages"),
+                vec![("authorization".into(), "Bearer gateway-secret".into())],
+                b"token-only".to_vec(),
+            ))
+            .expect("receive gateway redirect without following it");
+        server.join().expect("gateway fixture thread");
+        assert_eq!(response.status, 302);
     }
 
     #[test]
