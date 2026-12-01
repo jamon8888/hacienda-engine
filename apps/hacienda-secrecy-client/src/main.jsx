@@ -161,6 +161,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [embeddingReady, setEmbeddingReady] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
+  const [workspacePublication, setWorkspacePublication] = useState(null);
   const [status, setStatus] = useState("");
   const editor = useEditor({
     extensions: [StarterKit.configure({ history: true }), SensitiveMark],
@@ -326,6 +327,24 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     setBusy(false);
   }
 
+  async function publishTokenizedWorkspace() {
+    if (busy || !projection || projection.review_required || !savedProjectionIsCurrent) return;
+    setBusy(true);
+    setStatus("Création d’une copie tokenisée partielle…");
+    try {
+      const publication = await bridge.publishTokenizedWorkspace({
+        documentRef: projection.document_id,
+        versionRef: projection.version_id,
+      });
+      setWorkspacePublication(publication);
+      setStatus(`Copie partielle publiée : ${publication.document_count} document(s), ${publication.excluded_count} exclu(s).`);
+    } catch {
+      setStatus("Publication refusée : aucun document approuvé disponible ou coffre local indisponible.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function installEmbeddingModel() {
     if (busy) return;
     setBusy(true);
@@ -399,6 +418,10 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     }
   }
 
+  const savedProjectionIsCurrent = Boolean(
+    projection && editor && JSON.stringify(editor.getJSON()) === JSON.stringify(projection.editor),
+  );
+
   return (
     <section className="document-workspace" aria-label="Dossier LocalFull tokenisé">
       <div className="section-title">
@@ -411,11 +434,19 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             {busy && !embeddingReady ? "Chargement du modèle…" : embeddingReady ? "Modèle RAG prêt" : "Installer / activer le modèle RAG"}
           </button>
           <button type="button" onClick={() => void pickDossier()} disabled={busy}>Choisir un dossier</button>
+          <button type="button" onClick={() => void publishTokenizedWorkspace()} disabled={busy || !savedProjectionIsCurrent || projection?.review_required}>
+            Publier cette sélection (partielle)
+          </button>
           <button type="button" onClick={() => void pick()} disabled={busy}>{busy ? "Traitement…" : "Choisir un fichier"}</button>
           <button type="button" onClick={() => void save()} disabled={busy || !embeddingReady || !projection || projection.review_required || !editor}>Enregistrer une version</button>
           <button type="button" onClick={() => void openOriginal()} disabled={busy || !projection}>Viewer natif</button>
         </div>
       </div>
+      {workspacePublication && <aside className="status" aria-live="polite">
+        <strong>Copie tokenisée partielle</strong>
+        <p>Copie de la version enregistrée à sélectionner manuellement dans Claude Code ou Codex. Cette copie n’isole pas le processus client et ne prouve pas le contrôle de son trafic réseau.</p>
+        <code>{workspacePublication.path}</code>
+      </aside>}
       {savedDocuments.length > 0 && <nav className="saved-local-documents" aria-label="Documents du coffre local">
         <strong>Documents enregistrés</strong>
         <ul>

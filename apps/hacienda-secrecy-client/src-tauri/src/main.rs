@@ -40,6 +40,7 @@ mod local_dossier;
 mod local_vault;
 mod sqlite_vault;
 mod team_email;
+mod token_workspace;
 mod vault_integration;
 mod vault_key;
 #[cfg(not(test))]
@@ -151,6 +152,13 @@ struct LocalSearchRequest {
 struct IngestDossierEntryRequest {
     dossier_ref: String,
     entry_ref: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishTokenizedWorkspaceRequest {
+    document_ref: String,
+    version_ref: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -3604,6 +3612,53 @@ async fn ingest_dossier_entry(
     Ok(projection)
 }
 
+#[tauri::command(rename = "publish-tokenized-workspace")]
+async fn publish_tokenized_workspace(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalFullDocumentState>,
+    request: PublishTokenizedWorkspaceRequest,
+) -> Result<token_workspace::TokenWorkspacePublication, String> {
+    require_main_window(&window)?;
+    let service = state.service().await?;
+    let service = service
+        .as_ref()
+        .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
+    let vault = service
+        .vault
+        .as_ref()
+        .ok_or_else(|| "Durable local vault is required for publication".to_owned())?
+        .lock()
+        .await;
+    let active_documents = vault
+        .active_documents()
+        .map_err(|e| format!("Vault catalogue read failed: {e}"))?;
+    if !active_documents.iter().any(|(document_ref, version_ref)| {
+        document_ref == &request.document_ref && version_ref == &request.version_ref
+    }) {
+        return Err("Selected workspace document is stale".to_owned());
+    }
+    let document = service
+        .documents
+        .get(&request.document_ref)
+        .filter(|document| {
+            document.backend_document.editor().version_ref == request.version_ref
+                && !document.review_required
+        })
+        .ok_or_else(|| "Selected workspace document is not ready".to_owned())?;
+    let record = vault
+        .version_record(&request.version_ref)
+        .map_err(|e| format!("Vault version read failed: {e}"))?
+        .ok_or_else(|| "Selected vault version is missing".to_owned())?;
+    if record.save_state != "saved" || record.approval_state != "approved" {
+        return Err("Selected workspace document is not approved".to_owned());
+    }
+    token_workspace::publish_partial(
+        &state.root,
+        &[document.backend_document.editor().editor.clone()],
+        active_documents.len().saturating_sub(1),
+    )
+}
+
 #[derive(Debug, Serialize)]
 struct LocalEmbeddingStatusResponse {
     ready: bool,
@@ -4096,6 +4151,7 @@ fn main() {
             pick_document,
             pick_local_dossier,
             ingest_dossier_entry,
+            publish_tokenized_workspace,
             install_local_rag_model,
             search_local_documents,
             load_document,

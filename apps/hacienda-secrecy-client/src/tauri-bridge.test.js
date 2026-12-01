@@ -209,6 +209,29 @@ test("local dossier ingestion forwards only opaque references and validates proj
   await assert.rejects(invalid.ingestDossierEntry({ dossierRef: "dossier_opaque", entryRef: "entry_opaque" }), /Invalid local dossier processing status/);
 });
 
+test("token workspace publication is a partial manual handoff", async () => {
+  const calls = [];
+  const publication = {
+    path: "/private/app-data/token-workspaces/partial-opaque",
+    document_count: 2,
+    excluded_count: 1,
+    partial: true,
+  };
+  const bridge = createRendererBridge(async (...args) => {
+    calls.push(args);
+    return publication;
+  });
+  assert.deepEqual(await bridge.publishTokenizedWorkspace({ documentRef: "doc_opaque", versionRef: "ver_opaque" }), publication);
+  assert.deepEqual(calls, [["publish-tokenized-workspace", {
+    request: { document_ref: "doc_opaque", version_ref: "ver_opaque" },
+  }]]);
+  await assert.rejects(
+    createRendererBridge(async () => ({ ...publication, partial: false }))
+      .publishTokenizedWorkspace(),
+    /Invalid token workspace publication/,
+  );
+});
+
 test("local hybrid search sends the query only to the local Tauri command and validates token-only results", async () => {
   const calls = [];
   const bridge = createRendererBridge(async (...args) => {
