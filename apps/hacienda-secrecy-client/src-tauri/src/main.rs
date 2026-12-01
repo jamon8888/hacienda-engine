@@ -36,13 +36,24 @@ use tauri::{WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tokio::io::AsyncReadExt;
 use zeroize::Zeroizing;
 
+mod local_dossier;
+mod local_vault;
+mod sqlite_vault;
 mod team_email;
+mod vault_integration;
+mod vault_key;
+#[cfg(not(test))]
+use crate::{sqlite_vault::VaultLimits, vault_key::VaultKeyResolver};
+use local_dossier::{
+    is_supported_document, scan as scan_local_dossier, LocalDossierInventory, LocalDossierState,
+};
 use team_email::{
     TeamAcceptedJob, TeamAuditResponse, TeamEmailClient, TeamEmailError, TeamIngestRequest,
     TeamJobRequest, TeamJobStatusDto, TeamSearchRequest, TeamSearchResponse, TeamSourcesResponse,
     TeamViewerActionRequest, TeamViewerCapabilityDto, TeamViewerCapabilityRequest,
     TeamViewerProjectionDto, TeamViewerRevealResultDto,
 };
+use vault_integration::VaultIntegration;
 
 use hacienda_client_core::{
     ClaudeDesktopRequest, ClaudeDesktopResponse, ClientError, CodexRequest, CodexResponse,
@@ -118,6 +129,8 @@ struct DocumentProjectionResponse {
     editor: serde_json::Value,
     search_projection: serde_json::Value,
     provenance: serde_json::Value,
+    review_required: bool,
+    rag_ready: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -133,6 +146,13 @@ struct LocalSearchRequest {
     query: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngestDossierEntryRequest {
+    dossier_ref: String,
+    entry_ref: String,
+}
+
 #[derive(Debug, Serialize)]
 struct LocalSearchResult {
     title_token_only: String,
@@ -146,8 +166,21 @@ struct LocalSearchResponse {
     results: Vec<LocalSearchResult>,
 }
 
+#[derive(Debug, Serialize)]
+struct LocalDocumentSummary {
+    document_ref: String,
+    version_ref: String,
+    title_token_only: String,
+}
+
 const LOCAL_KEYRING_SERVICE: &str = "org.hacienda.secrecy-client";
 const LOCAL_KEYRING_USER: &str = "local-full-pseudonym-key-v1";
+const LOCAL_KEY_INIT_LOCK_FILE: &str = "local-key-initialization.lock";
+/// Upper bound on waiting for another launch to release the initialization lock.
+/// The wait is polled with `try_lock`, so a stuck holder fails closed instead of
+/// blocking the launch forever.
+const KEY_INIT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const KEY_INIT_LOCK_POLL: Duration = Duration::from_millis(20);
 const NER_MODEL_DIR_ENV: &str = "HACIENDA_NER_MODEL_DIR";
 const NER_MODEL_APP_DATA_RELATIVE_DIR: &str = "models/gliner2-pii";
 const PINNED_NER_MODEL_ID: &str = "fastino/gliner2-privacy-filter-PII-multi";
@@ -334,6 +367,8 @@ enum VaultError {
     Locked,
     InvalidKey,
     RandomSourceUnavailable,
+    ExistingDataWithoutKey,
+    StorageUnavailable,
 }
 
 trait LocalPseudonymKeyStore: Send + Sync {
@@ -342,27 +377,762 @@ trait LocalPseudonymKeyStore: Send + Sync {
 
 /// The OS credential store is the only production source of the LocalFull key.
 /// No file, environment variable, renderer state, or provider configuration is used.
-struct OsCredentialKeyStore;
+struct OsCredentialKeyStore(Option<PathBuf>);
 
 impl LocalPseudonymKeyStore for OsCredentialKeyStore {
     fn load_or_create(&self) -> Result<Zeroizing<[u8; KEY_BYTES]>, VaultError> {
         let entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, LOCAL_KEYRING_USER)
             .map_err(|_| VaultError::Locked)?;
-        match entry.get_secret() {
-            Ok(secret) => key_from_bytes(secret),
-            Err(keyring::Error::NoEntry) => {
-                let mut secret = Zeroizing::new([0_u8; KEY_BYTES]);
-                getrandom::fill(&mut *secret).map_err(|_| VaultError::RandomSourceUnavailable)?;
-                entry
-                    .set_secret(secret.as_ref())
-                    .map_err(|_| VaultError::Locked)?;
-                // Re-read after creation so concurrent first launches converge on the
-                // item actually committed to the OS store.
-                let stored = entry.get_secret().map_err(|_| VaultError::Locked)?;
-                key_from_bytes(stored)
-            }
-            Err(_) => Err(VaultError::Locked),
+        load_or_create_key(
+            self.0.as_deref(),
+            || match entry.get_secret() {
+                Ok(secret) => Ok(Some(secret)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(_) => Err(VaultError::Locked),
+            },
+            |secret| entry.set_secret(secret).map_err(|_| VaultError::Locked),
+        )
+    }
+}
+
+/// Exclusive initialization lock for the LocalFull key.
+///
+/// The OS credential store exposes no compare-and-set primitive: `set_secret`
+/// replaces the stored item. Two concurrent first launches would therefore each
+/// generate a key, and the launch whose write is overwritten would keep using a key
+/// that is no longer the committed one. This guard serialises the whole
+/// read/decide/write sequence across processes with an OS advisory lock (`flock` on
+/// Unix, `LockFileEx` on Windows) taken on a lock file inside the app data root.
+///
+/// The lock is held by the kernel, not by the existence of a file: the descriptor is
+/// closed — and the lock released — when the process exits or crashes, so a leftover
+/// lock file can never block a later launch. Nothing is written to the lock file and
+/// no sentinel file is created, so there is no crash state to recover from.
+///
+/// The guarantee is mutual exclusion between the launches that share the same app
+/// data root, which is what production uses (`app_local_data_dir`). It is not
+/// anti-rollback, it does not make the keyring transactional, and it does not cover
+/// an unrelated process that writes the same keyring entry without taking this lock.
+///
+/// Waiting is bounded: `try_lock` is polled until `KEY_INIT_LOCK_TIMEOUT` elapses,
+/// then the launch fails closed with `StorageUnavailable` instead of blocking
+/// forever. The no-follow guarantee is limited to the final path component at
+/// open time: `O_NOFOLLOW` on Unix fails the open if that component is a link,
+/// while `FILE_FLAG_OPEN_REPARSE_POINT` on Windows opens the link itself and is
+/// paired with a `symlink_metadata` pre-check that rejects it. Symlinks or
+/// reparse points in parent components are not covered, nor is replacing the
+/// path after the open: the lock is bound to the descriptor opened here, not to
+/// whatever the name resolves to later.
+///
+/// Scope limit for the fixed keyring entry: the credential is one global keyring
+/// item while the lock file is per app-data root. The credential store exposes no
+/// lock and no compare-and-set for that item, and no filesystem location is
+/// portably guaranteed to be shared by exactly the processes that can see the
+/// same credential. Two distinct roots addressing that item therefore cannot be
+/// serialised by a lock derived from either root; guaranteeing no divergence would
+/// require a per-root credential identity plus migration of existing data, which
+/// is deliberately not attempted here. Fail-closed behaviour is preserved by the
+/// `has_existing_local_data` probe: a root holding prior data never generates a
+/// replacement key when its keyring entry is missing.
+struct KeyInitializationLock {
+    file: std::fs::File,
+}
+
+impl KeyInitializationLock {
+    fn acquire(root: &Path) -> Result<Self, VaultError> {
+        Self::acquire_with(root, KEY_INIT_LOCK_TIMEOUT, KEY_INIT_LOCK_POLL)
+    }
+
+    /// `timeout` and `poll` are parameters so the bounded wait is testable
+    /// without holding a lock for the production timeout.
+    fn acquire_with(root: &Path, timeout: Duration, poll: Duration) -> Result<Self, VaultError> {
+        std::fs::create_dir_all(root).map_err(|_| VaultError::StorageUnavailable)?;
+        let path = root.join(LOCAL_KEY_INIT_LOCK_FILE);
+        // Reject an existing link before opening it. The OS flags below are the
+        // race-safe guarantee; this pre-check gives a clear, fail-closed outcome
+        // on Windows too, where OPEN_REPARSE_POINT would open the link itself.
+        if std::fs::symlink_metadata(&path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(VaultError::StorageUnavailable);
         }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // `FILE_FLAG_OPEN_REPARSE_POINT`; `create(true).truncate(false)` maps
+            // to OPEN_ALWAYS, which is compatible (CREATE_ALWAYS is not).
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = options
+            .open(&path)
+            .map_err(|_| VaultError::StorageUnavailable)?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(VaultError::StorageUnavailable)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file }),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(_)) => return Err(VaultError::StorageUnavailable),
+            }
+            if Instant::now() >= deadline {
+                return Err(VaultError::StorageUnavailable);
+            }
+            std::thread::sleep(poll);
+        }
+    }
+}
+
+impl Drop for KeyInitializationLock {
+    fn drop(&mut self) {
+        // Closing the descriptor releases the lock as well; unlocking here makes
+        // the hand-off explicit and happens before the file is closed.
+        let _ = self.file.unlock();
+    }
+}
+
+fn load_or_create_key(
+    root: Option<&Path>,
+    get: impl Fn() -> Result<Option<Vec<u8>>, VaultError>,
+    set: impl Fn(&[u8]) -> Result<(), VaultError>,
+) -> Result<Zeroizing<[u8; KEY_BYTES]>, VaultError> {
+    if let Some(secret) = get()? {
+        return key_from_bytes(secret);
+    }
+    let root = root.ok_or(VaultError::StorageUnavailable)?;
+    // The keyring write is an upsert, so the whole initialization is serialized:
+    // only one launch may generate and commit the key.
+    let _initialization_lock = KeyInitializationLock::acquire(root)?;
+    // Re-read under the lock: another launch may have committed the key while this
+    // one was waiting for it.
+    if let Some(secret) = get()? {
+        return key_from_bytes(secret);
+    }
+    if has_existing_local_data(root)? {
+        return Err(VaultError::ExistingDataWithoutKey);
+    }
+    let mut secret = Zeroizing::new([0_u8; KEY_BYTES]);
+    getrandom::fill(&mut *secret).map_err(|_| VaultError::RandomSourceUnavailable)?;
+    set(secret.as_ref())?;
+    // Re-read so the returned key is the item committed to the OS store.
+    key_from_bytes(get()?.ok_or(VaultError::Locked)?)
+}
+
+fn has_existing_local_data(root: &Path) -> Result<bool, VaultError> {
+    let lancedb = root.join("lancedb");
+    if let Some(entries) = read_dir_if_exists(&lancedb)? {
+        for entry in entries {
+            let entry = entry.map_err(|_| VaultError::StorageUnavailable)?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // shortcut: an empty document table also blocks; use read-only row counts if this matters.
+            if name.starts_with("__hacienda_rag_") && name.ends_with("_documents.lance") {
+                return Ok(true);
+            }
+        }
+    }
+    if has_existing_vault_artifacts(root)? {
+        return Ok(true);
+    }
+    let audit = root.join("audit");
+    if let Some(nodes) = read_dir_if_exists(&audit)? {
+        for node in nodes {
+            let node = node.map_err(|_| VaultError::StorageUnavailable)?;
+            if !node
+                .file_type()
+                .map_err(|_| VaultError::StorageUnavailable)?
+                .is_dir()
+            {
+                continue;
+            }
+            for tenant in
+                std::fs::read_dir(node.path()).map_err(|_| VaultError::StorageUnavailable)?
+            {
+                let tenant = tenant.map_err(|_| VaultError::StorageUnavailable)?;
+                if !tenant
+                    .file_type()
+                    .map_err(|_| VaultError::StorageUnavailable)?
+                    .is_dir()
+                {
+                    continue;
+                }
+                for artifact in
+                    std::fs::read_dir(tenant.path()).map_err(|_| VaultError::StorageUnavailable)?
+                {
+                    let artifact = artifact.map_err(|_| VaultError::StorageUnavailable)?;
+                    let name = artifact.file_name();
+                    let name = name.to_string_lossy();
+                    if name.ends_with(".seal.json")
+                        || (name.ends_with(".jsonl")
+                            && artifact
+                                .metadata()
+                                .map_err(|_| VaultError::StorageUnavailable)?
+                                .len()
+                                > 0)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A missing key must never be regenerated when the app root contains local data.
+/// The guard does not parse vault formats or catalogue state; any database/sidecar,
+/// index, audit record, or entry under `root/vault/` is evidence of prior use.
+///
+/// Conservative edge cases: a symlinked vault path is evidence and is never followed
+/// (`read_dir` would otherwise traverse it); other stat/read failures fail closed as
+/// `StorageUnavailable`; and a special-file or symlink *entry* is evidence too, since
+/// it occupies the managed vault namespace even though no blob can be read from it.
+/// A missing or empty vault directory is not evidence, so a normal first-run
+/// initialization is not blocked.
+fn has_existing_vault_artifacts(root: &Path) -> Result<bool, VaultError> {
+    for name in [
+        "vault.sqlite",
+        "vault.sqlite-wal",
+        "vault.sqlite-shm",
+        "vault.sqlite-journal",
+    ] {
+        match std::fs::symlink_metadata(root.join(name)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(VaultError::StorageUnavailable),
+        }
+    }
+
+    let vault = root.join("vault");
+    match std::fs::symlink_metadata(&vault) {
+        Ok(metadata) if metadata.file_type().is_symlink() => return Ok(true),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(VaultError::StorageUnavailable),
+    }
+    // A directory entry that cannot be yielded is still an entry: treat it as
+    // evidence rather than silently deciding the vault is empty.
+    Ok(read_dir_if_exists(&vault)?
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false))
+}
+
+fn read_dir_if_exists(path: &Path) -> Result<Option<std::fs::ReadDir>, VaultError> {
+    match std::fs::read_dir(path) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(VaultError::StorageUnavailable),
+    }
+}
+
+#[cfg(test)]
+mod local_key_store_tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        fs,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        },
+    };
+
+    fn test_root() -> PathBuf {
+        let root = env::temp_dir().join(format!("hacienda-key-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).expect("create test root");
+        root
+    }
+
+    #[test]
+    fn fresh_install_creates_key_even_with_model_cache_and_empty_audit() {
+        let root = test_root();
+        fs::create_dir_all(root.join("models/xberg-embeddings")).unwrap();
+        fs::create_dir_all(root.join("audit/node/local-full")).unwrap();
+        fs::write(root.join("audit/node/local-full/empty.jsonl"), []).unwrap();
+        let stored = RefCell::new(None);
+        let sets = Cell::new(0);
+        let key = load_or_create_key(
+            Some(&root),
+            || Ok(stored.borrow().clone()),
+            |secret| {
+                sets.set(sets.get() + 1);
+                *stored.borrow_mut() = Some(secret.to_vec());
+                Ok(())
+            },
+        )
+        .expect("fresh installation initializes key");
+        assert_eq!(sets.get(), 1);
+        assert_eq!(stored.borrow().as_deref(), Some(key.as_ref()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_key_with_existing_document_or_audit_refuses_creation() {
+        for artifact in [
+            "lancedb/__hacienda_rag_646f6373_documents.lance",
+            "audit/node/local-full/segment.jsonl",
+            "audit/node/local-full/segment.seal.json",
+        ] {
+            let root = test_root();
+            let path = root.join(artifact);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if artifact.ends_with(".lance") {
+                fs::create_dir(&path).unwrap();
+            } else if artifact.ends_with(".jsonl") {
+                fs::write(&path, b"synthetic audit entry\n").unwrap();
+            } else {
+                fs::write(&path, b"synthetic seal").unwrap();
+            }
+            let sets = Cell::new(0);
+            assert_eq!(
+                load_or_create_key(
+                    Some(&root),
+                    || Ok(None),
+                    |_| {
+                        sets.set(sets.get() + 1);
+                        Ok(())
+                    }
+                )
+                .map(|_| ()),
+                Err(VaultError::ExistingDataWithoutKey)
+            );
+            assert_eq!(sets.get(), 0);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    fn assert_no_key_created(root: &Path, expected: VaultError) {
+        let sets = Cell::new(0);
+        assert_eq!(
+            load_or_create_key(
+                Some(root),
+                || Ok(None),
+                |_| {
+                    sets.set(sets.get() + 1);
+                    Ok(())
+                },
+            )
+            .map(|_| ()),
+            Err(expected),
+            "a missing key must not be generated"
+        );
+        assert_eq!(sets.get(), 0, "no key must be written to the OS store");
+    }
+
+    #[test]
+    fn vault_directory_empty_vs_non_empty_at_first_run() {
+        // An empty vault is not proof of prior data: normal first-run initialization
+        // must still create the key.
+        let root = test_root();
+        fs::create_dir(root.join("vault")).unwrap();
+        let sets = Cell::new(0);
+        let stored = RefCell::new(None);
+        let key = load_or_create_key(
+            Some(&root),
+            || Ok(stored.borrow().clone()),
+            |secret| {
+                sets.set(sets.get() + 1);
+                *stored.borrow_mut() = Some(secret.to_vec());
+                Ok(())
+            },
+        )
+        .expect("empty vault does not block first-run initialization");
+        assert_eq!(sets.get(), 1);
+        assert_eq!(stored.borrow().as_deref(), Some(key.as_ref()));
+        fs::remove_dir_all(root).unwrap();
+
+        // Any entry is evidence of a catalog/blob/head or a leftover private temp
+        // file. No format parsing is involved, so an unknown artifact cannot be
+        // mistaken for emptiness and overwritten with a fresh key.
+        for artifact in ["catalog.blob", "head", ".blob.random.tmp"] {
+            let root = test_root();
+            fs::create_dir(root.join("vault")).unwrap();
+            fs::write(
+                root.join("vault").join(artifact),
+                b"synthetic vault artifact",
+            )
+            .unwrap();
+            assert_no_key_created(&root, VaultError::ExistingDataWithoutKey);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn unreadable_vault_path_fails_closed_without_key_creation() {
+        // A vault path that is not a readable directory cannot prove the vault empty.
+        let root = test_root();
+        fs::write(root.join("vault"), b"not a directory").unwrap();
+        assert_no_key_created(&root, VaultError::StorageUnavailable);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_vault_path_fails_closed_without_key_creation() {
+        let root = test_root();
+        let elsewhere =
+            env::temp_dir().join(format!("hacienda-vault-link-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&elsewhere).unwrap();
+        // The target is empty, but following a managed-directory symlink could hide
+        // artifacts outside the root, so the link itself is sufficient evidence.
+        std::os::unix::fs::symlink(&elsewhere, root.join("vault")).unwrap();
+        assert_no_key_created(&root, VaultError::ExistingDataWithoutKey);
+        fs::remove_dir_all(elsewhere).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_special_entries_in_vault_count_as_artifacts() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = test_root();
+        fs::create_dir(root.join("vault")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("vault").join("missing"),
+            root.join("vault").join("link"),
+        )
+        .unwrap();
+        assert_no_key_created(&root, VaultError::ExistingDataWithoutKey);
+        fs::remove_dir_all(root).unwrap();
+
+        let root = test_root();
+        fs::create_dir(root.join("vault")).unwrap();
+        let fifo =
+            std::ffi::CString::new(root.join("vault").join("fifo").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is a live NUL-terminated path inside a private test directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_no_key_created(&root, VaultError::ExistingDataWithoutKey);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn existing_secret_is_loaded_without_storage_probe_or_write() {
+        let secret = vec![7; KEY_BYTES];
+        let key = load_or_create_key(None, || Ok(Some(secret.clone())), |_| panic!("no write"))
+            .expect("existing secret");
+        assert_eq!(key.as_ref(), secret.as_slice());
+    }
+
+    #[test]
+    fn locked_keyring_stays_an_error_without_creation() {
+        assert_eq!(
+            load_or_create_key(None, || Err(VaultError::Locked), |_| panic!("no write"))
+                .map(|_| ()),
+            Err(VaultError::Locked)
+        );
+    }
+
+    /// Race-window widening for the concurrency tests: the read that decides to
+    /// create a key is followed by a short pause, so an implementation without the
+    /// initialization lock writes more than one key instead of winning by
+    /// scheduling luck.
+    const CONCURRENCY_WINDOW: Duration = Duration::from_millis(250);
+
+    /// The OS store is replaced on every write, like `keyring::Entry::set_secret`:
+    /// there is no compare-and-set, so concurrent launches must be serialized by the
+    /// initialization lock instead.
+    #[test]
+    fn concurrent_first_launch_creates_one_key() {
+        let root = test_root();
+        let launches = 4;
+        let stored = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let sets = Arc::new(AtomicUsize::new(0));
+        // Every launch reads the empty store before any of them writes, so the race
+        // is exercised instead of being decided by scheduling luck.
+        let first_reads = Arc::new(Barrier::new(launches));
+
+        let handles: Vec<_> = (0..launches)
+            .map(|_| {
+                let root = root.clone();
+                let stored = Arc::clone(&stored);
+                let sets = Arc::clone(&sets);
+                let first_reads = Arc::clone(&first_reads);
+                std::thread::spawn(move || {
+                    let reads = AtomicUsize::new(0);
+                    load_or_create_key(
+                        Some(&root),
+                        || {
+                            let current = stored.lock().expect("store lock").clone();
+                            let call = reads.fetch_add(1, Ordering::SeqCst);
+                            if call == 0 {
+                                let _ = first_reads.wait();
+                            } else if call == 1 && current.is_none() {
+                                // The read that decides to create the key: pause
+                                // before the write so that an unprotected launch
+                                // writes its own key over the committed one.
+                                std::thread::sleep(CONCURRENCY_WINDOW);
+                            }
+                            Ok(current)
+                        },
+                        |secret| {
+                            sets.fetch_add(1, Ordering::SeqCst);
+                            *stored.lock().expect("store lock") = Some(secret.to_vec());
+                            Ok(())
+                        },
+                    )
+                    .expect("concurrent first launch initializes the key")
+                })
+            })
+            .collect();
+
+        let keys: Vec<Vec<u8>> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("launch thread").to_vec())
+            .collect();
+        assert_eq!(
+            sets.load(Ordering::SeqCst),
+            1,
+            "only one launch may write the key"
+        );
+        let committed = stored
+            .lock()
+            .expect("store lock")
+            .clone()
+            .expect("committed key");
+        for key in &keys {
+            assert_eq!(key, &committed, "every launch must use the committed key");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    const CHILD_ROOT_ENV: &str = "HACIENDA_KEY_INIT_CHILD_ROOT";
+    const CHILD_INDEX_ENV: &str = "HACIENDA_KEY_INIT_CHILD_INDEX";
+    const CHILD_LAUNCHES_ENV: &str = "HACIENDA_KEY_INIT_CHILD_LAUNCHES";
+
+    /// Child half of `concurrent_processes_create_one_key`: one independent launch
+    /// of the test binary, with the OS keyring replaced by a file that is replaced
+    /// on every write (an upsert, like `set_secret`).
+    fn run_key_initialization_child(root: &Path, index: usize, launches: usize) {
+        let store_path = root.join("keyring-store.bin");
+        let reads = AtomicUsize::new(0);
+        let key = load_or_create_key(
+            Some(root),
+            || {
+                let current = fs::read(&store_path).ok().filter(|bytes| !bytes.is_empty());
+                let call = reads.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    // Signal that this launch has read the store, then wait until
+                    // every launch has read it: the writes below then race. The fast
+                    // path reads before the lock is taken, so every launch reaches
+                    // this point.
+                    fs::write(root.join(format!("read-{index}.marker")), b"read")
+                        .expect("read marker");
+                    wait_for_launch_reads(root, launches);
+                } else if call == 1 && current.is_none() {
+                    // The read that decides to create the key: pause before the
+                    // write so that an unprotected launch writes its own key over
+                    // the committed one.
+                    std::thread::sleep(CONCURRENCY_WINDOW);
+                }
+                Ok(current)
+            },
+            |secret| {
+                fs::write(root.join(format!("set-{index}.marker")), b"set").expect("set marker");
+                fs::write(&store_path, secret).expect("store write");
+                Ok(())
+            },
+        )
+        .expect("child launch initializes the key");
+        fs::write(root.join(format!("key-{index}.bin")), key.as_ref()).expect("key output");
+    }
+
+    fn wait_for_launch_reads(root: &Path, launches: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let reads = fs::read_dir(root)
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok())
+                        .filter(|entry| entry.file_name().to_string_lossy().starts_with("read-"))
+                        .count()
+                })
+                .unwrap_or(0);
+            if reads >= launches {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the concurrent launches"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Two application launches are separate processes: the initialization lock has
+    /// to hold across them, not only across the threads of one process.
+    #[test]
+    fn concurrent_processes_create_one_key() {
+        use std::process::{Command, Stdio};
+
+        if let Ok(root) = env::var(CHILD_ROOT_ENV) {
+            let index = env::var(CHILD_INDEX_ENV)
+                .expect("child index")
+                .parse()
+                .expect("child index");
+            let launches = env::var(CHILD_LAUNCHES_ENV)
+                .expect("child launches")
+                .parse()
+                .expect("child launches");
+            run_key_initialization_child(&PathBuf::from(root), index, launches);
+            return;
+        }
+
+        let root = test_root();
+        let launches = 4;
+        let executable = env::current_exe().expect("test executable");
+        let mut children = Vec::new();
+        for index in 0..launches {
+            children.push(
+                Command::new(&executable)
+                    .args([
+                        "--exact",
+                        "local_key_store_tests::concurrent_processes_create_one_key",
+                    ])
+                    .env(CHILD_ROOT_ENV, &root)
+                    .env(CHILD_INDEX_ENV, index.to_string())
+                    .env(CHILD_LAUNCHES_ENV, launches.to_string())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn concurrent launch"),
+            );
+        }
+        for child in children {
+            let output = child.wait_with_output().expect("wait for launch");
+            assert!(
+                output.status.success(),
+                "concurrent launch failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let sets = fs::read_dir(&root)
+            .expect("root listing")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("set-"))
+            .count();
+        assert_eq!(sets, 1, "only one launch may write the key");
+        let committed = fs::read(root.join("keyring-store.bin")).expect("committed key");
+        for index in 0..launches {
+            let key = fs::read(root.join(format!("key-{index}.bin"))).expect("launch key");
+            assert_eq!(key, committed, "every launch must use the committed key");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    const LOCK_HOLDER_CHILD_ENV: &str = "HACIENDA_KEY_LOCK_HOLDER_CHILD";
+    const LOCK_HOLDER_READY: &str = "holder.ready";
+
+    /// Child half of `key_init_lock_wait_is_bounded`: a separate process holds the
+    /// lock so the contention is real on Windows too, where byte-range locks are
+    /// associated with a process rather than only with a file descriptor.
+    fn run_lock_holder_child(root: &Path) {
+        let _holder = KeyInitializationLock::acquire_with(
+            root,
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+        )
+        .expect("child acquires the lock");
+        fs::write(root.join(LOCK_HOLDER_READY), b"ready").expect("ready marker");
+        std::thread::sleep(Duration::from_secs(3));
+    }
+
+    /// A launch that cannot get the initialization lock must give up after a
+    /// bounded delay instead of waiting forever, and must be able to acquire it
+    /// once the holder exits.
+    #[test]
+    fn key_init_lock_wait_is_bounded_across_processes() {
+        use std::process::{Command, Stdio};
+
+        if let Ok(root) = env::var(LOCK_HOLDER_CHILD_ENV) {
+            run_lock_holder_child(&PathBuf::from(root));
+            return;
+        }
+
+        let root = test_root();
+        let executable = env::current_exe().expect("test executable");
+        let child = Command::new(&executable)
+            .args([
+                "--exact",
+                "local_key_store_tests::key_init_lock_wait_is_bounded_across_processes",
+            ])
+            .env(LOCK_HOLDER_CHILD_ENV, &root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn lock holder");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !root.join(LOCK_HOLDER_READY).exists() {
+            assert!(Instant::now() < deadline, "lock holder did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let start = Instant::now();
+        assert_eq!(
+            KeyInitializationLock::acquire_with(
+                &root,
+                Duration::from_millis(200),
+                Duration::from_millis(10),
+            )
+            .map(|_| ()),
+            Err(VaultError::StorageUnavailable),
+            "a contended lock must fail closed instead of waiting indefinitely"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "bounded wait took too long: {:?}",
+            start.elapsed()
+        );
+
+        let output = child.wait_with_output().expect("wait for lock holder");
+        assert!(
+            output.status.success(),
+            "lock holder failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            KeyInitializationLock::acquire_with(
+                &root,
+                Duration::from_secs(1),
+                Duration::from_millis(10),
+            )
+            .is_ok(),
+            "the OS releases the lock when the holder exits"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_lock_file_fails_closed_without_locking_the_target() {
+        let root = test_root();
+        let target = root.join("unrelated-target");
+        fs::write(&target, b"unrelated").unwrap();
+        std::os::unix::fs::symlink(&target, root.join(LOCAL_KEY_INIT_LOCK_FILE)).unwrap();
+        assert_eq!(
+            KeyInitializationLock::acquire(&root).map(|_| ()),
+            Err(VaultError::StorageUnavailable)
+        );
+        // The target was not opened as the lock, so a separate handle can still
+        // lock it: nothing was redirected through the symlink.
+        let target_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&target)
+            .expect("target is still a plain file");
+        target_file.try_lock().expect("target lock is available");
+        drop(target_file);
+        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -439,9 +1209,15 @@ fn configured_document_runtime(
     pipeline_config.model.enabled = true;
     pipeline_config.model.model_dir = Some(model_dir);
     let resolver = Arc::new(LocalKeyResolver(Zeroizing::new(**key)));
-    let facade = HaciendaConfig::default().with_pii(pipeline_config.clone());
+    let mut facade_config = HaciendaConfig::default().with_pii(pipeline_config.clone());
+    facade_config.review = Some(Default::default());
+    facade_config.extraction.ocr = Some(xberg::OcrConfig {
+        backend: "tesseract".to_owned(),
+        language: vec!["fra".to_owned(), "eng".to_owned()],
+        ..Default::default()
+    });
     let facade = hacienda_core::HaciendaFacade::with_key_resolver(
-        facade,
+        facade_config,
         Arc::clone(&resolver) as Arc<dyn KeyResolver>,
         &[],
     )
@@ -457,6 +1233,30 @@ fn configured_document_runtime(
     let issuer = TrustedEditorRevisionIssuer::new(pipeline)
         .map_err(|_| "LocalFull editor pipeline is unavailable".to_owned())?;
     Ok((facade, issuer))
+}
+
+fn validate_bundled_tessdata_dir(path: &Path) -> Result<(), String> {
+    for language in ["eng", "fra"] {
+        if !path.join(format!("{language}.traineddata")).is_file() {
+            return Err(format!(
+                "Bundled Tesseract language data is missing: {language}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn configure_bundled_tessdata(app: &tauri::App) -> Result<(), String> {
+    let tessdata_dir = app
+        .path()
+        .resource_dir()
+        .map_err(|_| "Bundled Tesseract resource directory is unavailable")?
+        .join("resources/tessdata");
+    validate_bundled_tessdata_dir(&tessdata_dir)?;
+    // Xberg's resolver honors TESSDATA_PREFIX before its download/cache fallback.
+    env::set_var("TESSDATA_PREFIX", tessdata_dir);
+    Ok(())
 }
 
 #[cfg(any(not(feature = "ner-candle"), target_arch = "wasm32"))]
@@ -499,9 +1299,12 @@ impl LocalFullRuntime {
             .get_or_try_init(|| async move {
                 let runtime_root = root.clone();
                 let (facade, issuer) = tokio::task::spawn_blocking(move || {
-                    let key = OsCredentialKeyStore
+                    let key = OsCredentialKeyStore(Some(runtime_root.clone()))
                         .load_or_create()
-                        .map_err(|_| "LocalFull pseudonym vault is unavailable".to_owned())?;
+                        .map_err(|error| match error {
+                            VaultError::ExistingDataWithoutKey => "LocalFull key is missing while local documents, vault artifacts, or audit records exist".to_owned(),
+                            _ => "LocalFull pseudonym vault is unavailable".to_owned(),
+                        })?;
                     configured_document_runtime(&key, &runtime_root)
                 })
                 .await
@@ -525,18 +1328,19 @@ impl LocalFullRuntime {
 struct StoredLocalDocument {
     backend_document: BackendDocument,
     binding: OriginalBinding,
-    original_path: PathBuf,
+    review_required: bool,
 }
 
 struct LocalFullDocumentService {
     backend: Backend,
     store: Arc<LanceDbStore>,
     embedding_config: xberg::EmbeddingConfig,
-    embedder: XbergTokenEmbedder,
+    embedder: Option<XbergTokenEmbedder>,
     embedding_ready: bool,
     audit: Arc<dyn AuditStore>,
     facade: Arc<hacienda_core::HaciendaFacade>,
     issuer: Arc<TrustedEditorRevisionIssuer>,
+    vault: Option<Arc<tokio::sync::Mutex<VaultIntegration>>>,
     documents: HashMap<String, StoredLocalDocument>,
 }
 
@@ -545,15 +1349,14 @@ impl LocalFullDocumentService {
         root: &Path,
         audit: Arc<dyn AuditStore>,
         parts: Arc<LocalRuntimeParts>,
+        vault: Option<Arc<tokio::sync::Mutex<VaultIntegration>>>,
     ) -> Result<Self, String> {
         let facade = Arc::clone(&parts.facade);
         let issuer = Arc::clone(&parts.issuer);
         let backend = parts.backend.clone();
         let store = Arc::clone(&parts.store);
         let embedding_cache = root.join("models/xberg-embeddings");
-        tokio::fs::create_dir_all(&embedding_cache)
-            .await
-            .map_err(|_| "LocalFull embedding cache is unavailable".to_owned())?;
+        let embedding_cache_available = tokio::fs::create_dir_all(&embedding_cache).await.is_ok();
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         let acceleration = Some(xberg::AccelerationConfig {
             provider: xberg::ExecutionProviderType::Cpu,
@@ -569,9 +1372,55 @@ impl LocalFullDocumentService {
             acceleration,
             ..Default::default()
         };
-        let embedder =
-            XbergTokenEmbedder::from_config(embedding_config.clone(), LOCAL_EMBEDDING_VERSION)
-                .map_err(|_| "LocalFull embedding model configuration is unavailable".to_owned())?;
+        let embedder = embedding_cache_available
+            .then(|| {
+                XbergTokenEmbedder::from_config(embedding_config.clone(), LOCAL_EMBEDDING_VERSION)
+            })
+            .and_then(Result::ok);
+        let mut documents = HashMap::new();
+        if let Some(vault) = &vault {
+            let vault = vault.lock().await;
+            vault
+                .verify_audit_chain()
+                .map_err(|e| format!("Vault audit verification failed: {e}"))?;
+            for (document_ref, version_ref) in vault
+                .active_documents()
+                .map_err(|e| format!("Vault catalogue restore failed: {e}"))?
+            {
+                let record = vault
+                    .version_record(&version_ref)
+                    .map_err(|e| format!("Vault version restore failed: {e}"))?
+                    .ok_or_else(|| "Active vault version is missing".to_owned())?;
+                if record.save_state != "saved" {
+                    return Err("Active vault version is not in a saved state".to_owned());
+                }
+                let snapshot = vault
+                    .read_projection(&version_ref)
+                    .map_err(|e| format!("Vault projection restore failed: {e}"))?;
+                let backend_document = backend
+                    .restore_document(&snapshot)
+                    .map_err(|e| format!("Vault projection is invalid: {e}"))?;
+                if backend_document.editor().document_ref != document_ref
+                    || backend_document.editor().version_ref != version_ref
+                {
+                    return Err("Vault projection references do not match its catalogue".to_owned());
+                }
+                documents.insert(
+                    document_ref.clone(),
+                    StoredLocalDocument {
+                        backend_document,
+                        binding: OriginalBinding {
+                            document_ref,
+                            version_ref,
+                            original_ref: opaque_reference("orig"),
+                            viewer_ref: opaque_reference("viewer"),
+                            capability_ref: opaque_reference("cap"),
+                        },
+                        review_required: record.approval_state != "approved",
+                    },
+                );
+            }
+        }
         Ok(Self {
             backend,
             store,
@@ -581,35 +1430,42 @@ impl LocalFullDocumentService {
             audit,
             facade,
             issuer,
-            documents: HashMap::new(),
+            vault,
+            documents,
         })
     }
 
     async fn ingest_path(
         &mut self,
         path: PathBuf,
-    ) -> Result<(DocumentProjectionResponse, OriginalBinding, PathBuf), String> {
-        if !self.embedding_ready {
-            return Err(
-                "Install or activate the local multilingual retrieval model first".to_owned(),
-            );
+    ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
+        if !path.file_name().is_some_and(is_supported_document) {
+            return Err("Selected document format is outside the local v1 allowlist".to_owned());
         }
         let filename = path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| "Selected document filename is invalid".to_owned())?
             .to_owned();
-        let mime_type = mime_type_for_filename(&filename);
+        let expected_mime = xberg::detect_mime_type(filename.clone(), false)
+            .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_document(&path).await?;
+        let detected_mime = xberg::detect_mime_type_from_bytes(&bytes)
+            .map_err(|_| "Selected document format could not be identified".to_owned())?;
+        if detected_mime != expected_mime && !is_generic_text_mime(&detected_mime, &expected_mime) {
+            return Err("File extension does not match the document content".to_owned());
+        }
         let result = self
             .facade
             .process(xberg::ExtractInput::from_bytes(
-                bytes,
-                mime_type,
-                Some(filename),
+                bytes.clone(), // clone for vault storage
+                expected_mime.clone(),
+                Some(filename.clone()),
             ))
             .await
             .map_err(|_| "LocalFull extraction or redaction failed closed".to_owned())?;
+        ensure_complete_local_extraction(&result.extraction)?;
+        let review_required = result.review_submitted > 0;
         let redacted = RedactedXbergDocument::from_hacienda_result(&result, 0)
             .map_err(|_| "LocalFull extraction did not produce a redacted document".to_owned())?;
         let document_ref = opaque_reference("doc");
@@ -623,15 +1479,54 @@ impl LocalFullDocumentService {
                 version_ref.clone(),
             )
             .map_err(|_| "Token-only document projection failed".to_owned())?;
-        self.backend
-            .persist_to_with_embedder(
-                self.store.as_ref(),
-                LOCAL_EMBEDDING_COLLECTION,
-                &document,
-                &self.embedder,
-            )
-            .await
-            .map_err(|_| "Token-only document embedding or persistence failed".to_owned())?;
+
+        // Store the complete token-only backend projection so restart can rebuild this view.
+        let projection_json = serde_json::to_string(&document)
+            .map_err(|_| "Failed to serialize token-only document projection".to_owned())?;
+
+        // Commit to vault if available
+        if let Some(vault) = &self.vault {
+            let mut vault = vault.lock().await;
+            let outcome = vault
+                .ingest_document(crate::vault_integration::VaultIngest {
+                    document_bytes: &bytes,
+                    projection: &projection_json,
+                    document_ref: &document_ref,
+                    version_ref: &version_ref,
+                    parent_version: None,
+                    expected_active_version: None,
+                    review_required,
+                    index_collection: LOCAL_EMBEDDING_COLLECTION,
+                })
+                .await
+                .map_err(|e| format!("Vault ingest failed: {e}"))?;
+
+            // Verify the commit
+            assert_eq!(outcome.document_ref, document_ref);
+            assert_eq!(outcome.version_ref, version_ref);
+        }
+
+        if self.embedding_ready && !review_required {
+            let indexed = self
+                .backend
+                .persist_to_with_embedder(
+                    self.store.as_ref(),
+                    LOCAL_EMBEDDING_COLLECTION,
+                    &document,
+                    self.embedder.as_ref().expect("ready model has an embedder"),
+                )
+                .await
+                .is_ok();
+            if indexed {
+                if let Some(vault) = &self.vault {
+                    if vault.lock().await.mark_indexed(&version_ref).is_err() {
+                        self.embedding_ready = false;
+                    }
+                }
+            } else {
+                self.embedding_ready = false;
+            }
+        }
         let binding = OriginalBinding {
             document_ref: document_ref.clone(),
             version_ref: version_ref.clone(),
@@ -639,35 +1534,76 @@ impl LocalFullDocumentService {
             viewer_ref: opaque_reference("viewer"),
             capability_ref: opaque_reference("cap"),
         };
-        let projection = document_projection(document.editor(), &binding)?;
+        let projection = document_projection(
+            document.editor(),
+            &binding,
+            review_required,
+            self.embedding_ready,
+        )?;
         self.documents.insert(
             document_ref,
             StoredLocalDocument {
                 backend_document: document,
                 binding: binding.clone(),
-                original_path: path.clone(),
+                review_required,
             },
         );
-        Ok((projection, binding, path))
+        Ok((projection, binding))
     }
 
-    fn load(&self, request: &LoadDocumentRequest) -> Result<DocumentProjectionResponse, String> {
+    fn list_documents(&self) -> Vec<LocalDocumentSummary> {
+        let mut documents = self
+            .documents
+            .iter()
+            .map(|(document_ref, stored)| LocalDocumentSummary {
+                document_ref: document_ref.clone(),
+                version_ref: stored.backend_document.editor().version_ref.clone(),
+                title_token_only: stored
+                    .backend_document
+                    .rag_document()
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Document sans titre".to_owned()),
+            })
+            .collect::<Vec<_>>();
+        documents.sort_by(|left, right| left.document_ref.cmp(&right.document_ref));
+        documents
+    }
+
+    fn load(
+        &mut self,
+        request: &LoadDocumentRequest,
+    ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         let stored = self
             .documents
-            .get(&request.document_ref)
-            .ok_or_else(|| "Document is not loaded in this LocalFull session".to_owned())?;
+            .get_mut(&request.document_ref)
+            .ok_or_else(|| "Document is not present in the local vault".to_owned())?;
         if stored.backend_document.editor().version_ref != request.version_ref {
             return Err("Document version is not available".to_owned());
         }
-        document_projection(stored.backend_document.editor(), &stored.binding)
+        let binding = OriginalBinding {
+            document_ref: request.document_ref.clone(),
+            version_ref: request.version_ref.clone(),
+            original_ref: opaque_reference("orig"),
+            viewer_ref: opaque_reference("viewer"),
+            capability_ref: opaque_reference("cap"),
+        };
+        let projection = document_projection(
+            stored.backend_document.editor(),
+            &binding,
+            stored.review_required,
+            self.embedding_ready,
+        )?;
+        stored.binding = binding.clone();
+        Ok((projection, binding))
     }
 
-    fn binding_for(&self, document_ref: &str) -> Result<(OriginalBinding, PathBuf), String> {
+    fn binding_for(&self, document_ref: &str) -> Result<OriginalBinding, String> {
         let stored = self
             .documents
             .get(document_ref)
             .ok_or_else(|| "Document is not loaded in this LocalFull session".to_owned())?;
-        Ok((stored.binding.clone(), stored.original_path.clone()))
+        Ok(stored.binding.clone())
     }
 
     async fn save(&mut self, request: SaveDocumentRequest) -> Result<SaveDocumentResponse, String> {
@@ -678,48 +1614,143 @@ impl LocalFullDocumentService {
         if base.backend_document.editor().version_ref != request.version_ref {
             return Err("Document version is stale".to_owned());
         }
+        if base.review_required {
+            return Err("Document requires review before a new version can be saved".to_owned());
+        }
         let base_document = base.backend_document.clone();
         let revision = self
             .issuer
             .issue(&base_document, &request.editor)
             .await
             .map_err(|_| "Editor save failed closed at the PII pipeline".to_owned())?;
-        let saved = self
+        let version_ref = self
             .backend
-            .append_editor_revision_with_embedder(
-                self.audit.as_ref(),
-                self.store.as_ref(),
-                LOCAL_EMBEDDING_COLLECTION,
-                &base_document,
-                &revision,
-                &self.embedder,
-            )
-            .await
-            .map_err(|_| "Editor version could not be appended".to_owned())?;
+            .editor_revision_version_id(&base_document, &revision)
+            .map_err(|_| "Editor version reference could not be created".to_owned())?;
         let next_document = self
             .backend
-            .document_for_editor_revision(&base_document, &revision, &saved.version_id)
+            .document_for_editor_revision(&base_document, &revision, &version_ref)
             .map_err(|_| "Saved version projection failed".to_owned())?;
+
+        let projection_json = serde_json::to_string(&next_document)
+            .map_err(|_| "Failed to serialize token-only document projection".to_owned())?;
+
+        // SQLite commits the version before the derived LanceDB index is changed.
+        if let Some(vault) = &self.vault {
+            let mut vault = vault.lock().await;
+            let outcome = vault
+                .commit_revision(crate::vault_integration::VaultRevision {
+                    document_ref: &request.document_ref,
+                    version_ref: &version_ref,
+                    parent_version: &request.version_ref,
+                    expected_active_version: &request.version_ref,
+                    projection: &projection_json,
+                    review_required: base.review_required,
+                    index_collection: LOCAL_EMBEDDING_COLLECTION,
+                })
+                .await
+                .map_err(|e| format!("Vault revision commit failed: {e}"))?;
+
+            if outcome.document_ref != request.document_ref
+                || outcome.version_ref != version_ref
+                || outcome.previous_active_version.as_deref() != Some(request.version_ref.as_str())
+                || outcome.active_version != version_ref
+            {
+                return Err("Vault committed an unexpected document revision".to_owned());
+            }
+
+            let indexed = if let Some(embedder) = &self.embedder {
+                self.backend
+                    .append_editor_revision_with_embedder(
+                        self.audit.as_ref(),
+                        self.store.as_ref(),
+                        LOCAL_EMBEDDING_COLLECTION,
+                        &base_document,
+                        &revision,
+                        embedder,
+                    )
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
+            if indexed {
+                if vault.mark_indexed(&version_ref).is_err() {
+                    self.embedding_ready = false;
+                }
+            } else {
+                self.embedding_ready = false;
+            }
+        } else {
+            self.backend
+                .append_editor_revision_with_embedder(
+                    self.audit.as_ref(),
+                    self.store.as_ref(),
+                    LOCAL_EMBEDDING_COLLECTION,
+                    &base_document,
+                    &revision,
+                    self.embedder
+                        .as_ref()
+                        .ok_or_else(|| "Local retrieval model is unavailable".to_owned())?,
+                )
+                .await
+                .map_err(|_| "Editor version could not be appended".to_owned())?;
+        }
+
         if let Some(stored) = self.documents.get_mut(&request.document_ref) {
             stored.backend_document = next_document;
-            stored.binding.version_ref = saved.version_id.clone();
+            stored.binding.version_ref = version_ref.clone();
+            stored.binding.original_ref = opaque_reference("orig");
+            stored.binding.viewer_ref = opaque_reference("viewer");
             stored.binding.capability_ref = opaque_reference("cap");
         }
         Ok(SaveDocumentResponse {
-            document_id: saved.document_id,
-            version_id: saved.version_id,
+            document_id: request.document_ref,
+            version_id: version_ref,
             parent_version_id: request.version_ref,
-            idempotent: saved.idempotent,
+            idempotent: false,
         })
     }
 
     async fn install_embedding_model(&mut self) -> Result<(), String> {
+        if self.embedding_ready {
+            return Ok(());
+        }
+        self.embedding_ready = false;
+        let embedder = self
+            .embedder
+            .as_ref()
+            .ok_or_else(|| "LocalFull embedding model configuration is unavailable".to_owned())?;
         let model = self.embedding_config.model.clone();
         let cache_dir = self.embedding_config.cache_dir.clone();
         tokio::task::spawn_blocking(move || xberg::embeddings::warm_model(&model, cache_dir))
             .await
             .map_err(|_| "LocalFull embedding model initialization failed".to_owned())?
             .map_err(|_| "LocalFull multilingual embedding model could not be loaded".to_owned())?;
+        let documents: Vec<_> = self
+            .documents
+            .values()
+            .filter(|stored| !stored.review_required)
+            .map(|stored| stored.backend_document.clone())
+            .collect();
+        for document in documents {
+            self.backend
+                .persist_to_with_embedder(
+                    self.store.as_ref(),
+                    LOCAL_EMBEDDING_COLLECTION,
+                    &document,
+                    embedder,
+                )
+                .await
+                .map_err(|_| "Token-only document backfill into local RAG failed".to_owned())?;
+            if let Some(vault) = &self.vault {
+                vault
+                    .lock()
+                    .await
+                    .mark_indexed(&document.editor().version_ref)
+                    .map_err(|_| "Local vault could not acknowledge the RAG index".to_owned())?;
+            }
+        }
         self.embedding_ready = true;
         Ok(())
     }
@@ -755,6 +1786,8 @@ impl LocalFullDocumentService {
         let tokenized_query = self.redact_local_text(&request.query).await?;
         let query_vector = self
             .embedder
+            .as_ref()
+            .ok_or_else(|| "Local retrieval model is unavailable".to_owned())?
             .embed(&[TokenOnlyText::from_token_only(tokenized_query.clone())])
             .await
             .map_err(|_| "Local search embedding failed closed".to_owned())?
@@ -784,8 +1817,21 @@ impl LocalFullDocumentService {
             )
             .await
             .map_err(|_| "Local hybrid search failed closed".to_owned())?;
+        let active_chunk_ids: HashSet<_> = self
+            .documents
+            .values()
+            .flat_map(|stored| stored.backend_document.chunks())
+            .filter_map(|chunk| chunk.external_id.as_deref())
+            .collect();
         let mut results = Vec::with_capacity(output.chunks.len());
         for chunk in output.chunks {
+            if !chunk
+                .external_id
+                .as_deref()
+                .is_some_and(|external_id| active_chunk_ids.contains(external_id))
+            {
+                continue;
+            }
             let Some(content) = chunk.content else {
                 continue;
             };
@@ -810,6 +1856,129 @@ impl LocalFullDocumentService {
             });
         }
         Ok(LocalSearchResponse { results })
+    }
+}
+
+fn ensure_complete_local_extraction(extraction: &xberg::ExtractionResult) -> Result<(), String> {
+    if extraction.results.len() == 1 && extraction.errors.is_empty() {
+        Ok(())
+    } else {
+        Err("LocalFull extraction failed closed".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod local_extraction_validation_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_tessdata_requires_both_configured_languages() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("eng.traineddata"), b"eng").unwrap();
+        assert!(validate_bundled_tessdata_dir(dir.path()).is_err());
+
+        std::fs::write(dir.path().join("fra.traineddata"), b"fra").unwrap();
+        assert!(validate_bundled_tessdata_dir(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn bundled_fra_eng_tessdata_ocr_works_without_runtime_download() {
+        use std::process::Command;
+
+        const OFFLINE_OCR_CHILD: &str = "HACIENDA_OFFLINE_OCR_TEST_CHILD";
+        let tessdata_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/tessdata");
+        validate_bundled_tessdata_dir(&tessdata_dir).unwrap();
+        let xberg_cache = tempfile::tempdir().expect("isolated Xberg cache");
+        let output = Command::new(env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "local_extraction_validation_tests::bundled_fra_eng_tessdata_ocr_child",
+                "--nocapture",
+            ])
+            .env(OFFLINE_OCR_CHILD, "1")
+            .env("TESSDATA_PREFIX", &tessdata_dir)
+            .env("XBERG_CACHE_DIR", xberg_cache.path())
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("all_proxy", "http://127.0.0.1:9")
+            .env("NO_PROXY", "localhost,127.0.0.1,::1")
+            .output()
+            .expect("run offline OCR child");
+        assert!(
+            output.status.success(),
+            "offline OCR child failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !xberg_cache.path().join("tessdata").exists(),
+            "OCR unexpectedly materialized language packs in the Xberg cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn bundled_fra_eng_tessdata_ocr_child() {
+        if env::var_os("HACIENDA_OFFLINE_OCR_TEST_CHILD").is_none() {
+            return;
+        }
+        let tessdata_dir = env::var_os("TESSDATA_PREFIX")
+            .map(PathBuf::from)
+            .expect("parent test must set TESSDATA_PREFIX");
+        validate_bundled_tessdata_dir(&tessdata_dir).unwrap();
+
+        let mut config = xberg::ExtractionConfig::default();
+        config.force_ocr = true;
+        config.use_cache = false;
+        config.ocr = Some(xberg::OcrConfig {
+            backend: "tesseract".to_owned(),
+            language: vec!["fra".to_owned(), "eng".to_owned()],
+            ..Default::default()
+        });
+        let extracted = xberg::extract(
+            xberg::ExtractInput::from_bytes(
+                include_bytes!("../tests/fixtures/ocr-fra-eng.png").to_vec(),
+                "image/png",
+                None,
+            ),
+            &config,
+        )
+        .await
+        .expect("bundled language packs should initialize Tesseract offline");
+
+        assert!(extracted.errors.is_empty(), "{:?}", extracted.errors);
+        assert_eq!(extracted.results.len(), 1);
+        let text = extracted.results[0].content.to_lowercase();
+        assert!(text.contains("bonjour"), "OCR output: {text}");
+        assert!(text.contains("hacienda"), "OCR output: {text}");
+    }
+
+    #[test]
+    fn rejects_missing_multiple_or_partial_extraction_results() {
+        assert!(ensure_complete_local_extraction(&xberg::ExtractionResult::default()).is_err());
+
+        let multiple = xberg::ExtractionResult {
+            results: vec![Default::default(), Default::default()],
+            ..Default::default()
+        };
+        assert!(ensure_complete_local_extraction(&multiple).is_err());
+
+        let mut partial = xberg::ExtractionResult::default();
+        partial.results.push(Default::default());
+        partial.errors.push(xberg::ExtractionErrorItem {
+            index: 0,
+            code: 1,
+            error_type: "synthetic_failure".to_owned(),
+            source: "synthetic".to_owned(),
+            message: "synthetic failure".to_owned(),
+        });
+        assert!(ensure_complete_local_extraction(&partial).is_err());
+
+        let mut complete = xberg::ExtractionResult::default();
+        complete.results.push(Default::default());
+        assert!(ensure_complete_local_extraction(&complete).is_ok());
     }
 }
 
@@ -841,29 +2010,19 @@ fn opaque_reference(prefix: &str) -> String {
     format!("{prefix}_{}", &digest[..24])
 }
 
-fn mime_type_for_filename(filename: &str) -> String {
-    match filename
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "pdf" => "application/pdf",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "txt" | "md" | "markdown" => "text/plain",
-        "csv" => "text/csv",
-        "json" => "application/json",
-        _ => "application/octet-stream",
-    }
-    .to_owned()
+fn is_generic_text_mime(detected: &str, expected: &str) -> bool {
+    detected == "text/plain"
+        && matches!(
+            expected,
+            "text/plain" | "text/markdown" | "text/csv" | "application/json"
+        )
 }
 
 fn document_projection(
     editor: &EditorEnvelope,
     binding: &OriginalBinding,
+    review_required: bool,
+    rag_ready: bool,
 ) -> Result<DocumentProjectionResponse, String> {
     Ok(DocumentProjectionResponse {
         schema_version: editor.schema.clone(),
@@ -882,6 +2041,8 @@ fn document_projection(
             .map_err(|_| "Search projection is invalid".to_owned())?,
         provenance: serde_json::to_value(&editor.provenance)
             .map_err(|_| "Provenance projection is invalid".to_owned())?,
+        review_required,
+        rag_ready,
     })
 }
 
@@ -889,15 +2050,21 @@ struct LocalFullDocumentState {
     root: PathBuf,
     audit: Option<Arc<dyn AuditStore>>,
     runtime: LocalFullRuntime,
+    vault: Option<Arc<tokio::sync::Mutex<VaultIntegration>>>,
     service: tokio::sync::Mutex<Option<LocalFullDocumentService>>,
 }
 
 impl LocalFullDocumentState {
-    fn new(root: PathBuf, audit: Option<Arc<dyn AuditStore>>) -> Self {
+    fn new(
+        root: PathBuf,
+        audit: Option<Arc<dyn AuditStore>>,
+        vault: Option<Arc<tokio::sync::Mutex<VaultIntegration>>>,
+    ) -> Self {
         Self {
             runtime: LocalFullRuntime::new(root.clone()),
             root,
             audit,
+            vault,
             service: tokio::sync::Mutex::const_new(None),
         }
     }
@@ -913,7 +2080,9 @@ impl LocalFullDocumentState {
                 .map(Arc::clone)
                 .ok_or_else(|| "LocalFull audit store is unavailable".to_owned())?;
             let parts = self.runtime.parts().await?;
-            *service = Some(LocalFullDocumentService::new(&self.root, audit, parts).await?);
+            *service = Some(
+                LocalFullDocumentService::new(&self.root, audit, parts, self.vault.clone()).await?,
+            );
         }
         Ok(service)
     }
@@ -1094,11 +2263,14 @@ struct HaciendaLocalRedactor {
 
 impl HaciendaLocalRedactor {
     fn new() -> Result<Self, RedactionError> {
-        Self::from_key_store_at(Arc::new(OsCredentialKeyStore), None)
+        Self::from_key_store_at(Arc::new(OsCredentialKeyStore(None)), None)
     }
 
     fn new_with_app_data_dir(app_data_dir: &Path) -> Result<Self, RedactionError> {
-        Self::from_key_store_at(Arc::new(OsCredentialKeyStore), Some(app_data_dir))
+        Self::from_key_store_at(
+            Arc::new(OsCredentialKeyStore(Some(app_data_dir.to_owned()))),
+            Some(app_data_dir),
+        )
     }
 
     /// Test-only compatibility seam for viewer/token tests that do not exercise
@@ -1708,7 +2880,6 @@ impl DesktopOpener for SystemDesktopOpener {
 }
 
 struct OriginalBindingEntry {
-    path: PathBuf,
     expires_at: Instant,
     consumed: bool,
 }
@@ -1716,21 +2887,45 @@ struct OriginalBindingEntry {
 struct NativeOriginalViewer {
     bindings: Mutex<HashMap<OriginalBinding, OriginalBindingEntry>>,
     opener: Arc<dyn DesktopOpener>,
+    original_content: Arc<OriginalContentReader>,
 }
 
+type OriginalContentReader =
+    dyn Fn(&str) -> Result<Zeroizing<Vec<u8>>, OriginalViewerError> + Send + Sync;
+
 impl NativeOriginalViewer {
-    fn new(opener: Arc<dyn DesktopOpener>) -> Self {
+    fn new(
+        opener: Arc<dyn DesktopOpener>,
+        vault: Arc<tokio::sync::Mutex<VaultIntegration>>,
+    ) -> Self {
+        Self::with_reader(
+            opener,
+            Arc::new(move |version_ref| {
+                let vault = vault.blocking_lock();
+                let mut output = Zeroizing::new(Vec::new());
+                vault
+                    .read_original(version_ref, &mut output)
+                    .map_err(|_| OriginalViewerError::Unavailable)?;
+                Ok(output)
+            }),
+        )
+    }
+
+    fn with_reader(
+        opener: Arc<dyn DesktopOpener>,
+        original_content: Arc<OriginalContentReader>,
+    ) -> Self {
         Self {
             bindings: Mutex::new(HashMap::new()),
             opener,
+            original_content,
         }
     }
 
-    fn register(&self, binding: OriginalBinding, path: PathBuf) {
+    fn register(&self, binding: OriginalBinding) {
         self.bindings.lock().expect("binding lock").insert(
             binding,
             OriginalBindingEntry {
-                path,
                 expires_at: Instant::now() + Duration::from_secs(300),
                 consumed: false,
             },
@@ -1741,7 +2936,7 @@ impl NativeOriginalViewer {
 trait OriginalViewerAdapter: Send + Sync {
     fn authorize_original(&self, request: &OpenOriginalRequest) -> Result<(), OriginalViewerError>;
     fn open_original(&self, request: &OpenOriginalRequest) -> Result<(), OriginalViewerError>;
-    fn register_original(&self, binding: OriginalBinding, path: PathBuf);
+    fn register_original(&self, binding: OriginalBinding);
 }
 
 impl OriginalViewerAdapter for NativeOriginalViewer {
@@ -1761,13 +2956,10 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
             .bindings
             .lock()
             .map_err(|_| OriginalViewerError::Unavailable)?;
-        let entry = bindings
+        bindings
             .get(&binding)
             .filter(|entry| !entry.consumed && entry.expires_at > Instant::now())
             .ok_or(OriginalViewerError::Unauthorized)?;
-        if !entry.path.is_file() {
-            return Err(OriginalViewerError::Unavailable);
-        }
         Ok(())
     }
 
@@ -1798,20 +2990,29 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
         let entry = bindings
             .get_mut(&binding)
             .ok_or(OriginalViewerError::Unauthorized)?;
-        let path = entry.path.clone();
-        if !path.is_file() {
-            return Err(OriginalViewerError::Unavailable);
-        }
         entry.consumed = true;
         drop(bindings);
-        self.opener
-            .open(&path)
+
+        // Read the original from the vault and write to a temporary file
+        let original_bytes = (self.original_content)(&request.version_ref)?;
+
+        // Write to a temporary file and open it
+        let temp_path =
+            std::env::temp_dir().join(format!("hacienda-original-{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&temp_path, original_bytes.as_slice())
             .map_err(|_| OriginalViewerError::OpenFailed)?;
+
+        let open_result = self.opener.open(&temp_path);
+
+        // Clean up the temporary file
+        let _ = std::fs::remove_file(&temp_path);
+
+        open_result.map_err(|_| OriginalViewerError::OpenFailed)?;
         Ok(())
     }
 
-    fn register_original(&self, binding: OriginalBinding, path: PathBuf) {
-        self.register(binding, path);
+    fn register_original(&self, binding: OriginalBinding) {
+        self.register(binding);
     }
 }
 
@@ -1829,7 +3030,7 @@ impl OriginalViewerAdapter for FailClosedOriginalViewer {
         Err(OriginalViewerError::Unavailable)
     }
 
-    fn register_original(&self, _binding: OriginalBinding, _path: PathBuf) {}
+    fn register_original(&self, _binding: OriginalBinding) {}
 }
 
 struct OriginalViewerCommandState {
@@ -1845,15 +3046,21 @@ impl OriginalViewerCommandState {
         }
     }
 
-    fn native(audit_store: Arc<dyn AuditStore>) -> Self {
+    fn native(
+        audit_store: Arc<dyn AuditStore>,
+        vault: Arc<tokio::sync::Mutex<VaultIntegration>>,
+    ) -> Self {
         Self {
-            adapter: Arc::new(NativeOriginalViewer::new(Arc::new(SystemDesktopOpener))),
+            adapter: Arc::new(NativeOriginalViewer::new(
+                Arc::new(SystemDesktopOpener),
+                vault,
+            )),
             audit_store: Some(audit_store),
         }
     }
 
-    fn register_original(&self, binding: OriginalBinding, path: PathBuf) {
-        self.adapter.register_original(binding, path);
+    fn register_original(&self, binding: OriginalBinding) {
+        self.adapter.register_original(binding);
     }
 }
 
@@ -2359,8 +3566,41 @@ async fn pick_document(
     let service = service
         .as_mut()
         .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
-    let (projection, binding, original_path) = service.ingest_path(path).await?;
-    originals.register_original(binding, original_path);
+    let (projection, binding) = service.ingest_path(path).await?;
+    originals.register_original(binding);
+    Ok(projection)
+}
+
+#[tauri::command(rename = "pick-local-dossier")]
+async fn pick_local_dossier(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalDossierState>,
+) -> Result<LocalDossierInventory, String> {
+    require_main_window(&window)?;
+    let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await else {
+        return Err("Dossier selection was cancelled".to_owned());
+    };
+    let (inventory, indexed) = scan_local_dossier(folder.path())?;
+    state.replace(indexed)?;
+    Ok(inventory)
+}
+
+#[tauri::command(rename = "ingest-dossier-entry")]
+async fn ingest_dossier_entry(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalFullDocumentState>,
+    dossiers: tauri::State<'_, LocalDossierState>,
+    originals: tauri::State<'_, OriginalViewerCommandState>,
+    request: IngestDossierEntryRequest,
+) -> Result<DocumentProjectionResponse, String> {
+    require_main_window(&window)?;
+    let path = dossiers.path_for(&request.dossier_ref, &request.entry_ref)?;
+    let mut service = state.service().await?;
+    let service = service
+        .as_mut()
+        .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
+    let (projection, binding) = service.ingest_path(path).await?;
+    originals.register_original(binding);
     Ok(projection)
 }
 
@@ -2410,14 +3650,30 @@ async fn search_local_documents(
 async fn load_document(
     window: WebviewWindow,
     state: tauri::State<'_, LocalFullDocumentState>,
+    originals: tauri::State<'_, OriginalViewerCommandState>,
     request: LoadDocumentRequest,
 ) -> Result<DocumentProjectionResponse, String> {
     require_main_window(&window)?;
+    let mut service = state.service().await?;
+    let (projection, binding) = service
+        .as_mut()
+        .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?
+        .load(&request)?;
+    originals.register_original(binding);
+    Ok(projection)
+}
+
+#[tauri::command(rename = "list-local-documents")]
+async fn list_local_documents(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalFullDocumentState>,
+) -> Result<Vec<LocalDocumentSummary>, String> {
+    require_main_window(&window)?;
     let service = state.service().await?;
-    service
+    Ok(service
         .as_ref()
         .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?
-        .load(&request)
+        .list_documents())
 }
 
 #[tauri::command(rename = "save-document")]
@@ -2434,8 +3690,8 @@ async fn save_document(
         .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
     let document_ref = request.document_ref.clone();
     let saved = service.save(request).await?;
-    let (binding, path) = service.binding_for(&document_ref)?;
-    originals.register_original(binding, path);
+    let binding = service.binding_for(&document_ref)?;
+    originals.register_original(binding);
     Ok(saved)
 }
 
@@ -2763,10 +4019,28 @@ fn main() {
     tauri::Builder::default()
         .setup(|app| {
             configure_bundled_onnxruntime(app);
+            configure_bundled_tessdata(app)?;
             let app_data_dir = app
                 .path()
                 .app_local_data_dir()
                 .map_err(|_| "LocalFull storage path is unavailable")?;
+
+            // Initialize vault key and integration
+            let vault_key = VaultKeyResolver::load_or_create(&app_data_dir)
+                .map_err(|e| format!("Failed to load or create vault key: {e}"))?;
+            let vault = Arc::new(tokio::sync::Mutex::new(
+                VaultIntegration::open(
+                    &app_data_dir,
+                    vault_key,
+                    "local-full-installation".to_string(),
+                    "local-full-vault".to_string(),
+                    "local-full".to_string(),
+                    LOCAL_AUDIT_CONFIG_HASH.to_string(),
+                    VaultLimits::default(),
+                )
+                .map_err(|e| format!("Failed to open vault: {e}"))?,
+            ));
+
             let (provider_state, viewer_state) =
                 ProviderCommandState::runtime_with_viewer(Some(&app_data_dir));
             app.manage(provider_state);
@@ -2791,7 +4065,9 @@ fn main() {
             app.manage(LocalFullDocumentState::new(
                 app_data_dir.clone(),
                 audit_store.as_ref().map(Arc::clone),
+                Some(vault.clone()),
             ));
+            app.manage(LocalDossierState::default());
             // Email shares the document runtime's facade, resolver, RAG store
             // and audit store; it is not a second PII authority (P0.5).
             app.manage(LocalFullEmailState::new(
@@ -2802,7 +4078,7 @@ fn main() {
             // absent (commands fail closed) unless this is a TeamOnPremise install.
             app.manage(TeamEmailState::new(team_email_client_from_environment()));
             if let Some(store) = audit_store {
-                app.manage(OriginalViewerCommandState::native(store));
+                app.manage(OriginalViewerCommandState::native(store, vault));
             } else {
                 app.manage(OriginalViewerCommandState::fail_closed());
             }
@@ -2818,9 +4094,12 @@ fn main() {
             pseudonymize_selection,
             local_pii_status,
             pick_document,
+            pick_local_dossier,
+            ingest_dossier_entry,
             install_local_rag_model,
             search_local_documents,
             load_document,
+            list_local_documents,
             save_document,
             email_accounts,
             email_mailboxes,
@@ -3502,10 +4781,15 @@ mod tests {
     #[test]
     fn native_viewer_requires_exact_document_version_and_capability_binding() {
         let opener = Arc::new(RecordingOpener(Mutex::new(None)));
-        let viewer = NativeOriginalViewer::new(opener.clone());
-        let path = std::env::temp_dir().join("hacienda-original-viewer-test.txt");
-        std::fs::write(&path, "synthetic PII must stay outside renderer").expect("fixture");
-        viewer.register(OriginalBinding::from(&request()), path.clone());
+        let viewer = NativeOriginalViewer::with_reader(
+            opener.clone(),
+            Arc::new(|_| {
+                Ok(Zeroizing::new(
+                    b"synthetic PII must stay outside renderer".to_vec(),
+                ))
+            }),
+        );
+        viewer.register(OriginalBinding::from(&request()));
 
         let mut wrong_version = request();
         wrong_version.version_ref = "version-other".into();
@@ -3515,17 +4799,29 @@ mod tests {
         );
 
         viewer.open_original(&request()).expect("authorized open");
-        assert_eq!(opener.0.lock().expect("opener lock").as_ref(), Some(&path));
+        let opened_path = opener
+            .0
+            .lock()
+            .expect("opener lock")
+            .clone()
+            .expect("opener received a temporary file");
+        assert_ne!(
+            opened_path,
+            std::env::temp_dir().join("hacienda-original-viewer-test.txt")
+        );
+        assert!(!opened_path.exists(), "temporary original must be removed");
         let response = serde_json::to_string(&OpenOriginalResponse { opened: true })
             .expect("response serializes");
         assert_eq!(response, "{\"opened\":true}");
-        assert!(!response.contains(path.to_string_lossy().as_ref()));
-        std::fs::remove_file(path).expect("cleanup");
+        assert!(!response.contains(opened_path.to_string_lossy().as_ref()));
     }
 
     #[test]
     fn native_viewer_rejects_empty_refs_before_resolution() {
-        let viewer = NativeOriginalViewer::new(Arc::new(RecordingOpener(Mutex::new(None))));
+        let viewer = NativeOriginalViewer::with_reader(
+            Arc::new(RecordingOpener(Mutex::new(None))),
+            Arc::new(|_| Ok(Zeroizing::new(b"synthetic".to_vec()))),
+        );
         let mut request = request();
         request.capability_ref.clear();
         assert_eq!(
@@ -3536,11 +4832,11 @@ mod tests {
 
     #[test]
     fn failed_original_launch_still_consumes_one_shot_binding() {
-        let viewer = NativeOriginalViewer::new(Arc::new(FailingOpener));
-        let path =
-            std::env::temp_dir().join(format!("hacienda-viewer-{}.txt", uuid::Uuid::new_v4()));
-        std::fs::write(&path, b"synthetic fixture").expect("fixture");
-        viewer.register(OriginalBinding::from(&request()), path.clone());
+        let viewer = NativeOriginalViewer::with_reader(
+            Arc::new(FailingOpener),
+            Arc::new(|_| Ok(Zeroizing::new(b"synthetic fixture".to_vec()))),
+        );
+        viewer.register(OriginalBinding::from(&request()));
 
         viewer.authorize_original(&request()).expect("authorized");
         assert_eq!(
@@ -3551,7 +4847,6 @@ mod tests {
             viewer.open_original(&request()),
             Err(OriginalViewerError::Unauthorized)
         );
-        std::fs::remove_file(path).expect("cleanup");
     }
 
     #[test]

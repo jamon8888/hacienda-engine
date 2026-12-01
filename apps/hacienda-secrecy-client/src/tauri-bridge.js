@@ -10,15 +10,17 @@
 /** @typedef {{ documentRef: string, versionRef: string, originalRef: string, viewerRef: string, capabilityRef: string }} OpenOriginalReferences */
 /** @typedef {{ tokenized: TokenizedText, references: OpaqueTokenReference[] }} OpenLocalViewerRequest */
 /** @typedef {{ provider_send_enabled: boolean, detector: "local_model" | "regex_only" }} LocalPiiStatus */
-/** @typedef {{ schema_version: string, document_id: string, version_id: string, source: { mime_type: string, original_ref: string, viewer_ref: string, capability_ref: string }, metadata_token_only: Record<string, unknown>, editor: Record<string, unknown>, search_projection: Record<string, unknown>, provenance: Record<string, unknown> }} DocumentProjection */
+/** @typedef {{ schema_version: string, document_id: string, version_id: string, source: { mime_type: string, original_ref: string, viewer_ref: string, capability_ref: string }, metadata_token_only: Record<string, unknown>, editor: Record<string, unknown>, search_projection: Record<string, unknown>, provenance: Record<string, unknown>, review_required?: boolean, rag_ready?: boolean }} DocumentProjection */
+/** @typedef {{ reference: string, relative_path: string, kind: "file" | "directory" | "link" | "special" | "unknown", status: "discovered" | "excluded" | "failed" | "processing" | "needs_review" | "ready", reason: string | null }} LocalDossierEntry */
+/** @typedef {{ dossier_ref: string, entries: LocalDossierEntry[], complete: boolean }} LocalDossierInventory */
 /** @typedef {{ source_ref: string, mailbox_ref: string, operation: { operation: string }, privacy_mode?: string, dossier_id?: string }} TeamIngestRequest */
 /** @typedef {{ job_id: string }} TeamJobRequest */
 /** @typedef {{ source_ref: string, mailbox_ref: string, query_text: string, top_k?: number, dossier_id?: string }} TeamSearchRequest */
 /** @typedef {{ document_ref: string, email_ref: string, token_ref: string, attachment_ref?: string, purpose?: string }} TeamViewerCapabilityRequest */
 /** @typedef {{ capability_ref: string }} TeamViewerActionRequest */
-/** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | { document_ref: string, version_ref: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
+/** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | { dossier_ref: string, entry_ref: string } | { document_ref: string, version_ref: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
 /** @typedef {{ title_token_only: string, content_token_only: string, ordinal: number, score: number }} LocalSearchResult */
-/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "install-local-rag-model" | "search-local-documents" | "load-document" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
+/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "ingest-dossier-entry" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
 /** @typedef {{ sequence: number, text: string, references: OpaqueTokenReference[] }} TokenizedChunk */
 /** @typedef {{ source_ref: string, mailbox_refs: string[] }} TeamEmailSource */
 /** @typedef {{ sources: TeamEmailSource[] }} TeamEmailSourcesResponse */
@@ -166,6 +168,16 @@ function isOpaqueReference(value) {
     !value.includes("/") && !value.includes("\\") && !value.includes("file:");
 }
 
+/** @param {unknown} value @returns {value is LocalDossierEntry["kind"]} */
+function isLocalDossierKind(value) {
+  return typeof value === "string" && ["file", "directory", "link", "special", "unknown"].includes(value);
+}
+
+/** @param {unknown} value @returns {value is "discovered" | "excluded" | "failed"} */
+function isLocalDossierStatus(value) {
+  return typeof value === "string" && ["discovered", "excluded", "failed"].includes(value);
+}
+
 /** @param {unknown} value @returns {value is DocumentProjection} */
 function isDocumentProjection(value) {
   if (!isRecord(value) || typeof value.schema_version !== "string" ||
@@ -174,7 +186,9 @@ function isDocumentProjection(value) {
       !isOpaqueReference(value.source.original_ref) || !isOpaqueReference(value.source.viewer_ref) ||
       !isOpaqueReference(value.source.capability_ref) ||
       !isRecord(value.metadata_token_only) || !isRecord(value.editor) ||
-      value.editor.type !== "doc" || !isRecord(value.search_projection) || !isRecord(value.provenance)) {
+      value.editor.type !== "doc" || !isRecord(value.search_projection) || !isRecord(value.provenance) ||
+      (value.review_required !== undefined && typeof value.review_required !== "boolean") ||
+      (value.rag_ready !== undefined && typeof value.rag_ready !== "boolean")) {
     return false;
   }
   return true;
@@ -203,6 +217,51 @@ function readDocumentProjection(response) {
   };
   normalize(editor);
   return { ...projection, editor };
+}
+
+/** @param {unknown} response @returns {{ document_ref: string, version_ref: string, title_token_only: string }[]} */
+function readLocalDocumentSummaries(response) {
+  if (!Array.isArray(response) || response.length > 100_000) {
+    throw new Error("Invalid local document catalogue");
+  }
+  return response.map((item) => {
+    if (!isRecord(item) || !isOpaqueReference(item.document_ref) ||
+        !isOpaqueReference(item.version_ref) || typeof item.title_token_only !== "string") {
+      throw new Error("Invalid local document summary");
+    }
+    return {
+      document_ref: item.document_ref,
+      version_ref: item.version_ref,
+      title_token_only: item.title_token_only,
+    };
+  });
+}
+
+/** @param {unknown} response @returns {LocalDossierInventory} */
+function readLocalDossierInventory(response) {
+  if (!isRecord(response) || !isOpaqueReference(response.dossier_ref) ||
+      !Array.isArray(response.entries) || response.entries.length > 20_000 ||
+      typeof response.complete !== "boolean") {
+    throw new Error("Invalid local dossier inventory");
+  }
+  const entries = response.entries.map((entry) => {
+    if (!isRecord(entry) || !isOpaqueReference(entry.reference) ||
+        typeof entry.relative_path !== "string" || entry.relative_path.length === 0 ||
+        entry.relative_path.split(/[\\/]/).includes("..") ||
+        /^(?:[A-Za-z]:[\\/]|[\\/]{2}|\/)/.test(entry.relative_path) ||
+        !isLocalDossierKind(entry.kind) || !isLocalDossierStatus(entry.status) ||
+        !(entry.reason === null || typeof entry.reason === "string")) {
+      throw new Error("Invalid local dossier entry");
+    }
+    return {
+      reference: entry.reference,
+      relative_path: entry.relative_path,
+      kind: entry.kind,
+      status: entry.status,
+      reason: entry.reason,
+    };
+  });
+  return { dossier_ref: response.dossier_ref, entries, complete: response.complete };
 }
 
 /**
@@ -534,9 +593,12 @@ export function tokenizedTextToDocument(tokenizedText) {
  *   pseudonymizeSelection: (request: { category: string, value: string }) => Promise<TokenizedText>,
  *   localPiiStatus: () => Promise<LocalPiiStatus>,
  *   pickDocument: () => Promise<DocumentProjection>,
+ *   pickLocalDossier: () => Promise<LocalDossierInventory>,
+ *   ingestDossierEntry: (request: { dossierRef: string, entryRef: string }) => Promise<DocumentProjection>,
  *   installLocalRagModel: () => Promise<{ ready: true, model: "xberg:preset:multilingual" }>,
  *   searchLocalDocuments: (query: string) => Promise<LocalSearchResult[]>,
  *   loadDocument: (request: { documentRef: string, versionRef: string }) => Promise<DocumentProjection>,
+ *   listLocalDocuments: () => Promise<Array<{ document_ref: string, version_ref: string, title_token_only: string }>>,
  *   saveDocument: (request: { documentRef: string, versionRef: string, editor: Record<string, unknown> }) => Promise<{ document_id: string, version_id: string, parent_version_id: string, idempotent: boolean }>,
  *   teamEmailSources: () => Promise<TeamEmailSourcesResponse>,
    *   teamEmailIngest: (request: { sourceRef: string, mailboxRef: string, operation: string, privacyMode?: string, dossierId?: string }) => Promise<TeamAcceptedJob>,
@@ -576,6 +638,12 @@ export function createRendererBridge(invoke) {
       pickDocument: async () => {
         throw new Error("Local document picker is unavailable");
       },
+      pickLocalDossier: async () => {
+        throw new Error("Local dossier picker is unavailable");
+      },
+      ingestDossierEntry: async () => {
+        throw new Error("Local dossier ingestion is unavailable");
+      },
       installLocalRagModel: async () => {
         throw new Error("Local retrieval model is unavailable");
       },
@@ -584,6 +652,9 @@ export function createRendererBridge(invoke) {
       },
       loadDocument: async () => {
         throw new Error("Local document loading is unavailable");
+      },
+      listLocalDocuments: async () => {
+        throw new Error("Local document catalogue is unavailable");
       },
       saveDocument: async () => {
         throw new Error("Local document saving is unavailable");
@@ -674,6 +745,22 @@ export function createRendererBridge(invoke) {
     async pickDocument() {
       return readDocumentProjection(await invoke("pick-document"));
     },
+    async pickLocalDossier() {
+      return readLocalDossierInventory(await invoke("pick-local-dossier"));
+    },
+    /** @param {{ dossierRef: string, entryRef: string }} request */
+    async ingestDossierEntry({ dossierRef, entryRef }) {
+      if (!isOpaqueReference(dossierRef) || !isOpaqueReference(entryRef)) {
+        throw new Error("Invalid local dossier reference");
+      }
+      const response = await invoke("ingest-dossier-entry", {
+        request: { dossier_ref: dossierRef, entry_ref: entryRef },
+      });
+      if (!isRecord(response) || typeof response.review_required !== "boolean" || typeof response.rag_ready !== "boolean") {
+        throw new Error("Invalid local dossier processing status");
+      }
+      return readDocumentProjection(response);
+    },
     async installLocalRagModel() {
       const response = await invoke("install-local-rag-model");
       if (!isRecord(response) || response.ready !== true || response.model !== "xberg:preset:multilingual") {
@@ -694,6 +781,9 @@ export function createRendererBridge(invoke) {
       return readDocumentProjection(await invoke("load-document", {
         request: { document_ref: documentRef, version_ref: versionRef },
       }));
+    },
+    async listLocalDocuments() {
+      return readLocalDocumentSummaries(await invoke("list-local-documents"));
     },
     async saveDocument({ documentRef, versionRef, editor }) {
       if (!isOpaqueReference(documentRef) || !isOpaqueReference(versionRef) ||
