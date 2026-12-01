@@ -3772,7 +3772,9 @@ async fn ingest_dossier_entry(
     request: IngestDossierEntryRequest,
 ) -> Result<DocumentProjectionResponse, String> {
     require_main_window(&window)?;
-    let (filename, file) = dossiers.open_entry(&request.dossier_ref, &request.entry_ref)?;
+    let (filename, file) = dossiers
+        .open_entry(&request.dossier_ref, &request.entry_ref)
+        .await?;
     let mut service = state.service().await?;
     let service = service
         .as_mut()

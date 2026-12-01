@@ -706,7 +706,7 @@ impl SqliteVault {
                 )?;
                 let user_objects: i64 = existing.query_row(
                     "SELECT count(*) FROM sqlite_master
-                     WHERE name NOT LIKE 'sqlite_%'",
+                     WHERE name NOT GLOB 'sqlite_*'",
                     [],
                     |row| row.get(0),
                 )?;

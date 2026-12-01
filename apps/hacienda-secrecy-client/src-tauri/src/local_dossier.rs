@@ -1,8 +1,9 @@
+use cap_fs_ext::OpenOptionsSyncExt;
 use cap_std::{ambient_authority, fs::Dir};
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -45,46 +46,67 @@ impl LocalDossierState {
         Ok(())
     }
 
-    pub fn open_entry(
+    pub async fn open_entry(
         &self,
         dossier_ref: &str,
         entry_ref: &str,
     ) -> Result<(String, fs::File), String> {
-        let guard = self
-            .0
-            .lock()
-            .map_err(|_| "Dossier inventory is unavailable".to_owned())?;
-        let dossier = guard
-            .as_ref()
-            .filter(|dossier| dossier.reference == dossier_ref)
-            .ok_or_else(|| "Dossier inventory is no longer available".to_owned())?;
-        if !dossier.complete {
-            return Err("Dossier inventory is incomplete".to_owned());
-        }
-        let relative_path = dossier
-            .paths
-            .get(entry_ref)
-            .ok_or_else(|| "Dossier entry is unavailable".to_owned())?;
-        let filename = relative_path
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .filter(|name| is_supported_document(std::ffi::OsStr::new(name)))
-            .ok_or_else(|| "Dossier entry is not a supported document".to_owned())?
-            .to_owned();
-        // `root` is an open directory capability. Resolution stays beneath it on
-        // Unix and Windows (including reparse-point traversal); the returned
-        // handle is the same file the ingestion service will read.
-        let file = dossier.root.open(relative_path).map_err(|_| {
-            "Dossier entry is no longer available inside the selected folder".to_owned()
+        let (root, relative_path, filename) = {
+            let guard = self
+                .0
+                .lock()
+                .map_err(|_| "Dossier inventory is unavailable".to_owned())?;
+            let dossier = guard
+                .as_ref()
+                .filter(|dossier| dossier.reference == dossier_ref)
+                .ok_or_else(|| "Dossier inventory is no longer available".to_owned())?;
+            if !dossier.complete {
+                return Err("Dossier inventory is incomplete".to_owned());
+            }
+            let relative_path = dossier
+                .paths
+                .get(entry_ref)
+                .ok_or_else(|| "Dossier entry is unavailable".to_owned())?;
+            let filename = relative_path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .filter(|name| is_supported_document(std::ffi::OsStr::new(name)))
+                .ok_or_else(|| "Dossier entry is not a supported document".to_owned())?
+                .to_owned();
+            let root = dossier.root.try_clone().map_err(|error| {
+                tracing::error!(entry_ref, %error, "Could not duplicate dossier capability; rescan the folder and verify it is accessible");
+                "Dossier entry cannot be safely opened. Rescan the folder and verify access.".to_owned()
+            })?;
+            (root, relative_path.clone(), filename)
+        };
+
+        let opaque_ref = entry_ref.to_owned();
+        let file = tokio::task::spawn_blocking(move || {
+            // The capability keeps resolution beneath the selected directory. The
+            // nonblocking flag makes a substituted Unix FIFO return immediately;
+            // the opened handle is still checked before any content is read.
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.read(true).nonblock(true);
+            let file = root.open_with(relative_path, &options)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "opened dossier entry is not a regular file",
+                ));
+            }
+            Ok::<_, io::Error>(file.into_std())
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(entry_ref = %opaque_ref, %error, "Dossier open worker failed; rescan the folder and retry");
+            "Dossier entry cannot be safely opened. Rescan the folder and verify access.".to_owned()
+        })?
+        .map_err(|error| {
+            tracing::error!(entry_ref = %opaque_ref, %error, "Could not open dossier entry inside its directory capability; verify permissions and replace non-regular entries");
+            "Dossier entry cannot be safely opened. Rescan the folder and verify access.".to_owned()
         })?;
-        if !file
-            .metadata()
-            .map_err(|_| "Dossier entry is no longer available".to_owned())?
-            .is_file()
-        {
-            return Err("Dossier entry is not a regular file".to_owned());
-        }
-        Ok((filename, file.into_std()))
+
+        Ok((filename, file))
     }
 }
 
@@ -352,8 +374,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn open_entry_rejects_a_file_replaced_by_an_external_symlink() {
+    #[tokio::test]
+    async fn open_entry_rejects_a_file_replaced_by_an_external_symlink() {
         use std::os::unix::fs::symlink;
 
         let base = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
@@ -377,14 +399,17 @@ mod tests {
 
         fs::remove_file(&entry_path).expect("remove indexed file");
         symlink(&outside_path, &entry_path).expect("replace with external symlink");
-        assert!(state.open_entry(&inventory.dossier_ref, &file_ref).is_err());
+        assert!(state
+            .open_entry(&inventory.dossier_ref, &file_ref)
+            .await
+            .is_err());
 
         fs::remove_dir_all(base).expect("remove synthetic directory");
     }
 
     #[cfg(unix)]
-    #[test]
-    fn open_entry_returns_the_handle_ingestion_will_read() {
+    #[tokio::test]
+    async fn open_entry_returns_the_handle_ingestion_will_read() {
         use std::io::Read;
 
         let root = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
@@ -404,6 +429,7 @@ mod tests {
         state.replace(dossier).expect("save inventory");
         let (filename, mut file) = state
             .open_entry(&inventory.dossier_ref, &file_ref)
+            .await
             .expect("open indexed file");
 
         fs::remove_file(&entry_path).expect("replace indexed path");
@@ -439,8 +465,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn incomplete_inventory_cannot_resolve_a_discovered_file() {
+    #[tokio::test]
+    async fn incomplete_inventory_cannot_resolve_a_discovered_file() {
         let root = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).expect("create synthetic directory");
         fs::write(root.join("brief.txt"), b"synthetic").expect("create synthetic file");
@@ -456,9 +482,42 @@ mod tests {
         assert_eq!(
             state
                 .open_entry(&inventory.dossier_ref, &entry.reference)
+                .await
                 .unwrap_err(),
             "Dossier inventory is incomplete"
         );
+        fs::remove_dir_all(root).expect("remove synthetic directory");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_entry_rejects_a_fifo_without_blocking() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, time::Duration};
+
+        let root = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create synthetic directory");
+        let entry_path = root.join("brief.pdf");
+        fs::write(&entry_path, b"indexed regular file").expect("create indexed file");
+
+        let (inventory, dossier) = scan(Path::new(&root)).expect("scan synthetic dossier");
+        let file_ref = inventory.entries[0].reference.clone();
+        let state = LocalDossierState::default();
+        state.replace(dossier).expect("save inventory");
+
+        fs::remove_file(&entry_path).expect("remove indexed file");
+        let fifo = CString::new(entry_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is a NUL-terminated name inside a private test directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let opened = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.open_entry(&inventory.dossier_ref, &file_ref),
+        )
+        .await
+        .expect("FIFO open must not block")
+        .expect_err("non-regular entries are rejected");
+        assert!(opened.contains("cannot be safely opened"));
+
         fs::remove_dir_all(root).expect("remove synthetic directory");
     }
 

@@ -18,6 +18,7 @@ local-rag = ["hacienda-backend/embeddings", "hacienda-backend/chunking"]
 [dependencies]
 async-trait = "0.1"
 blake3 = "1"
+cap-fs-ext = "4.0.3"
 cap-std = "4.0"
 chacha20poly1305 = "0.11"
 futures = "0.3"
@@ -55,6 +56,7 @@ serde_json = "1"
 sha2 = "0.10"
 tauri = { version = "2", features = [] }
 tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
+tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "507fca3d3cc5b8e71f0e416af4a8aec15e18d2cd", default-features = false, features = [
     "tokio-runtime",

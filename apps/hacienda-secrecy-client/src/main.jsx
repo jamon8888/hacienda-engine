@@ -199,6 +199,10 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }, [projection, editor]);
 
   useEffect(() => {
+    editor?.setEditable(!busy);
+  }, [busy, editor]);
+
+  useEffect(() => {
     let cancelled = false;
     bridge
       .listLocalDocuments()
@@ -467,6 +471,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         versionRef: saved.version_id,
       });
       setProjection(next);
+      setEmbeddingReady(next.rag_ready);
       await refreshSavedDocuments();
       setStatus(saved.idempotent ? "Version déjà enregistrée." : "Nouvelle version tokenisée enregistrée.");
     } catch {
@@ -493,6 +498,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         versionRef: saved.version_id,
       });
       setProjection(next);
+      setEmbeddingReady(next.rag_ready);
       await refreshSavedDocuments();
       setStatus("Version tokenisée approuvée et enregistrée dans le coffre local.");
     } catch {

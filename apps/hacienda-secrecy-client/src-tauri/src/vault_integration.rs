@@ -109,7 +109,7 @@ impl VaultIntegration {
             .map_err(crate::sqlite_vault::VaultError::from)?;
             let user_objects: i64 = connection
                 .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+                    "SELECT count(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'",
                     [],
                     |row| row.get(0),
                 )
