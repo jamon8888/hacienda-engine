@@ -224,14 +224,17 @@ test("token workspace publication is a partial manual handoff", async () => {
     calls.push(args);
     return args[0] === "revoke-tokenized-workspace" ? null : publication;
   });
+  assert.deepEqual(await bridge.getTokenizedWorkspace(), publication);
+  assert.deepEqual(calls[0], ["get-tokenized-workspace"]);
   assert.deepEqual(await bridge.publishTokenizedWorkspace({ documentRef: "doc_opaque", versionRef: "ver_opaque" }), publication);
-  assert.deepEqual(calls, [["publish-tokenized-workspace", {
+  assert.deepEqual(calls[1], ["publish-tokenized-workspace", {
     request: { document_ref: "doc_opaque", version_ref: "ver_opaque" },
-  }]]);
+  }]);
   await bridge.revokeTokenizedWorkspace(publication.workspace_id);
-  assert.deepEqual(calls[1], ["revoke-tokenized-workspace", {
+  assert.deepEqual(calls[2], ["revoke-tokenized-workspace", {
     request: { workspace_id: publication.workspace_id },
   }]);
+  assert.equal(await createRendererBridge(async () => null).getTokenizedWorkspace(), null);
   await assert.rejects(
     createRendererBridge(async () => ({ ...publication, partial: false }))
       .publishTokenizedWorkspace({ documentRef: "doc_opaque", versionRef: "ver_opaque" }),

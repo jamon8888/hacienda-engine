@@ -4,12 +4,13 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
+    sync::Mutex,
 };
 
 #[cfg(unix)]
 use std::fs::File;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TokenWorkspacePublication {
     pub workspace_id: String,
     pub path: String,
@@ -18,6 +19,61 @@ pub struct TokenWorkspacePublication {
     pub partial: bool,
     pub document_ref: String,
     pub version_ref: String,
+}
+
+#[derive(Default)]
+pub struct TokenWorkspaceState(Mutex<Option<TokenWorkspacePublication>>);
+
+impl TokenWorkspaceState {
+    pub fn current(&self) -> Result<Option<TokenWorkspacePublication>, String> {
+        self.0
+            .lock()
+            .map(|active| active.clone())
+            .map_err(|_| "Token workspace state is unavailable".to_owned())
+    }
+
+    pub fn publish_once(
+        &self,
+        app_data_dir: &Path,
+        projections: &[Value],
+        excluded_count: usize,
+        document_ref: &str,
+        version_ref: &str,
+    ) -> Result<TokenWorkspacePublication, String> {
+        let mut active = self
+            .0
+            .lock()
+            .map_err(|_| "Token workspace state is unavailable".to_owned())?;
+        if active.is_some() {
+            return Err("Revoke the active token workspace before publishing another".to_owned());
+        }
+        let publication = publish_partial(
+            app_data_dir,
+            projections,
+            excluded_count,
+            document_ref,
+            version_ref,
+        )?;
+        *active = Some(publication.clone());
+        Ok(publication)
+    }
+
+    pub fn revoke(&self, app_data_dir: &Path, workspace_id: &str) -> Result<(), String> {
+        let mut active = self
+            .0
+            .lock()
+            .map_err(|_| "Token workspace state is unavailable".to_owned())?;
+        if active
+            .as_ref()
+            .map(|publication| publication.workspace_id.as_str())
+            != Some(workspace_id)
+        {
+            return Err("Token workspace is no longer active".to_owned());
+        }
+        revoke(app_data_dir, workspace_id)?;
+        *active = None;
+        Ok(())
+    }
 }
 
 /// Writes token-only editor text as opaque files in a new directory.
@@ -221,7 +277,7 @@ fn sync_directory(_path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cleanup_previous, publish_partial, revoke};
+    use super::{cleanup_previous, publish_partial, revoke, TokenWorkspaceState};
     use serde_json::json;
 
     #[test]
@@ -300,5 +356,34 @@ mod tests {
         let root = tempfile::tempdir().expect("temporary app data");
         assert!(publish_partial(root.path(), &[], 0, "doc_opaque", "ver_opaque").is_err());
         assert!(!root.path().join("token-workspaces").exists());
+    }
+
+    #[test]
+    fn active_publication_survives_renderer_reload_and_blocks_a_second_copy() {
+        let root = tempfile::tempdir().expect("temporary app data");
+        let workspaces = TokenWorkspaceState::default();
+        let projection = [
+            json!({"type":"doc", "content":[{"type":"paragraph", "content":[{"type":"text", "text":"[PERSON:k1:ABC]"}]}]}),
+        ];
+        let publication = workspaces
+            .publish_once(root.path(), &projection, 0, "doc_opaque", "ver_opaque")
+            .expect("publication");
+
+        // A webview reload drops renderer state but keeps the managed Tauri state.
+        assert_eq!(
+            workspaces
+                .current()
+                .expect("active publication")
+                .unwrap()
+                .workspace_id,
+            publication.workspace_id
+        );
+        assert!(workspaces
+            .publish_once(root.path(), &projection, 0, "doc_opaque", "ver_opaque")
+            .is_err());
+        workspaces
+            .revoke(root.path(), &publication.workspace_id)
+            .expect("revoke after reload");
+        assert!(workspaces.current().expect("empty state").is_none());
     }
 }

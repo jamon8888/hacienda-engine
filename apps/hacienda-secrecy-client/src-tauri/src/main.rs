@@ -2066,6 +2066,7 @@ struct LocalFullDocumentState {
     runtime: LocalFullRuntime,
     vault: Option<Arc<tokio::sync::Mutex<VaultIntegration>>>,
     service: tokio::sync::Mutex<Option<LocalFullDocumentService>>,
+    token_workspace: token_workspace::TokenWorkspaceState,
 }
 
 impl LocalFullDocumentState {
@@ -2080,6 +2081,7 @@ impl LocalFullDocumentState {
             audit,
             vault,
             service: tokio::sync::Mutex::const_new(None),
+            token_workspace: token_workspace::TokenWorkspaceState::default(),
         }
     }
 
@@ -3658,13 +3660,22 @@ async fn publish_tokenized_workspace(
     if record.save_state != "saved" || record.approval_state != "approved" {
         return Err("Selected workspace document is not approved".to_owned());
     }
-    token_workspace::publish_partial(
+    state.token_workspace.publish_once(
         &state.root,
         &[document.backend_document.editor().editor.clone()],
         active_documents.len().saturating_sub(1),
         &request.document_ref,
         &request.version_ref,
     )
+}
+
+#[tauri::command(rename = "get-tokenized-workspace")]
+fn get_tokenized_workspace(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalFullDocumentState>,
+) -> Result<Option<token_workspace::TokenWorkspacePublication>, String> {
+    require_main_window(&window)?;
+    state.token_workspace.current()
 }
 
 #[tauri::command(rename = "revoke-tokenized-workspace")]
@@ -3674,7 +3685,9 @@ fn revoke_tokenized_workspace(
     request: RevokeTokenizedWorkspaceRequest,
 ) -> Result<(), String> {
     require_main_window(&window)?;
-    token_workspace::revoke(&state.root, &request.workspace_id)
+    state
+        .token_workspace
+        .revoke(&state.root, &request.workspace_id)
 }
 
 #[derive(Debug, Serialize)]
@@ -4172,6 +4185,7 @@ fn main() {
             pick_local_dossier,
             ingest_dossier_entry,
             publish_tokenized_workspace,
+            get_tokenized_workspace,
             revoke_tokenized_workspace,
             install_local_rag_model,
             search_local_documents,

@@ -162,6 +162,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
   const [workspacePublication, setWorkspacePublication] = useState(null);
+  const [workspaceStateReady, setWorkspaceStateReady] = useState(false);
   const [status, setStatus] = useState("");
   const editor = useEditor({
     extensions: [StarterKit.configure({ history: true }), SensitiveMark],
@@ -180,6 +181,16 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     bridge.listLocalDocuments()
       .then((documents) => { if (!cancelled) setSavedDocuments(documents); })
       .catch(() => { if (!cancelled) setSavedDocuments([]); });
+    bridge.getTokenizedWorkspace()
+      .then((publication) => {
+        if (!cancelled) {
+          setWorkspacePublication(publication);
+          setWorkspaceStateReady(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setStatus("Impossible de restaurer l’état de la copie tokenisée; publication bloquée.");
+      });
     return () => { cancelled = true; };
   }, [bridge]);
 
@@ -461,7 +472,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             {busy && !embeddingReady ? "Chargement du modèle…" : embeddingReady ? "Modèle RAG prêt" : "Installer / activer le modèle RAG"}
           </button>
           <button type="button" onClick={() => void pickDossier()} disabled={busy}>Choisir un dossier</button>
-          <button type="button" onClick={() => void publishTokenizedWorkspace()} disabled={busy || !!workspacePublication || !savedProjectionIsCurrent || projection?.review_required}>
+          <button type="button" onClick={() => void publishTokenizedWorkspace()} disabled={busy || !workspaceStateReady || !!workspacePublication || !savedProjectionIsCurrent || projection?.review_required}>
             Publier cette sélection (partielle)
           </button>
           <button type="button" onClick={() => void pick()} disabled={busy}>{busy ? "Traitement…" : "Choisir un fichier"}</button>

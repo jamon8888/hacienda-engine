@@ -20,7 +20,7 @@
 /** @typedef {{ capability_ref: string }} TeamViewerActionRequest */
 /** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | { dossier_ref: string, entry_ref: string } | { document_ref: string, version_ref: string } | { workspace_id: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
 /** @typedef {{ title_token_only: string, content_token_only: string, ordinal: number, score: number }} LocalSearchResult */
-/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "ingest-dossier-entry" | "publish-tokenized-workspace" | "revoke-tokenized-workspace" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
+/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "ingest-dossier-entry" | "publish-tokenized-workspace" | "get-tokenized-workspace" | "revoke-tokenized-workspace" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
 /** @typedef {{ workspace_id: string, path: string, document_count: number, excluded_count: number, partial: true, document_ref: string, version_ref: string }} TokenWorkspacePublication */
 /** @typedef {{ sequence: number, text: string, references: OpaqueTokenReference[] }} TokenizedChunk */
 /** @typedef {{ source_ref: string, mailbox_refs: string[] }} TeamEmailSource */
@@ -59,6 +59,18 @@ const invalidTokenizedResponse = () => new Error("Invalid tokenized response");
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+/** @param {unknown} value @returns {TokenWorkspacePublication} */
+function readTokenWorkspacePublication(value) {
+  if (!isRecord(value) || typeof value.workspace_id !== "string" || !/^[a-f0-9]{32}$/.test(value.workspace_id) ||
+      typeof value.path !== "string" || !value.path ||
+      typeof value.document_count !== "number" || !Number.isSafeInteger(value.document_count) || value.document_count < 1 ||
+      typeof value.excluded_count !== "number" || !Number.isSafeInteger(value.excluded_count) || value.excluded_count < 0 ||
+      value.partial !== true || !isOpaqueReference(value.document_ref) || !isOpaqueReference(value.version_ref)) {
+    throw new Error("Invalid token workspace publication");
+  }
+  return /** @type {TokenWorkspacePublication} */ (value);
 }
 
 const PII_CLASS_ALIASES = Object.freeze({
@@ -597,6 +609,7 @@ export function tokenizedTextToDocument(tokenizedText) {
  *   pickLocalDossier: () => Promise<LocalDossierInventory>,
  *   ingestDossierEntry: (request: { dossierRef: string, entryRef: string }) => Promise<DocumentProjection>,
  *   publishTokenizedWorkspace: (request: { documentRef: string, versionRef: string }) => Promise<TokenWorkspacePublication>,
+ *   getTokenizedWorkspace: () => Promise<TokenWorkspacePublication | null>,
  *   revokeTokenizedWorkspace: (workspaceId: string) => Promise<void>,
  *   installLocalRagModel: () => Promise<{ ready: true, model: "xberg:preset:multilingual" }>,
  *   searchLocalDocuments: (query: string) => Promise<LocalSearchResult[]>,
@@ -649,6 +662,9 @@ export function createRendererBridge(invoke) {
       },
       publishTokenizedWorkspace: async () => {
         throw new Error("Token workspace publication is unavailable");
+      },
+      getTokenizedWorkspace: async () => {
+        throw new Error("Token workspace state is unavailable");
       },
       revokeTokenizedWorkspace: async () => {
         throw new Error("Token workspace revocation is unavailable");
@@ -777,16 +793,11 @@ export function createRendererBridge(invoke) {
       const response = await invoke("publish-tokenized-workspace", {
         request: { document_ref: documentRef, version_ref: versionRef },
       });
-      if (!isRecord(response) || typeof response.workspace_id !== "string" || !/^[a-f0-9]{32}$/.test(response.workspace_id) ||
-          typeof response.path !== "string" || !response.path ||
-          typeof response.document_count !== "number" ||
-          !Number.isSafeInteger(response.document_count) || response.document_count < 1 ||
-          typeof response.excluded_count !== "number" ||
-          !Number.isSafeInteger(response.excluded_count) || response.excluded_count < 0 ||
-          response.partial !== true || !isOpaqueReference(response.document_ref) || !isOpaqueReference(response.version_ref)) {
-        throw new Error("Invalid token workspace publication");
-      }
-      return /** @type {TokenWorkspacePublication} */ (response);
+      return readTokenWorkspacePublication(response);
+    },
+    async getTokenizedWorkspace() {
+      const response = await invoke("get-tokenized-workspace");
+      return response == null ? null : readTokenWorkspacePublication(response);
     },
     async revokeTokenizedWorkspace(workspaceId) {
       if (typeof workspaceId !== "string" || !/^[a-f0-9]{32}$/.test(workspaceId)) {
