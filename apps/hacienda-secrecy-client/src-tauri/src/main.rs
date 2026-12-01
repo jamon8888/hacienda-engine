@@ -1450,6 +1450,29 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_document(&path).await?;
+        self.ingest_bytes(filename, expected_mime, bytes).await
+    }
+
+    async fn ingest_open_file(
+        &mut self,
+        filename: String,
+        file: std::fs::File,
+    ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
+        if !is_supported_document(std::ffi::OsStr::new(&filename)) {
+            return Err("Selected document format is outside the local v1 allowlist".to_owned());
+        }
+        let expected_mime = xberg::detect_mime_type(filename.clone(), false)
+            .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
+        let bytes = read_selected_file(file).await?;
+        self.ingest_bytes(filename, expected_mime, bytes).await
+    }
+
+    async fn ingest_bytes(
+        &mut self,
+        filename: String,
+        expected_mime: String,
+        bytes: Vec<u8>,
+    ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         let detected_mime = xberg::detect_mime_type_from_bytes(&bytes)
             .map_err(|_| "Selected document format could not be identified".to_owned())?;
         if detected_mime != expected_mime && !is_generic_text_mime(&detected_mime, &expected_mime) {
@@ -1862,10 +1885,12 @@ impl LocalFullDocumentService {
 fn ensure_complete_local_extraction(extraction: &xberg::ExtractionResult) -> Result<(), String> {
     if extraction.results.len() == 1
         && extraction.errors.is_empty()
-        && extraction
-            .results
-            .iter()
-            .all(|document| document.ocr_page_failures.is_empty())
+        && extraction.results.iter().all(|document| {
+            document
+                .ocr_page_failures
+                .as_ref()
+                .is_none_or(|failures| failures.iter().all(|failure| failure.recovered))
+        })
     {
         Ok(())
     } else {
@@ -1989,10 +2014,18 @@ mod local_extraction_validation_tests {
 }
 
 async fn read_selected_document(path: &Path) -> Result<Vec<u8>, String> {
-    let limit = xberg::SecurityLimits::default().max_archive_size;
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|_| "Selected document could not be read".to_owned())?;
+    read_selected_tokio_file(file).await
+}
+
+async fn read_selected_file(file: std::fs::File) -> Result<Vec<u8>, String> {
+    read_selected_tokio_file(tokio::fs::File::from_std(file)).await
+}
+
+async fn read_selected_tokio_file(file: tokio::fs::File) -> Result<Vec<u8>, String> {
+    let limit = xberg::SecurityLimits::default().max_archive_size;
     let metadata = file
         .metadata()
         .await
@@ -3617,12 +3650,12 @@ async fn ingest_dossier_entry(
     request: IngestDossierEntryRequest,
 ) -> Result<DocumentProjectionResponse, String> {
     require_main_window(&window)?;
-    let path = dossiers.path_for(&request.dossier_ref, &request.entry_ref)?;
+    let (filename, file) = dossiers.open_entry(&request.dossier_ref, &request.entry_ref)?;
     let mut service = state.service().await?;
     let service = service
         .as_mut()
         .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
-    let (projection, binding) = service.ingest_path(path).await?;
+    let (projection, binding) = service.ingest_open_file(filename, file).await?;
     originals.register_original(binding);
     Ok(projection)
 }

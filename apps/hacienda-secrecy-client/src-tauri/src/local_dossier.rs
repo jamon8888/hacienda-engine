@@ -1,3 +1,4 @@
+use cap_std::{ambient_authority, fs::Dir};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -25,10 +26,9 @@ pub struct LocalDossierInventory {
     pub complete: bool,
 }
 
-#[derive(Debug)]
 pub struct IndexedDossier {
     reference: String,
-    root: PathBuf,
+    root: Dir,
     paths: HashMap<String, PathBuf>,
     complete: bool,
 }
@@ -45,7 +45,11 @@ impl LocalDossierState {
         Ok(())
     }
 
-    pub fn path_for(&self, dossier_ref: &str, entry_ref: &str) -> Result<PathBuf, String> {
+    pub fn open_entry(
+        &self,
+        dossier_ref: &str,
+        entry_ref: &str,
+    ) -> Result<(String, fs::File), String> {
         let guard = self
             .0
             .lock()
@@ -57,17 +61,36 @@ impl LocalDossierState {
         if !dossier.complete {
             return Err("Dossier inventory is incomplete".to_owned());
         }
-        let path = dossier
+        let relative_path = dossier
             .paths
             .get(entry_ref)
             .ok_or_else(|| "Dossier entry is unavailable".to_owned())?;
-        validate_indexed_file(&dossier.root, path)
+        let filename = relative_path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .filter(|name| is_supported_document(std::ffi::OsStr::new(name)))
+            .ok_or_else(|| "Dossier entry is not a supported document".to_owned())?
+            .to_owned();
+        // `root` is an open directory capability. Resolution stays beneath it on
+        // Unix and Windows (including reparse-point traversal); the returned
+        // handle is the same file the ingestion service will read.
+        let file = dossier.root.open(relative_path).map_err(|_| {
+            "Dossier entry is no longer available inside the selected folder".to_owned()
+        })?;
+        if !file
+            .metadata()
+            .map_err(|_| "Dossier entry is no longer available".to_owned())?
+            .is_file()
+        {
+            return Err("Dossier entry is not a regular file".to_owned());
+        }
+        Ok((filename, file.into_std()))
     }
 }
 
 impl IndexedDossier {
     pub fn new(
-        root: PathBuf,
+        root: Dir,
         paths: HashMap<String, PathBuf>,
         reference: String,
         complete: bool,
@@ -88,14 +111,16 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
     if !root.is_dir() {
         return Err("Selected path is not a directory".to_owned());
     }
+    let root_capability = Dir::open_ambient_dir(&root, ambient_authority())
+        .map_err(|_| "Selected dossier cannot be opened".to_owned())?;
 
     let dossier_ref = uuid::Uuid::new_v4().to_string();
     let mut paths = HashMap::new();
     let mut entries = Vec::new();
     let mut complete = true;
-    let mut pending = vec![(root.clone(), PathBuf::new(), 0_usize)];
+    let mut pending = vec![(PathBuf::new(), 0_usize)];
 
-    while let Some((directory, relative_directory, depth)) = pending.pop() {
+    while let Some((relative_directory, depth)) = pending.pop() {
         if entries.len() >= MAX_DOSSIER_ENTRIES {
             complete = false;
             break;
@@ -112,7 +137,12 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
             continue;
         }
 
-        let children = match fs::read_dir(&directory) {
+        let directory = if relative_directory.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative_directory.as_path()
+        };
+        let children = match root_capability.read_dir(directory) {
             Ok(children) => children,
             Err(_) => {
                 complete = false;
@@ -155,8 +185,7 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
             };
             let file_name = child.file_name();
             let relative_path = relative_directory.join(&file_name);
-            let path = child.path();
-            let metadata = match fs::symlink_metadata(&path) {
+            let file_type = match child.file_type() {
                 Ok(metadata) => metadata,
                 Err(_) => {
                     complete = false;
@@ -171,7 +200,7 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
                 }
             };
 
-            if metadata.file_type().is_symlink() {
+            if file_type.is_symlink() {
                 entries.push(entry(
                     &relative_path,
                     "link",
@@ -179,14 +208,14 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
                     Some("symbolic_link"),
                     None,
                 ));
-            } else if metadata.is_dir() {
+            } else if file_type.is_dir() {
                 entries.push(entry(&relative_path, "directory", "discovered", None, None));
-                pending.push((path, relative_path, depth + 1));
-            } else if metadata.is_file() {
+                pending.push((relative_path, depth + 1));
+            } else if file_type.is_file() {
                 let supported = is_supported_document(&file_name);
                 let reference = uuid::Uuid::new_v4().to_string();
                 if supported {
-                    paths.insert(reference.clone(), path);
+                    paths.insert(reference.clone(), relative_path);
                 }
                 entries.push(entry(
                     &relative_path,
@@ -212,7 +241,7 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
     }
 
     entries.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    let dossier = IndexedDossier::new(root, paths, dossier_ref.clone(), complete);
+    let dossier = IndexedDossier::new(root_capability, paths, dossier_ref.clone(), complete);
     Ok((
         LocalDossierInventory {
             dossier_ref,
@@ -254,21 +283,6 @@ pub fn is_supported_document(file_name: &std::ffi::OsStr) -> bool {
             .iter()
             .any(|allowed| extension.eq_ignore_ascii_case(allowed))
         })
-}
-
-fn validate_indexed_file(root: &Path, path: &Path) -> Result<PathBuf, String> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|_| "Dossier entry is no longer available".to_owned())?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err("Dossier entry is not a regular file".to_owned());
-    }
-    let canonical = path
-        .canonicalize()
-        .map_err(|_| "Dossier entry is no longer available".to_owned())?;
-    if !canonical.starts_with(root) {
-        return Err("Dossier entry is outside the selected folder".to_owned());
-    }
-    Ok(canonical)
 }
 
 #[cfg(test)]
@@ -337,6 +351,72 @@ mod tests {
         fs::remove_dir_all(base).expect("remove synthetic directory");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn open_entry_rejects_a_file_replaced_by_an_external_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
+        let root = base.join("root");
+        fs::create_dir_all(&root).expect("create synthetic root");
+        let entry_path = root.join("brief.txt");
+        fs::write(&entry_path, b"inside").expect("create indexed file");
+        let outside_path = base.join("outside.txt");
+        fs::write(&outside_path, b"outside").expect("create outside file");
+
+        let (inventory, dossier) = scan(Path::new(&root)).expect("scan synthetic dossier");
+        let file_ref = inventory
+            .entries
+            .iter()
+            .find(|entry| entry.relative_path == "brief.txt")
+            .expect("indexed file")
+            .reference
+            .clone();
+        let state = LocalDossierState::default();
+        state.replace(dossier).expect("save inventory");
+
+        fs::remove_file(&entry_path).expect("remove indexed file");
+        symlink(&outside_path, &entry_path).expect("replace with external symlink");
+        assert!(state.open_entry(&inventory.dossier_ref, &file_ref).is_err());
+
+        fs::remove_dir_all(base).expect("remove synthetic directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_entry_returns_the_handle_ingestion_will_read() {
+        use std::io::Read;
+
+        let root = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create synthetic directory");
+        let entry_path = root.join("brief.txt");
+        fs::write(&entry_path, b"original bytes").expect("create indexed file");
+
+        let (inventory, dossier) = scan(Path::new(&root)).expect("scan synthetic dossier");
+        let file_ref = inventory
+            .entries
+            .iter()
+            .find(|entry| entry.relative_path == "brief.txt")
+            .expect("indexed file")
+            .reference
+            .clone();
+        let state = LocalDossierState::default();
+        state.replace(dossier).expect("save inventory");
+        let (filename, mut file) = state
+            .open_entry(&inventory.dossier_ref, &file_ref)
+            .expect("open indexed file");
+
+        fs::remove_file(&entry_path).expect("replace indexed path");
+        fs::write(&entry_path, b"replacement bytes").expect("write replacement file");
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)
+            .expect("read retained handle");
+        assert_eq!(filename, "brief.txt");
+        assert_eq!(contents, b"original bytes");
+
+        fs::remove_dir_all(root).expect("remove synthetic directory");
+    }
+
     #[test]
     fn inventory_uses_v1_allowlist_and_rejects_other_xberg_formats() {
         assert!(is_supported_document(Path::new("document.MD").as_os_str()));
@@ -375,7 +455,7 @@ mod tests {
             .expect("file");
         assert_eq!(
             state
-                .path_for(&inventory.dossier_ref, &entry.reference)
+                .open_entry(&inventory.dossier_ref, &entry.reference)
                 .unwrap_err(),
             "Dossier inventory is incomplete"
         );
