@@ -161,6 +161,12 @@ struct PublishTokenizedWorkspaceRequest {
     version_ref: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeTokenizedWorkspaceRequest {
+    workspace_id: String,
+}
+
 #[derive(Debug, Serialize)]
 struct LocalSearchResult {
     title_token_only: String,
@@ -3656,7 +3662,19 @@ async fn publish_tokenized_workspace(
         &state.root,
         &[document.backend_document.editor().editor.clone()],
         active_documents.len().saturating_sub(1),
+        &request.document_ref,
+        &request.version_ref,
     )
+}
+
+#[tauri::command(rename = "revoke-tokenized-workspace")]
+fn revoke_tokenized_workspace(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalFullDocumentState>,
+    request: RevokeTokenizedWorkspaceRequest,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    token_workspace::revoke(&state.root, &request.workspace_id)
 }
 
 #[derive(Debug, Serialize)]
@@ -4079,6 +4097,8 @@ fn main() {
                 .path()
                 .app_local_data_dir()
                 .map_err(|_| "LocalFull storage path is unavailable")?;
+            token_workspace::cleanup_previous(&app_data_dir)
+                .map_err(|error| format!("Previous token workspace cleanup failed: {error}"))?;
 
             // Initialize vault key and integration
             let vault_key = VaultKeyResolver::load_or_create(&app_data_dir)
@@ -4152,6 +4172,7 @@ fn main() {
             pick_local_dossier,
             ingest_dossier_entry,
             publish_tokenized_workspace,
+            revoke_tokenized_workspace,
             install_local_rag_model,
             search_local_documents,
             load_document,

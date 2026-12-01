@@ -104,7 +104,7 @@ La spécification est complète; ces critères conditionnent la déclaration de 
 ## Mise à jour du 2026-12-01 (code ajouté, CI en attente)
 
 - Une commande produit une copie **toujours partielle** de la projection éditoriale explicitement sélectionnée, uniquement si la version active est `saved`/`approved`. Le fichier reçoit un alias UUID et le répertoire est publié par renommage atomique. Aucun nom source, métadonnée ni référence coffre/viewer n’est exporté; le chemin est montré pour sélection manuelle. Les autres versions actives sont comptées comme exclues.
-- Cette copie n’isole pas le processus Claude/Codex, ne prouve pas l’egress, n’est pas révoquable par version et les clients ne sont pas déclarés intégrés/protégés. L’export complet, le manifeste privé chiffré, la révocation durable et la preuve OS/client/canal restent à faire.
+- La copie peut être révoquée explicitement et le workspace visible au démarrage suivant est nettoyé; l’enregistrement d’une nouvelle version tente de révoquer la copie affichée pour l’ancienne version. Cette copie n’isole pas le processus Claude/Codex, ne prouve pas l’egress et les clients ne sont pas déclarés intégrés/protégés. L’export complet, le manifeste privé chiffré, la liaison durable conversation–dossier–version et la preuve OS/client/canal restent à faire. La révocation n’efface pas une copie déjà lue ou dupliquée par le client.
 
 ## Découpage des réalisations
 

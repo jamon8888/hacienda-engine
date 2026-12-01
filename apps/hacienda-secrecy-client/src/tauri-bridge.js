@@ -18,10 +18,10 @@
 /** @typedef {{ source_ref: string, mailbox_ref: string, query_text: string, top_k?: number, dossier_id?: string }} TeamSearchRequest */
 /** @typedef {{ document_ref: string, email_ref: string, token_ref: string, attachment_ref?: string, purpose?: string }} TeamViewerCapabilityRequest */
 /** @typedef {{ capability_ref: string }} TeamViewerActionRequest */
-/** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | { dossier_ref: string, entry_ref: string } | { document_ref: string, version_ref: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
+/** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | { dossier_ref: string, entry_ref: string } | { document_ref: string, version_ref: string } | { workspace_id: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
 /** @typedef {{ title_token_only: string, content_token_only: string, ordinal: number, score: number }} LocalSearchResult */
-/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "ingest-dossier-entry" | "publish-tokenized-workspace" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
-/** @typedef {{ path: string, document_count: number, excluded_count: number, partial: true }} TokenWorkspacePublication */
+/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "ingest-dossier-entry" | "publish-tokenized-workspace" | "revoke-tokenized-workspace" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
+/** @typedef {{ workspace_id: string, path: string, document_count: number, excluded_count: number, partial: true, document_ref: string, version_ref: string }} TokenWorkspacePublication */
 /** @typedef {{ sequence: number, text: string, references: OpaqueTokenReference[] }} TokenizedChunk */
 /** @typedef {{ source_ref: string, mailbox_refs: string[] }} TeamEmailSource */
 /** @typedef {{ sources: TeamEmailSource[] }} TeamEmailSourcesResponse */
@@ -597,6 +597,7 @@ export function tokenizedTextToDocument(tokenizedText) {
  *   pickLocalDossier: () => Promise<LocalDossierInventory>,
  *   ingestDossierEntry: (request: { dossierRef: string, entryRef: string }) => Promise<DocumentProjection>,
  *   publishTokenizedWorkspace: (request: { documentRef: string, versionRef: string }) => Promise<TokenWorkspacePublication>,
+ *   revokeTokenizedWorkspace: (workspaceId: string) => Promise<void>,
  *   installLocalRagModel: () => Promise<{ ready: true, model: "xberg:preset:multilingual" }>,
  *   searchLocalDocuments: (query: string) => Promise<LocalSearchResult[]>,
  *   loadDocument: (request: { documentRef: string, versionRef: string }) => Promise<DocumentProjection>,
@@ -648,6 +649,9 @@ export function createRendererBridge(invoke) {
       },
       publishTokenizedWorkspace: async () => {
         throw new Error("Token workspace publication is unavailable");
+      },
+      revokeTokenizedWorkspace: async () => {
+        throw new Error("Token workspace revocation is unavailable");
       },
       installLocalRagModel: async () => {
         throw new Error("Local retrieval model is unavailable");
@@ -773,15 +777,23 @@ export function createRendererBridge(invoke) {
       const response = await invoke("publish-tokenized-workspace", {
         request: { document_ref: documentRef, version_ref: versionRef },
       });
-      if (!isRecord(response) || typeof response.path !== "string" || !response.path ||
+      if (!isRecord(response) || typeof response.workspace_id !== "string" || !/^[a-f0-9]{32}$/.test(response.workspace_id) ||
+          typeof response.path !== "string" || !response.path ||
           typeof response.document_count !== "number" ||
           !Number.isSafeInteger(response.document_count) || response.document_count < 1 ||
           typeof response.excluded_count !== "number" ||
           !Number.isSafeInteger(response.excluded_count) || response.excluded_count < 0 ||
-          response.partial !== true) {
+          response.partial !== true || !isOpaqueReference(response.document_ref) || !isOpaqueReference(response.version_ref)) {
         throw new Error("Invalid token workspace publication");
       }
       return /** @type {TokenWorkspacePublication} */ (response);
+    },
+    async revokeTokenizedWorkspace(workspaceId) {
+      if (typeof workspaceId !== "string" || !/^[a-f0-9]{32}$/.test(workspaceId)) {
+        throw new Error("Invalid token workspace reference");
+      }
+      const response = await invoke("revoke-tokenized-workspace", { request: { workspace_id: workspaceId } });
+      if (response !== null && response !== undefined) throw new Error("Invalid token workspace revocation");
     },
     async installLocalRagModel() {
       const response = await invoke("install-local-rag-model");

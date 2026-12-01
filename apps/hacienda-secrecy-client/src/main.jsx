@@ -345,6 +345,20 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     }
   }
 
+  async function revokePublishedWorkspace() {
+    if (busy || !workspacePublication) return;
+    setBusy(true);
+    try {
+      await bridge.revokeTokenizedWorkspace(workspacePublication.workspace_id);
+      setWorkspacePublication(null);
+      setStatus("Copie tokenisée révoquée.");
+    } catch {
+      setStatus("Révocation impossible. Supprimez le dossier indiqué manuellement.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function installEmbeddingModel() {
     if (busy) return;
     setBusy(true);
@@ -363,6 +377,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function save() {
     if (!projection || !editor || busy) return;
+    const workspaceToRevoke = workspacePublication?.document_ref === projection.document_id &&
+      workspacePublication.version_ref === projection.version_id ? workspacePublication : null;
     setBusy(true);
     setStatus("");
     try {
@@ -377,7 +393,18 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       });
       setProjection(next);
       await refreshSavedDocuments();
-      setStatus(saved.idempotent ? "Version déjà enregistrée." : "Nouvelle version tokenisée enregistrée.");
+      let workspaceRevocationFailed = false;
+      if (workspaceToRevoke) {
+        try {
+          await bridge.revokeTokenizedWorkspace(workspaceToRevoke.workspace_id);
+          setWorkspacePublication(null);
+        } catch {
+          workspaceRevocationFailed = true;
+        }
+      }
+      setStatus(workspaceRevocationFailed
+        ? "Nouvelle version enregistrée, mais l’ancienne copie reste publiée. Révoquez-la ou supprimez-la manuellement."
+        : saved.idempotent ? "Version déjà enregistrée." : "Nouvelle version tokenisée enregistrée.");
     } catch {
       setStatus("Échec fermé : la version n’a pas été enregistrée.");
     } finally {
@@ -446,6 +473,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         <strong>Copie tokenisée partielle</strong>
         <p>Copie de la version enregistrée à sélectionner manuellement dans Claude Code ou Codex. Cette copie n’isole pas le processus client et ne prouve pas le contrôle de son trafic réseau.</p>
         <code>{workspacePublication.path}</code>
+        <button type="button" onClick={() => void revokePublishedWorkspace()} disabled={busy}>Révoquer cette copie</button>
       </aside>}
       {savedDocuments.length > 0 && <nav className="saved-local-documents" aria-label="Documents du coffre local">
         <strong>Documents enregistrés</strong>

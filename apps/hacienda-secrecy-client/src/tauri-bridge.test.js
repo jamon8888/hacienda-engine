@@ -212,22 +212,29 @@ test("local dossier ingestion forwards only opaque references and validates proj
 test("token workspace publication is a partial manual handoff", async () => {
   const calls = [];
   const publication = {
+    workspace_id: "1234567890abcdef1234567890abcdef",
     path: "/private/app-data/token-workspaces/partial-opaque",
-    document_count: 2,
+    document_count: 1,
     excluded_count: 1,
     partial: true,
+    document_ref: "doc_opaque",
+    version_ref: "ver_opaque",
   };
   const bridge = createRendererBridge(async (...args) => {
     calls.push(args);
-    return publication;
+    return args[0] === "revoke-tokenized-workspace" ? null : publication;
   });
   assert.deepEqual(await bridge.publishTokenizedWorkspace({ documentRef: "doc_opaque", versionRef: "ver_opaque" }), publication);
   assert.deepEqual(calls, [["publish-tokenized-workspace", {
     request: { document_ref: "doc_opaque", version_ref: "ver_opaque" },
   }]]);
+  await bridge.revokeTokenizedWorkspace(publication.workspace_id);
+  assert.deepEqual(calls[1], ["revoke-tokenized-workspace", {
+    request: { workspace_id: publication.workspace_id },
+  }]);
   await assert.rejects(
     createRendererBridge(async () => ({ ...publication, partial: false }))
-      .publishTokenizedWorkspace(),
+      .publishTokenizedWorkspace({ documentRef: "doc_opaque", versionRef: "ver_opaque" }),
     /Invalid token workspace publication/,
   );
 });
