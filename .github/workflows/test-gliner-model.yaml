@@ -60,6 +60,9 @@ jobs:
       - name: Stage ONNX Runtime
         run: npm run prepare:onnxruntime --prefix apps/hacienda-secrecy-client
 
+      - name: Stage Tesseract language data
+        run: npm run prepare:tessdata --prefix apps/hacienda-secrecy-client
+
       - name: Download and verify pinned GLiNER checkpoint
         run: |
           python3 apps/hacienda-secrecy-client/scripts/install_gliner2_pii.py \
