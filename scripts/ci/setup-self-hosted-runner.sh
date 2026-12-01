@@ -9,7 +9,7 @@
 # executing anything from it.
 #
 # Required environment:
-#   RUNNER_TOKEN   Registration token (repo or org settings -> Actions -> Runners)
+#   RUNNER_TOKEN   Registration token for initial registration (see --help)
 #
 # Common optional environment:
 #   RUNNER_SCOPE   repo (default) or org
@@ -19,7 +19,7 @@
 #   RUNNER_LABELS  comma-separated labels (default: labels from .github/actionlint.yaml)
 #   RUNNER_NAME    runner name (default: hostname)
 #   RUNNER_DIR     install directory (default: /opt/actions-runner, or $HOME/actions-runner)
-#   RUNNER_USER    OS user the service runs as (default: current user)
+#   RUNNER_USER    Linux service account (default: current user); macOS must run as that user
 #   GH_TOKEN       optional, raises the GitHub API rate limit for version lookup
 #
 # Usage:
@@ -51,8 +51,19 @@ RUNNER_WORKDIR="${RUNNER_WORKDIR:-_work}"
 RUNNER_USER="${RUNNER_USER:-$(id -un)}"
 
 if [[ "$RUNNER_SCOPE" == "repo" ]]; then
-  RUNNER_REPO="${RUNNER_REPO:-$(git remote get-url origin 2>/dev/null | sed -E 's#.*github\.com[:/]([^/]+/[^/.]+)(\.git)?$#\1#')}"
-  [[ "$RUNNER_REPO" == */* ]] || die "could not derive owner/repo; set RUNNER_REPO explicitly"
+  if [[ -z "${RUNNER_REPO:-}" ]]; then
+    origin_url="$(git remote get-url origin 2>/dev/null || true)"
+    case "$origin_url" in
+      git@github.com:*) RUNNER_REPO="${origin_url#git@github.com:}" ;;
+      ssh://git@github.com/*) RUNNER_REPO="${origin_url#ssh://git@github.com/}" ;;
+      https://github.com/*) RUNNER_REPO="${origin_url#https://github.com/}" ;;
+      http://github.com/*) RUNNER_REPO="${origin_url#http://github.com/}" ;;
+      *) RUNNER_REPO="" ;;
+    esac
+    RUNNER_REPO="${RUNNER_REPO%.git}"
+  fi
+  [[ "$RUNNER_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+    || die "could not derive a valid owner/repo; set RUNNER_REPO explicitly"
   REGISTRATION_URL="https://github.com/${RUNNER_REPO}"
 elif [[ "$RUNNER_SCOPE" == "org" ]]; then
   : "${RUNNER_ORG:?RUNNER_ORG is required when RUNNER_SCOPE=org}"

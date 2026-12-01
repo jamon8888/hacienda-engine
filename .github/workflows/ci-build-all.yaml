@@ -156,6 +156,7 @@ jobs:
         uses: ./.github/actions/setup-build-env
         with:
           targets: ${{ matrix.targets }}
+          install-alef: ${{ matrix.alef || 'false' }}
           cache-key: build-all-${{ matrix.name }}
 
       - name: Setup UV
@@ -206,6 +207,6 @@ jobs:
     permissions:
       contents: write
     with:
-      upload_artifacts: false
+      upload_artifacts: ${{ inputs.upload_artifacts }}
     # Tauri signing secrets are needed for a representative desktop build.
     secrets: inherit
