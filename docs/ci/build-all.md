@@ -74,6 +74,7 @@ jobs:
     uses: ./.github/workflows/ci-build-all.yaml
     with:
       upload_artifacts: true
+      include_desktop_builds: true
 ```
 
 ## Runner profiles
@@ -83,11 +84,11 @@ By default the matrix uses GitHub-hosted runners (`ubuntu-24.04`, `macos-15`,
 runner setup is required.
 
 To move **Linux** builds onto your own machines without editing the workflow,
-set a repository variable named `CI_LINUX_RUNNER` to a `runs-on` label list,
-for example:
+set a repository variable named `CI_LINUX_RUNNER` to a JSON array of `runs-on`
+labels, for example:
 
 ```text
-self-hosted, runner-medium
+["self-hosted", "runner-medium"]
 ```
 
 The job-level expression in `ci-build-all.yaml` substitutes that variable for
@@ -117,7 +118,9 @@ equivalent self-hosted agents are registered. Available labels are declared in
    ./scripts/ci/setup-self-hosted-runner.sh
    ```
 
-   Useful overrides: `RUNNER_SCOPE=org RUNNER_ORG=...`, `RUNNER_REPO=owner/repo`,
+   On macOS, run the script as the account that will own the launchd service;
+   `RUNNER_USER` selects the service account only on Linux. Useful overrides:
+   `RUNNER_SCOPE=org RUNNER_ORG=...`, `RUNNER_REPO=owner/repo`,
    `RUNNER_VERSION=v2.338.2` (pin rather than tracking `latest` on production
    agents), `RUNNER_DIR=/opt/actions-runner`, `RUNNER_USER=jamin`, `GH_TOKEN=...`
    (raises the API rate limit during version lookup).
@@ -127,8 +130,8 @@ equivalent self-hosted agents are registered. Available labels are declared in
 
 The script downloads the official `actions/runner` release for the host's OS
 and architecture, verifies its SHA-256 against the digest published on the
-release, configures it with `config.sh --replace` (idempotent), and installs a
-systemd/launchd service via `svc.sh`.
+release, preserves a complete existing registration on reruns, and starts or
+installs the systemd/launchd service via `svc.sh`.
 
 > Self-hosted runners execute arbitrary workflow code from anyone with write
 > access to the repository. Only register trusted, isolated machines, and keep

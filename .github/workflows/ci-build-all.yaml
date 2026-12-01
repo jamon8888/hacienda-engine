@@ -24,11 +24,21 @@ on:
         required: false
         default: false
         type: boolean
+      include_desktop_builds:
+        description: "Include the Tauri desktop build matrix"
+        required: false
+        default: true
+        type: boolean
   # Let a future release/aggregate workflow reuse this entire build matrix.
   workflow_call:
     inputs:
       upload_artifacts:
         description: "Upload build artifacts"
+        required: false
+        default: false
+        type: boolean
+      include_desktop_builds:
+        description: "Include the Tauri desktop build matrix"
         required: false
         default: false
         type: boolean
@@ -123,18 +133,18 @@ jobs:
             python: "3.12"
             node: "20"
             cmd: >-
-              echo "Installing integrations/python/langchain";
+              echo "Installing integrations/python/langchain" &&
               (cd integrations/python/langchain && uv sync --all-extras --prerelease=allow) &&
-              echo "Installing integrations/node/langchain";
+              echo "Installing integrations/node/langchain" &&
               (cd integrations/node/langchain && npm install)
 
     # A self-hosted agent fleet can replace the GitHub-hosted Linux runners
     # without editing this file: set repository variable CI_LINUX_RUNNER to a
-    # label list from .github/actionlint.yaml (e.g. "self-hosted, runner-medium").
+    # JSON array of labels from .github/actionlint.yaml (e.g. '["self-hosted", "runner-medium"]').
     # macOS/Windows entries stay hosted until equivalent self-hosted agents
     # exist. See docs/ci/build-all.md.
     runs-on: >-
-      ${{ startsWith(matrix.runner, 'ubuntu') && (vars.CI_LINUX_RUNNER || matrix.runner) || matrix.runner }}
+      ${{ startsWith(matrix.runner, 'ubuntu') && (vars.CI_LINUX_RUNNER != '' && fromJSON(vars.CI_LINUX_RUNNER) || matrix.runner) || matrix.runner }}
     defaults:
       run:
         shell: bash
@@ -187,7 +197,9 @@ jobs:
   # *all* builds without doubling desktop CI time on every PR.
   desktop:
     name: build / desktop
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_call' && inputs.include_desktop_builds == true)
     uses: ./.github/workflows/build-desktop.yaml
     # build-desktop.yaml's attach-release job declares contents: write; a
     # called workflow may never request more than its caller grants.

@@ -3,8 +3,8 @@
 # https://github.com/actions/runner — the same runner binary that powers
 # GitHub-hosted runners — for the hacienda-engine CI build fleet.
 #
-# The script is idempotent: re-running it re-registers the runner in place
-# (config.sh --replace) and restarts the service. It verifies the downloaded
+# The script is idempotent: re-running it preserves an existing registration
+# and restarts the service. It verifies the downloaded
 # archive against the SHA-256 digest published on the GitHub release before
 # executing anything from it.
 #
@@ -43,8 +43,6 @@ command -v curl >/dev/null || die "curl is required"
 command -v tar >/dev/null || die "tar is required"
 command -v python3 >/dev/null || die "python3 is required to parse the release metadata"
 
-: "${RUNNER_TOKEN:?RUNNER_TOKEN is required (see --help)}"
-
 RUNNER_SCOPE="${RUNNER_SCOPE:-repo}"
 RUNNER_VERSION="${RUNNER_VERSION:-latest}"
 RUNNER_LABELS="${RUNNER_LABELS:-self-hosted,runner-medium}"
@@ -74,7 +72,11 @@ fi
 # Map the current host to the asset naming used by actions/runner releases.
 case "$(uname -s)" in
   Linux)  runner_os="linux" ;;
-  Darwin) runner_os="osx" ;;
+  Darwin)
+    [[ "$RUNNER_USER" == "$(id -un)" ]] \
+      || die "on macOS, run this script as RUNNER_USER ('$RUNNER_USER'); launchd services are per-user"
+    runner_os="osx"
+    ;;
   *) die "unsupported OS: $(uname -s) (Windows runners use svc.cmd, not this script)" ;;
 esac
 case "$(uname -m)" in
@@ -124,7 +126,17 @@ trap 'rm -rf "$tmp_dir"' EXIT
 log "Downloading to $tmp_dir/$archive"
 curl -fL --retry 3 -o "$tmp_dir/$archive" "$download_url"
 
-actual_sha="$(sha256sum "$tmp_dir/$archive" | awk '{print $1}')"
+actual_sha="$(python3 - "$tmp_dir/$archive" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as archive:
+    for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+        digest.update(chunk)
+print(digest.hexdigest())
+PY
+)"
 [[ "$actual_sha" == "$expected_sha" ]] \
   || die "SHA-256 mismatch: expected $expected_sha, got $actual_sha"
 log "Checksum verified"
@@ -132,26 +144,48 @@ log "Checksum verified"
 mkdir -p "$RUNNER_DIR"
 tar xzf "$tmp_dir/$archive" -C "$RUNNER_DIR"
 
-log "Registering runner '$RUNNER_NAME' with $REGISTRATION_URL"
-(cd "$RUNNER_DIR" && ./config.sh \
-  --url "$REGISTRATION_URL" \
-  --token "$RUNNER_TOKEN" \
-  --name "$RUNNER_NAME" \
-  --labels "$RUNNER_LABELS" \
-  --work "$RUNNER_WORKDIR" \
-  --unattended \
-  --replace)
+if [[ -f "$RUNNER_DIR/.runner" && -f "$RUNNER_DIR/.credentials" ]]; then
+  log "Preserving existing runner registration '$RUNNER_NAME'"
+else
+  : "${RUNNER_TOKEN:?RUNNER_TOKEN is required to register this runner (see --help)}"
+  log "Registering runner '$RUNNER_NAME' with $REGISTRATION_URL"
+  (cd "$RUNNER_DIR" && ./config.sh \
+    --url "$REGISTRATION_URL" \
+    --token "$RUNNER_TOKEN" \
+    --name "$RUNNER_NAME" \
+    --labels "$RUNNER_LABELS" \
+    --work "$RUNNER_WORKDIR" \
+    --unattended \
+    --replace)
+fi
 
 if [[ "$(uname -s)" == "Linux" ]]; then
-  log "Installing and starting systemd service as '$RUNNER_USER'"
-  (cd "$RUNNER_DIR" && sudo ./svc.sh install "$RUNNER_USER")
+  service_name="$(cat "$RUNNER_DIR/.service" 2>/dev/null || true)"
+  service_file="/etc/systemd/system/$service_name"
+  if [[ -n "$service_name" && -f "$service_file" ]]; then
+    log "Restarting existing systemd service as '$RUNNER_USER'"
+    (cd "$RUNNER_DIR" && sudo ./svc.sh stop) || true
+  else
+    log "Installing systemd service as '$RUNNER_USER'"
+    (cd "$RUNNER_DIR" && sudo ./svc.sh install "$RUNNER_USER")
+  fi
   (cd "$RUNNER_DIR" && sudo ./svc.sh start)
 else
-  log "Installing and starting launchd service as '$RUNNER_USER'"
-  (cd "$RUNNER_DIR" && sudo ./svc.sh install "$RUNNER_USER")
-  (cd "$RUNNER_DIR" && sudo ./svc.sh start)
+  service_file="$(cat "$RUNNER_DIR/.service" 2>/dev/null || true)"
+  if [[ -n "$service_file" && -f "$service_file" ]]; then
+    log "Restarting existing launchd service for '$RUNNER_USER'"
+    (cd "$RUNNER_DIR" && ./svc.sh stop) || true
+  else
+    log "Installing launchd service for '$RUNNER_USER'"
+    (cd "$RUNNER_DIR" && ./svc.sh install)
+  fi
+  (cd "$RUNNER_DIR" && ./svc.sh start)
 fi
 
 log "Runner status:"
-(cd "$RUNNER_DIR" && sudo ./svc.sh status) || true
+if [[ "$(uname -s)" == "Linux" ]]; then
+  (cd "$RUNNER_DIR" && sudo ./svc.sh status) || true
+else
+  (cd "$RUNNER_DIR" && ./svc.sh status) || true
+fi
 log "Done. Runner '$RUNNER_NAME' labels: $RUNNER_LABELS"
