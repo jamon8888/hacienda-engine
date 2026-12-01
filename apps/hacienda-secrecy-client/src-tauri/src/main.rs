@@ -45,7 +45,8 @@ mod vault_key;
 #[cfg(not(test))]
 use crate::{sqlite_vault::VaultLimits, vault_key::VaultKeyResolver};
 use local_dossier::{
-    is_supported_document, scan as scan_local_dossier, LocalDossierInventory, LocalDossierState,
+    is_supported_document, restore as restore_local_dossier, scan as scan_local_dossier,
+    LocalDossierInventory, LocalDossierSnapshot, LocalDossierState,
 };
 use team_email::{
     TeamAcceptedJob, TeamAuditResponse, TeamEmailClient, TeamEmailError, TeamIngestRequest,
@@ -3575,14 +3576,62 @@ async fn pick_document(
 async fn pick_local_dossier(
     window: WebviewWindow,
     state: tauri::State<'_, LocalDossierState>,
+    documents: tauri::State<'_, LocalFullDocumentState>,
 ) -> Result<LocalDossierInventory, String> {
     require_main_window(&window)?;
     let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await else {
         return Err("Dossier selection was cancelled".to_owned());
     };
     let (inventory, indexed) = scan_local_dossier(folder.path())?;
+    persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
     state.replace(indexed)?;
     Ok(inventory)
+}
+
+#[tauri::command(rename = "restore-local-dossier")]
+async fn restore_local_dossier_command(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalDossierState>,
+    documents: tauri::State<'_, LocalFullDocumentState>,
+) -> Result<Option<LocalDossierInventory>, String> {
+    require_main_window(&window)?;
+    let vault = documents
+        .vault
+        .as_ref()
+        .ok_or_else(|| "Durable local vault is unavailable".to_owned())?;
+    let snapshot_bytes = vault
+        .lock()
+        .await
+        .dossier_state()
+        .map_err(|_| "Saved dossier state cannot be opened".to_owned())?;
+    let Some(snapshot_bytes) = snapshot_bytes else {
+        return Ok(None);
+    };
+    let snapshot: LocalDossierSnapshot = serde_json::from_slice(&snapshot_bytes)
+        .map_err(|_| "Saved dossier state is invalid".to_owned())?;
+    let (inventory, indexed) = restore_local_dossier(snapshot)?;
+    persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+    state.replace(indexed)?;
+    Ok(Some(inventory))
+}
+
+async fn persist_local_dossier_snapshot(
+    documents: &LocalFullDocumentState,
+    snapshot: &LocalDossierSnapshot,
+) -> Result<(), String> {
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(snapshot)
+            .map_err(|_| "Dossier state cannot be serialized".to_owned())?,
+    );
+    let vault = documents
+        .vault
+        .as_ref()
+        .ok_or_else(|| "Durable local vault is unavailable".to_owned())?;
+    vault
+        .lock()
+        .await
+        .save_dossier_state(&bytes)
+        .map_err(|_| "Dossier state cannot be encrypted and saved".to_owned())
 }
 
 #[tauri::command(rename = "ingest-dossier-entry")]
@@ -3595,13 +3644,42 @@ async fn ingest_dossier_entry(
 ) -> Result<DocumentProjectionResponse, String> {
     require_main_window(&window)?;
     let path = dossiers.path_for(&request.dossier_ref, &request.entry_ref)?;
-    let mut service = state.service().await?;
-    let service = service
-        .as_mut()
-        .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
-    let (projection, binding) = service.ingest_path(path).await?;
-    originals.register_original(binding);
-    Ok(projection)
+    dossiers.update_status(&request.dossier_ref, &request.entry_ref, "processing", None)?;
+    persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await?;
+    let result = {
+        let mut service_guard = state.service().await?;
+        let service = service_guard
+            .as_mut()
+            .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
+        service.ingest_path(path).await
+    };
+    match result {
+        Ok((projection, binding)) => {
+            dossiers.update_status(
+                &request.dossier_ref,
+                &request.entry_ref,
+                if projection.review_required {
+                    "needs_review"
+                } else {
+                    "ready"
+                },
+                None,
+            )?;
+            persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await?;
+            originals.register_original(binding);
+            Ok(projection)
+        }
+        Err(error) => {
+            dossiers.update_status(
+                &request.dossier_ref,
+                &request.entry_ref,
+                "failed",
+                Some("processing_failed"),
+            )?;
+            persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await?;
+            Err(error)
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -4095,6 +4173,7 @@ fn main() {
             local_pii_status,
             pick_document,
             pick_local_dossier,
+            restore_local_dossier_command,
             ingest_dossier_entry,
             install_local_rag_model,
             search_local_documents,

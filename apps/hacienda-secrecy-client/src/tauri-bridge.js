@@ -20,7 +20,7 @@
 /** @typedef {{ capability_ref: string }} TeamViewerActionRequest */
 /** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | { dossier_ref: string, entry_ref: string } | { document_ref: string, version_ref: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
 /** @typedef {{ title_token_only: string, content_token_only: string, ordinal: number, score: number }} LocalSearchResult */
-/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "ingest-dossier-entry" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
+/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "restore-local-dossier" | "ingest-dossier-entry" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
 /** @typedef {{ sequence: number, text: string, references: OpaqueTokenReference[] }} TokenizedChunk */
 /** @typedef {{ source_ref: string, mailbox_refs: string[] }} TeamEmailSource */
 /** @typedef {{ sources: TeamEmailSource[] }} TeamEmailSourcesResponse */
@@ -175,7 +175,7 @@ function isLocalDossierKind(value) {
 
 /** @param {unknown} value @returns {value is "discovered" | "excluded" | "failed"} */
 function isLocalDossierStatus(value) {
-  return typeof value === "string" && ["discovered", "excluded", "failed"].includes(value);
+  return typeof value === "string" && ["discovered", "excluded", "processing", "ready", "needs_review", "failed"].includes(value);
 }
 
 /** @param {unknown} value @returns {value is DocumentProjection} */
@@ -594,6 +594,7 @@ export function tokenizedTextToDocument(tokenizedText) {
  *   localPiiStatus: () => Promise<LocalPiiStatus>,
  *   pickDocument: () => Promise<DocumentProjection>,
  *   pickLocalDossier: () => Promise<LocalDossierInventory>,
+ *   restoreLocalDossier: () => Promise<LocalDossierInventory | null>,
  *   ingestDossierEntry: (request: { dossierRef: string, entryRef: string }) => Promise<DocumentProjection>,
  *   installLocalRagModel: () => Promise<{ ready: true, model: "xberg:preset:multilingual" }>,
  *   searchLocalDocuments: (query: string) => Promise<LocalSearchResult[]>,
@@ -640,6 +641,9 @@ export function createRendererBridge(invoke) {
       },
       pickLocalDossier: async () => {
         throw new Error("Local dossier picker is unavailable");
+      },
+      restoreLocalDossier: async () => {
+        throw new Error("Local dossier restoration is unavailable");
       },
       ingestDossierEntry: async () => {
         throw new Error("Local dossier ingestion is unavailable");
@@ -747,6 +751,10 @@ export function createRendererBridge(invoke) {
     },
     async pickLocalDossier() {
       return readLocalDossierInventory(await invoke("pick-local-dossier"));
+    },
+    async restoreLocalDossier() {
+      const response = await invoke("restore-local-dossier");
+      return response === null ? null : readLocalDossierInventory(response);
     },
     /** @param {{ dossierRef: string, entryRef: string }} request */
     async ingestDossierEntry({ dossierRef, entryRef }) {

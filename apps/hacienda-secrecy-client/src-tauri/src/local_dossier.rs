@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
@@ -9,20 +9,34 @@ use std::{
 const MAX_DOSSIER_ENTRIES: usize = 20_000;
 const MAX_DOSSIER_DEPTH: usize = 128;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalDossierEntry {
     pub reference: String,
     pub relative_path: String,
-    pub kind: &'static str,
-    pub status: &'static str,
-    pub reason: Option<&'static str>,
+    pub kind: String,
+    pub status: String,
+    pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalDossierInventory {
     pub dossier_ref: String,
     pub entries: Vec<LocalDossierEntry>,
     pub complete: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalDossierSnapshot {
+    pub format_version: u32,
+    pub root: PathBuf,
+    pub inventory: LocalDossierInventory,
+    fingerprints: HashMap<String, FileFingerprint>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct FileFingerprint {
+    length: u64,
+    modified_ns: Option<u128>,
 }
 
 #[derive(Debug)]
@@ -31,6 +45,8 @@ pub struct IndexedDossier {
     root: PathBuf,
     paths: HashMap<String, PathBuf>,
     complete: bool,
+    inventory: LocalDossierInventory,
+    fingerprints: HashMap<String, FileFingerprint>,
 }
 
 #[derive(Default)]
@@ -42,6 +58,51 @@ impl LocalDossierState {
             .0
             .lock()
             .map_err(|_| "Dossier inventory is unavailable".to_owned())? = Some(dossier);
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> Result<LocalDossierSnapshot, String> {
+        let guard = self
+            .0
+            .lock()
+            .map_err(|_| "Dossier inventory is unavailable".to_owned())?;
+        let dossier = guard
+            .as_ref()
+            .ok_or_else(|| "Dossier inventory is no longer available".to_owned())?;
+        Ok(LocalDossierSnapshot {
+            format_version: 1,
+            root: dossier.root.clone(),
+            inventory: dossier.inventory.clone(),
+            fingerprints: dossier.fingerprints.clone(),
+        })
+    }
+
+    pub fn update_status(
+        &self,
+        dossier_ref: &str,
+        entry_ref: &str,
+        status: &str,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        if !matches!(status, "processing" | "ready" | "needs_review" | "failed") {
+            return Err("Invalid dossier processing status".to_owned());
+        }
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| "Dossier inventory is unavailable".to_owned())?;
+        let dossier = guard
+            .as_mut()
+            .filter(|dossier| dossier.reference == dossier_ref)
+            .ok_or_else(|| "Dossier inventory is no longer available".to_owned())?;
+        let entry = dossier
+            .inventory
+            .entries
+            .iter_mut()
+            .find(|entry| entry.reference == entry_ref && entry.kind == "file")
+            .ok_or_else(|| "Dossier entry is unavailable".to_owned())?;
+        entry.status = status.to_owned();
+        entry.reason = reason.map(str::to_owned);
         Ok(())
     }
 
@@ -66,17 +127,30 @@ impl LocalDossierState {
 }
 
 impl IndexedDossier {
-    pub fn new(
+    fn new(
         root: PathBuf,
         paths: HashMap<String, PathBuf>,
         reference: String,
         complete: bool,
+        inventory: LocalDossierInventory,
+        fingerprints: HashMap<String, FileFingerprint>,
     ) -> Self {
         Self {
             root,
             paths,
             reference,
             complete,
+            inventory,
+            fingerprints,
+        }
+    }
+
+    pub fn snapshot(&self) -> LocalDossierSnapshot {
+        LocalDossierSnapshot {
+            format_version: 1,
+            root: self.root.clone(),
+            inventory: self.inventory.clone(),
+            fingerprints: self.fingerprints.clone(),
         }
     }
 }
@@ -85,12 +159,50 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
     let root = root
         .canonicalize()
         .map_err(|_| "Selected dossier cannot be opened".to_owned())?;
+    scan_canonical(root, None)
+}
+
+pub fn restore(
+    snapshot: LocalDossierSnapshot,
+) -> Result<(LocalDossierInventory, IndexedDossier), String> {
+    if snapshot.format_version != 1 {
+        return Err("Saved dossier state version is unsupported".to_owned());
+    }
+    let root = snapshot
+        .root
+        .canonicalize()
+        .map_err(|_| "Saved dossier source is unavailable".to_owned())?;
+    if root != snapshot.root {
+        return Err("Saved dossier source changed; select it again".to_owned());
+    }
+    scan_canonical(root, Some(snapshot))
+}
+
+fn scan_canonical(
+    root: PathBuf,
+    previous: Option<LocalDossierSnapshot>,
+) -> Result<(LocalDossierInventory, IndexedDossier), String> {
     if !root.is_dir() {
         return Err("Selected path is not a directory".to_owned());
     }
 
-    let dossier_ref = uuid::Uuid::new_v4().to_string();
+    let dossier_ref = previous
+        .as_ref()
+        .map(|snapshot| snapshot.inventory.dossier_ref.clone())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let prior_entries = previous.as_ref().map(|snapshot| {
+        snapshot
+            .inventory
+            .entries
+            .iter()
+            .map(|entry| (entry.relative_path.clone(), entry.clone()))
+            .collect::<HashMap<_, _>>()
+    });
+    let prior_fingerprints = previous
+        .map(|snapshot| snapshot.fingerprints)
+        .unwrap_or_default();
     let mut paths = HashMap::new();
+    let mut fingerprints = HashMap::new();
     let mut entries = Vec::new();
     let mut complete = true;
     let mut pending = vec![(root.clone(), PathBuf::new(), 0_usize)];
@@ -184,11 +296,24 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
                 pending.push((path, relative_path, depth + 1));
             } else if metadata.is_file() {
                 let supported = is_supported_document(&file_name);
-                let reference = uuid::Uuid::new_v4().to_string();
+                let fingerprint = file_fingerprint(&metadata);
+                let old_entry = prior_entries
+                    .as_ref()
+                    .and_then(|entries| entries.get(&relative_path.to_string_lossy().to_string()));
+                let unchanged = old_entry.is_some_and(|old| {
+                    old.kind == "file"
+                        && prior_fingerprints.get(&old.relative_path) == Some(&fingerprint)
+                });
+                let reference = if old_entry.is_some_and(|old| old.kind == "file") {
+                    old_entry.expect("checked prior entry").reference.clone()
+                } else {
+                    uuid::Uuid::new_v4().to_string()
+                };
                 if supported {
                     paths.insert(reference.clone(), path);
+                    fingerprints.insert(relative_path.to_string_lossy().into_owned(), fingerprint);
                 }
-                entries.push(entry(
+                let mut current = entry(
                     &relative_path,
                     "file",
                     if supported { "discovered" } else { "excluded" },
@@ -198,7 +323,23 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
                         Some("unsupported_format")
                     },
                     Some(reference),
-                ));
+                );
+                if let Some(old) = old_entry.filter(|old| old.kind == "file") {
+                    if supported
+                        && unchanged
+                        && matches!(old.status.as_str(), "ready" | "needs_review")
+                    {
+                        current.status.clone_from(&old.status);
+                        current.reason.clone_from(&old.reason);
+                    } else if supported && old.status == "processing" {
+                        current.status = "failed".to_owned();
+                        current.reason = Some("interrupted".to_owned());
+                    } else if supported && unchanged && old.status == "failed" {
+                        current.status.clone_from(&old.status);
+                        current.reason.clone_from(&old.reason);
+                    }
+                }
+                entries.push(current);
             } else {
                 entries.push(entry(
                     &relative_path,
@@ -212,22 +353,38 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
     }
 
     entries.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    let dossier = IndexedDossier::new(root, paths, dossier_ref.clone(), complete);
-    Ok((
-        LocalDossierInventory {
-            dossier_ref,
-            entries,
-            complete,
-        },
-        dossier,
-    ))
+    let inventory = LocalDossierInventory {
+        dossier_ref,
+        entries,
+        complete,
+    };
+    let dossier = IndexedDossier::new(
+        root,
+        paths,
+        inventory.dossier_ref.clone(),
+        complete,
+        inventory.clone(),
+        fingerprints,
+    );
+    Ok((inventory, dossier))
+}
+
+fn file_fingerprint(metadata: &fs::Metadata) -> FileFingerprint {
+    FileFingerprint {
+        length: metadata.len(),
+        modified_ns: metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos()),
+    }
 }
 
 fn entry(
     path: &Path,
-    kind: &'static str,
-    status: &'static str,
-    reason: Option<&'static str>,
+    kind: &str,
+    status: &str,
+    reason: Option<&str>,
     reference: Option<String>,
 ) -> LocalDossierEntry {
     LocalDossierEntry {
@@ -237,9 +394,9 @@ fn entry(
         } else {
             path.to_string_lossy().into_owned()
         },
-        kind,
-        status,
-        reason,
+        kind: kind.to_owned(),
+        status: status.to_owned(),
+        reason: reason.map(str::to_owned),
     }
 }
 
@@ -273,7 +430,7 @@ fn validate_indexed_file(root: &Path, path: &Path) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{entry, is_supported_document, scan, LocalDossierState};
+    use super::{entry, is_supported_document, restore, scan, LocalDossierState};
     use std::{fs, path::Path};
 
     #[test]
@@ -329,7 +486,7 @@ mod tests {
 
         assert_eq!(link.kind, "link");
         assert_eq!(link.status, "excluded");
-        assert_eq!(link.reason, Some("symbolic_link"));
+        assert_eq!(link.reason.as_deref(), Some("symbolic_link"));
         assert!(!inventory
             .entries
             .iter()
@@ -395,5 +552,46 @@ mod tests {
             .relative_path,
             "."
         );
+    }
+
+    #[test]
+    fn restored_inventory_keeps_refs_and_states_but_marks_interrupted_or_changed_files() {
+        let root = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create synthetic dossier");
+        let source = root.join("brief.txt");
+        fs::write(&source, b"first version").expect("create synthetic file");
+
+        let (inventory, indexed) = scan(&root).expect("scan synthetic dossier");
+        let entry_ref = inventory.entries[0].reference.clone();
+        let dossier_ref = inventory.dossier_ref.clone();
+        let state = LocalDossierState::default();
+        state.replace(indexed).expect("store inventory");
+        state
+            .update_status(&dossier_ref, &entry_ref, "ready", None)
+            .expect("persist ready status in memory");
+        let ready_snapshot = state.snapshot().expect("snapshot ready inventory");
+        let (restored, indexed) =
+            restore(ready_snapshot.clone()).expect("restore unchanged dossier");
+        assert_eq!(restored.dossier_ref, dossier_ref);
+        assert_eq!(restored.entries[0].reference, entry_ref);
+        assert_eq!(restored.entries[0].status, "ready");
+
+        fs::write(&source, b"changed source with another size").expect("change synthetic file");
+        let (changed, _) = restore(indexed.snapshot()).expect("restore changed dossier");
+        assert_eq!(changed.entries[0].reference, entry_ref);
+        assert_eq!(changed.entries[0].status, "discovered");
+
+        state
+            .update_status(&dossier_ref, &entry_ref, "processing", None)
+            .expect("set in-progress state");
+        let interrupted_snapshot = state.snapshot().expect("snapshot in-progress state");
+        let (interrupted, _) = restore(interrupted_snapshot).expect("restore interrupted dossier");
+        assert_eq!(interrupted.entries[0].status, "failed");
+        assert_eq!(
+            interrupted.entries[0].reason.as_deref(),
+            Some("interrupted")
+        );
+
+        fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 }

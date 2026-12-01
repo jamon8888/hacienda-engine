@@ -181,6 +181,35 @@ test("local dossier bridge validates inventories and rejects unsafe paths", asyn
   );
 });
 
+test("local dossier restoration validates persisted per-file processing state", async () => {
+  const inventory = {
+    dossier_ref: "dossier_opaque",
+    complete: true,
+    entries: [{
+      reference: "entry_opaque",
+      relative_path: "nested/brief.pdf",
+      kind: "file",
+      status: "ready",
+      reason: null,
+    }],
+  };
+  const calls = [];
+  const bridge = createRendererBridge(async (...args) => {
+    calls.push(args);
+    return inventory;
+  });
+  assert.deepEqual(await bridge.restoreLocalDossier(), inventory);
+  assert.deepEqual(calls, [["restore-local-dossier"]]);
+  assert.equal(await createRendererBridge(async () => null).restoreLocalDossier(), null);
+  await assert.rejects(
+    createRendererBridge(async () => ({
+      ...inventory,
+      entries: [{ ...inventory.entries[0], status: "unknown" }],
+    })).restoreLocalDossier(),
+    /Invalid local dossier entry/,
+  );
+});
+
 test("local dossier ingestion forwards only opaque references and validates projection", async () => {
   let call;
   const bridge = createRendererBridge(async (...args) => {

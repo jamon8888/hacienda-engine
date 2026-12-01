@@ -179,6 +179,17 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     bridge.listLocalDocuments()
       .then((documents) => { if (!cancelled) setSavedDocuments(documents); })
       .catch(() => { if (!cancelled) setSavedDocuments([]); });
+    bridge.restoreLocalDossier()
+      .then((restored) => {
+        if (cancelled || !restored) return;
+        setInventory(restored);
+        setStatus(restored.complete
+          ? "Dernier dossier restauré depuis le coffre chiffré. Vérifiez l’inventaire avant de reprendre."
+          : "Dernier dossier restauré, mais son inventaire est incomplet; le traitement reste bloqué.");
+      })
+      .catch(() => {
+        if (!cancelled) setStatus("Le dernier dossier ne peut pas être rouvert. Sélectionnez à nouveau sa source.");
+      });
     return () => { cancelled = true; };
   }, [bridge]);
 
@@ -253,7 +264,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function ingestDossierEntry(entry) {
-    if (busy || !inventory?.complete || entry.status !== "discovered" || entry.kind !== "file") return;
+    const retryable = entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason);
+    if (busy || !inventory?.complete || (entry.status !== "discovered" && !retryable) || entry.kind !== "file") return;
     setBusy(true);
     setStatus("Traitement Hacienda du fichier…");
     setInventory((current) => current && ({
@@ -287,7 +299,10 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       setStatus("Inventaire incomplet : traitement interdit.");
       return;
     }
-    const entries = inventory.entries.filter((entry) => entry.kind === "file" && entry.status === "discovered");
+    const entries = inventory.entries.filter((entry) => entry.kind === "file" && (
+      entry.status === "discovered" ||
+      (entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason))
+    ));
     if (!entries.length) {
       setStatus("Aucun fichier pris en charge à traiter.");
       return;
@@ -430,9 +445,15 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         <div className="dossier-summary">
           <strong>{inventory.complete ? "Scan du dossier terminé" : "Scan du dossier incomplet"}</strong>
           <span>{inventory.entries.length} entrée(s) · le scan est distinct du traitement. Les fichiers sont ensuite traités séquentiellement.</span>
-          {inventory.complete && inventory.entries.some((entry) => entry.kind === "file" && entry.status === "discovered") &&
+          {inventory.complete && inventory.entries.some((entry) => entry.kind === "file" && (
+            entry.status === "discovered" ||
+            (entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason))
+          )) &&
             <button type="button" onClick={() => void ingestWholeDossier()} disabled={busy}>
-              Traiter tout le dossier ({inventory.entries.filter((entry) => entry.kind === "file" && entry.status === "discovered").length} fichiers)
+              Reprendre le traitement ({inventory.entries.filter((entry) => entry.kind === "file" && (
+                entry.status === "discovered" ||
+                (entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason))
+              )).length} fichiers)
             </button>}
         </div>
         <ul>
@@ -440,9 +461,12 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             <span className={`dossier-entry-status ${entry.status}`}>{({ discovered: "À traiter", processing: "En cours", ready: "Prêt", needs_review: "À revoir", failed: "Échec" })[entry.status] || entry.status}</span>
             <span className="dossier-entry-path">{entry.relative_path}</span>
             {entry.reason && <small>{entry.reason === "processing_failed" ? "Extraction, pseudonymisation ou stockage en échec. Le texte du document n’est pas affiché ici." : entry.reason}</small>}
-            {inventory.complete && entry.kind === "file" && entry.status === "discovered" && <button type="button"
+            {inventory.complete && entry.kind === "file" && (
+              entry.status === "discovered" ||
+              (entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason))
+            ) && <button type="button"
               onClick={() => void ingestDossierEntry(entry)} disabled={busy}>
-              Traiter
+              {entry.status === "failed" ? "Réessayer" : "Traiter"}
             </button>}
           </li>)}
         </ul>

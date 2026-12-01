@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 
 /// Maximum plaintext size for vault blobs (64 MiB default, matches SQLite vault default).
 pub const DEFAULT_MAX_PLAINTEXT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_LOCAL_DOSSIER_STATE_BYTES: usize = 8 * 1024 * 1024 - 16 * 1024;
 
 pub struct VaultIngest<'a> {
     pub document_bytes: &'a [u8],
@@ -274,6 +275,55 @@ impl VaultIntegration {
         self.vault.verify_audit_chain().map_err(Into::into)
     }
 
+    /// Encrypt and persist the current dossier inventory and source bindings.
+    pub fn save_dossier_state(&mut self, plaintext: &[u8]) -> Result<(), VaultIntegrationError> {
+        if plaintext.len() > MAX_LOCAL_DOSSIER_STATE_BYTES {
+            return Err(VaultIntegrationError::PlaintextTooLarge {
+                limit: MAX_LOCAL_DOSSIER_STATE_BYTES,
+                actual: plaintext.len(),
+            });
+        }
+        let identity = self.dossier_state_identity();
+        let encrypted = encode_blob(
+            plaintext,
+            &identity,
+            self.key_resolver.key(),
+            MAX_LOCAL_DOSSIER_STATE_BYTES,
+        )?;
+        self.vault.save_dossier_state(&encrypted)?;
+        Ok(())
+    }
+
+    /// Decrypt the saved dossier inventory only after its vault identity authenticates.
+    pub fn dossier_state(&self) -> Result<Option<Zeroizing<Vec<u8>>>, VaultIntegrationError> {
+        let Some(encrypted) = self.vault.dossier_state()? else {
+            return Ok(None);
+        };
+        let identity = self.dossier_state_identity();
+        let mut plaintext = Zeroizing::new(Vec::new());
+        decode_blob_into(
+            &encrypted,
+            &identity,
+            self.key_resolver.key(),
+            MAX_LOCAL_DOSSIER_STATE_BYTES,
+            &mut plaintext,
+        )?;
+        Ok(Some(plaintext))
+    }
+
+    fn dossier_state_identity(&self) -> BlobIdentity<'_> {
+        BlobIdentity {
+            installation_id: &self.installation_id,
+            vault_id: &self.vault_id,
+            tenant: &self.tenant,
+            document_ref: "local-dossier-catalog",
+            version_ref: "active-snapshot-v1",
+            key_id: "vault-v1",
+            keyring_ref: "local-full-vault-key-v1",
+            blob_type: BlobType::Catalog,
+        }
+    }
+
     /// Commit a revision (editor save) to the vault.
     ///
     /// For a revision, the original document bytes are unchanged, so we copy
@@ -484,6 +534,44 @@ mod tests {
 
     fn test_key_resolver() -> VaultKeyResolver {
         VaultKeyResolver(Zeroizing::new([0x42; VAULT_KEY_BYTES]))
+    }
+
+    #[test]
+    fn dossier_state_is_encrypted_and_survives_vault_reopen() {
+        let dir = tempdir().unwrap();
+        let snapshot = br#"{"root":"/synthetic/private/client","relative_path":"Client-Name.pdf"}"#;
+        {
+            let mut integration = VaultIntegration::open(
+                dir.path(),
+                test_key_resolver(),
+                "install-test".to_string(),
+                "vault-test".to_string(),
+                "tenant-test".to_string(),
+                "test-config-hash".to_string(),
+                VaultLimits::default(),
+            )
+            .unwrap();
+            integration.save_dossier_state(snapshot).unwrap();
+            let encrypted = integration.vault.dossier_state().unwrap().unwrap();
+            assert!(!encrypted
+                .windows(b"Client-Name.pdf".len())
+                .any(|window| window == b"Client-Name.pdf"));
+        }
+
+        let integration = VaultIntegration::open(
+            dir.path(),
+            test_key_resolver(),
+            "install-test".to_string(),
+            "vault-test".to_string(),
+            "tenant-test".to_string(),
+            "test-config-hash".to_string(),
+            VaultLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            integration.dossier_state().unwrap().unwrap().as_slice(),
+            snapshot
+        );
     }
 
     #[cfg(unix)]
