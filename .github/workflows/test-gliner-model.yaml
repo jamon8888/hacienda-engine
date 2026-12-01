@@ -54,6 +54,12 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install frontend dependencies
+        run: npm ci --prefix apps/hacienda-secrecy-client
+
+      - name: Stage ONNX Runtime
+        run: npm run prepare:onnxruntime --prefix apps/hacienda-secrecy-client
+
       - name: Download and verify pinned GLiNER checkpoint
         run: |
           python3 apps/hacienda-secrecy-client/scripts/install_gliner2_pii.py \

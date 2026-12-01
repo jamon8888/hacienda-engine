@@ -25,12 +25,22 @@ jobs:
             curl \
             wget \
             file \
+            cmake \
+            libaom-dev \
+            libdav1d-dev \
+            libde265-dev \
+            liblzma-dev \
+            libnuma-dev \
+            libx265-dev \
             libxdo-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
             protobuf-compiler \
             libprotobuf-dev
+
+      - name: Install supported libheif
+        run: scripts/ci/build-linux-libheif.sh
 
       # Pinned date: see ci-rust.yaml's top-of-file comment for why an unpinned
       # nightly channel broke CI on 2026-08-08.

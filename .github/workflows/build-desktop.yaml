@@ -72,11 +72,24 @@ jobs:
 
       - name: Install protoc (macOS)
         if: runner.os == 'macOS'
-        run: brew install protobuf
+        run: brew install protobuf libheif
 
       - name: Install protoc (Windows)
         if: runner.os == 'Windows'
         run: choco install protoc -y --no-progress
+
+      - name: Install libheif (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          $vcpkg = Join-Path $vcpkgRoot "vcpkg.exe"
+          if (-not (Test-Path $vcpkg)) { throw "vcpkg.exe not found at $vcpkg" }
+          $triplet = if ('${{ matrix.name }}' -eq 'windows-arm64') { 'arm64-windows-static-md' } else { 'x64-windows-static-md' }
+          & $vcpkg install "libheif:$triplet" --recurse
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg libheif install failed ($LASTEXITCODE)" }
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VCPKGRS_TRIPLET=$triplet" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Setup Node
         uses: actions/setup-node@v4
