@@ -10,6 +10,7 @@ on:
       - "apps/hacienda-secrecy-client/src-tauri/src/**"
       - "apps/hacienda-secrecy-client/scripts/install_gliner2_pii.py"
       - "apps/hacienda-secrecy-client/models/gliner2-pii/manifest.json"
+      - "scripts/ci/install-system-deps/install-linux.sh"
       - ".github/workflows/test-gliner-model.yaml"
 
 permissions:
@@ -25,20 +26,8 @@ jobs:
 
       - name: Install Tauri and model build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes \
-            build-essential \
-            curl \
-            file \
-            libayatana-appindicator3-dev \
-            libgtk-3-dev \
-            libssl-dev \
-            libwebkit2gtk-4.1-dev \
-            libxdo-dev \
-            librsvg2-dev \
-            patchelf \
-            pkg-config \
-            protobuf-compiler
+          scripts/ci/install-system-deps/install-linux.sh
+          sudo apt-get install --yes protobuf-compiler
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
