@@ -162,6 +162,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
   const [status, setStatus] = useState("");
+  const cancelDossierBatch = useRef(false);
+  const [dossierProgress, setDossierProgress] = useState(null);
   const editor = useEditor({
     extensions: [StarterKit.configure({ history: true }), SensitiveMark],
     content: { type: "doc", content: [{ type: "paragraph" }] },
@@ -308,11 +310,18 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       return;
     }
     setBusy(true);
+    cancelDossierBatch.current = false;
     setStatus("Traitement Hacienda du dossier…");
     let ready = 0;
     let needsReview = 0;
     let failed = 0;
+    let stopped = false;
     for (const [index, entry] of entries.entries()) {
+      if (cancelDossierBatch.current) {
+        stopped = true;
+        break;
+      }
+      setDossierProgress({ current: index + 1, total: entries.length });
       setStatus(`Pipeline Hacienda locale · ${index + 1}/${entries.length} · ${entry.relative_path}`);
       setInventory((current) => current && ({
         ...current,
@@ -336,8 +345,12 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         }));
       }
     }
-    setStatus(`Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Recherche RAG facultative.`);
+    stopped = stopped || (cancelDossierBatch.current && ready + needsReview + failed < entries.length);
+    setStatus(stopped
+      ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Le fichier actif est terminé; les autres restent à traiter.`
+      : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Recherche RAG facultative.`);
     await refreshSavedDocuments();
+    setDossierProgress(null);
     setBusy(false);
   }
 
@@ -445,6 +458,10 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         <div className="dossier-summary">
           <strong>{inventory.complete ? "Scan du dossier terminé" : "Scan du dossier incomplet"}</strong>
           <span>{inventory.entries.length} entrée(s) · le scan est distinct du traitement. Les fichiers sont ensuite traités séquentiellement.</span>
+          {dossierProgress && <span role="status" aria-live="polite">Progression du lot : {dossierProgress.current}/{dossierProgress.total}</span>}
+          {busy && dossierProgress && <button type="button" onClick={() => { cancelDossierBatch.current = true; }}>
+            Arrêter après le fichier actif
+          </button>}
           {inventory.complete && inventory.entries.some((entry) => entry.kind === "file" && (
             entry.status === "discovered" ||
             (entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason))
