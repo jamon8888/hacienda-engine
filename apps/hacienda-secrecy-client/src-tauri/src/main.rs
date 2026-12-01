@@ -1860,7 +1860,13 @@ impl LocalFullDocumentService {
 }
 
 fn ensure_complete_local_extraction(extraction: &xberg::ExtractionResult) -> Result<(), String> {
-    if extraction.results.len() == 1 && extraction.errors.is_empty() {
+    if extraction.results.len() == 1
+        && extraction.errors.is_empty()
+        && extraction
+            .results
+            .iter()
+            .all(|document| document.ocr_page_failures.is_empty())
+    {
         Ok(())
     } else {
         Err("LocalFull extraction failed closed".to_owned())
