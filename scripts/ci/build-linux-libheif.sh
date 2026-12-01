@@ -24,6 +24,10 @@ else
   sudo ldconfig
 fi
 
-echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >>"$GITHUB_ENV"
-echo "LD_LIBRARY_PATH=$prefix/lib:${LD_LIBRARY_PATH:-}" >>"$GITHUB_ENV"
+export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [[ -n "${GITHUB_ENV:-}" ]]; then
+  echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >>"$GITHUB_ENV"
+  echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >>"$GITHUB_ENV"
+fi
 pkg-config --modversion libheif
