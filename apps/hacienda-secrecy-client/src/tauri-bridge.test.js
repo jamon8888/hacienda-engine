@@ -3,11 +3,24 @@ import assert from "node:assert/strict";
 import {
   createRendererBridge,
   createTurnRequest,
+  listDossierFolder,
   canSendToProvider,
   normalizePiiClass,
   readTokenizedChunks,
   tokenizedTextToDocument,
 } from "./tauri-bridge.js";
+
+test("local dossier folder navigation returns only direct children", () => {
+  const entries = [
+    { relative_path: "a", kind: "directory" },
+    { relative_path: "a/one.md", kind: "file" },
+    { relative_path: "a/nested", kind: "directory" },
+    { relative_path: "a/nested/two.md", kind: "file" },
+    { relative_path: "root.md", kind: "file" },
+  ];
+  assert.deepEqual(listDossierFolder(entries).map(({ relative_path }) => relative_path), ["a", "root.md"]);
+  assert.deepEqual(listDossierFolder(entries, "a").map(({ relative_path }) => relative_path), ["a/one.md", "a/nested"]);
+});
 
 test("provider requests use the exact Tauri command and DTO wire shape", async () => {
   const calls = [];

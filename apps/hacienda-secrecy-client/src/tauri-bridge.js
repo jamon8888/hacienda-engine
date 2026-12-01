@@ -264,6 +264,15 @@ function readLocalDossierInventory(response) {
   return { dossier_ref: response.dossier_ref, entries, complete: response.complete };
 }
 
+/** @param {LocalDossierEntry[]} entries @param {string} folderPath */
+export function listDossierFolder(entries, folderPath = "") {
+  const prefix = folderPath ? `${folderPath}/` : "";
+  return entries.filter((entry) => {
+    if (!entry.relative_path.startsWith(prefix) || entry.relative_path === folderPath) return false;
+    return !entry.relative_path.slice(prefix.length).includes("/");
+  });
+}
+
 /**
  * @param {unknown} response
  * @param {string} conversationId
