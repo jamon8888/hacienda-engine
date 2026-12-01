@@ -190,8 +190,17 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     }
   }
 
+  function confirmProjectionReplacement() {
+    if (!projection || !editor) return true;
+    const hasUnsavedEdits = JSON.stringify(editor.getJSON()) !== JSON.stringify(projection.editor);
+    return !hasUnsavedEdits || window.confirm(
+      "Les modifications non enregistrées de l’éditeur seront perdues si vous continuez. Continuer ?",
+    );
+  }
+
   async function loadSavedDocument(document) {
     if (busy) return;
+    if (!confirmProjectionReplacement()) return;
     setBusy(true);
     setStatus("");
     try {
@@ -211,6 +220,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function pick() {
     if (busy) return;
+    if (!confirmProjectionReplacement()) return;
     setBusy(true);
     setStatus("");
     try {
@@ -254,6 +264,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function ingestDossierEntry(entry) {
     if (busy || !inventory?.complete || entry.status !== "discovered" || entry.kind !== "file") return;
+    if (!confirmProjectionReplacement()) return;
     setBusy(true);
     setStatus("Traitement Hacienda du fichier…");
     setInventory((current) => current && ({
@@ -283,6 +294,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function ingestWholeDossier() {
     if (busy || !inventory) return;
+    if (!confirmProjectionReplacement()) return;
     if (!inventory.complete) {
       setStatus("Inventaire incomplet : traitement interdit.");
       return;
