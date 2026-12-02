@@ -1554,18 +1554,16 @@ impl LocalFullDocumentService {
             let ingest_version_ref = version_ref.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 let mut guard = guard;
-                futures::executor::block_on(guard.ingest_document(
-                    crate::vault_integration::VaultIngest {
-                        document_bytes: &ingest_bytes,
-                        projection: &ingest_projection,
-                        document_ref: &ingest_document_ref,
-                        version_ref: &ingest_version_ref,
-                        parent_version: None,
-                        expected_active_version: None,
-                        review_required,
-                        index_collection: LOCAL_EMBEDDING_COLLECTION,
-                    },
-                ))
+                guard.ingest_document(crate::vault_integration::VaultIngest {
+                    document_bytes: &ingest_bytes,
+                    projection: &ingest_projection,
+                    document_ref: &ingest_document_ref,
+                    version_ref: &ingest_version_ref,
+                    parent_version: None,
+                    expected_active_version: None,
+                    review_required,
+                    index_collection: LOCAL_EMBEDDING_COLLECTION,
+                })
             })
             .await
             .map_err(|_| "Local vault ingest worker failed".to_owned())?
@@ -1722,17 +1720,15 @@ impl LocalFullDocumentService {
             let revision_projection = projection_json.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 let mut guard = guard;
-                futures::executor::block_on(guard.commit_revision(
-                    crate::vault_integration::VaultRevision {
-                        document_ref: &revision_document_ref,
-                        version_ref: &revision_version_ref,
-                        parent_version: &revision_parent_version,
-                        expected_active_version: &revision_parent_version,
-                        projection: &revision_projection,
-                        review_required,
-                        index_collection: LOCAL_EMBEDDING_COLLECTION,
-                    },
-                ))
+                guard.commit_revision(crate::vault_integration::VaultRevision {
+                    document_ref: &revision_document_ref,
+                    version_ref: &revision_version_ref,
+                    parent_version: &revision_parent_version,
+                    expected_active_version: &revision_parent_version,
+                    projection: &revision_projection,
+                    review_required,
+                    index_collection: LOCAL_EMBEDDING_COLLECTION,
+                })
             })
             .await
             .map_err(|_| "Local vault revision worker failed".to_owned())?

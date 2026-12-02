@@ -177,7 +177,7 @@ impl VaultIntegration {
     ///
     /// This is the canonical commit: payload, catalogue, active-version CAS,
     /// audit event, and indexing intent — all in one transaction.
-    pub async fn ingest_document(
+    pub fn ingest_document(
         &mut self,
         input: VaultIngest<'_>,
     ) -> Result<CommitOutcome, VaultIntegrationError> {
@@ -329,7 +329,7 @@ impl VaultIntegration {
     /// For a revision, the original document bytes are unchanged, so we copy
     /// the encrypted payload from the parent version and store it with the new
     /// version reference and updated projection.
-    pub async fn commit_revision(
+    pub fn commit_revision(
         &mut self,
         revision: VaultRevision<'_>,
     ) -> Result<CommitOutcome, VaultIntegrationError> {
@@ -656,7 +656,6 @@ mod tests {
                 review_required: false,
                 index_collection: "documents",
             })
-            .await
             .unwrap();
 
         assert_eq!(outcome.document_ref, document_ref);
@@ -741,7 +740,6 @@ mod tests {
                 review_required: true,
                 index_collection: "documents",
             })
-            .await
             .unwrap();
         assert_eq!(
             integration
@@ -763,7 +761,6 @@ mod tests {
                 review_required: false,
                 index_collection: "documents",
             })
-            .await
             .unwrap();
 
         assert_eq!(outcome.previous_active_version, Some("ver-1".to_string()));
@@ -815,22 +812,19 @@ mod tests {
                 review_required: false,
                 index_collection: "documents",
             })
-            .await
             .unwrap();
 
         // Try to commit ver-2 with wrong expected active version
-        let result = integration
-            .ingest_document(VaultIngest {
-                document_bytes: b"v2",
-                projection: "p2",
-                document_ref: "doc-1",
-                version_ref: "ver-2",
-                parent_version: Some("ver-1"),
-                expected_active_version: Some("ver-99"), // wrong expectation
-                review_required: false,
-                index_collection: "documents",
-            })
-            .await;
+        let result = integration.ingest_document(VaultIngest {
+            document_bytes: b"v2",
+            projection: "p2",
+            document_ref: "doc-1",
+            version_ref: "ver-2",
+            parent_version: Some("ver-1"),
+            expected_active_version: Some("ver-99"), // wrong expectation
+            review_required: false,
+            index_collection: "documents",
+        });
 
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -867,21 +861,18 @@ mod tests {
                 review_required: false,
                 index_collection: "documents",
             })
-            .await
             .unwrap();
 
-        let result = integration
-            .ingest_document(VaultIngest {
-                document_bytes: b"forged revision",
-                projection: "projection",
-                document_ref: "doc-other",
-                version_ref: "ver-other",
-                parent_version: Some("ver-source"),
-                expected_active_version: None,
-                review_required: false,
-                index_collection: "documents",
-            })
-            .await;
+        let result = integration.ingest_document(VaultIngest {
+            document_bytes: b"forged revision",
+            projection: "projection",
+            document_ref: "doc-other",
+            version_ref: "ver-other",
+            parent_version: Some("ver-source"),
+            expected_active_version: None,
+            review_required: false,
+            index_collection: "documents",
+        });
 
         assert!(matches!(
             result,
@@ -927,7 +918,6 @@ mod tests {
                     review_required: false,
                     index_collection: "documents",
                 })
-                .await
                 .unwrap();
         }
 
