@@ -233,10 +233,12 @@ impl PiiPipeline {
         }
         let engine = Arc::clone(&self.regex_engine);
         let owned = text.to_string();
+        let input_bytes = owned.len();
         tokio::task::spawn_blocking(move || engine.find_all(&owned))
             .await
             .map_err(|err| PiiError::RegexScan {
                 message: err.to_string(),
+                input_bytes,
                 source: Box::new(err),
             })
     }
@@ -489,6 +491,19 @@ fn validate_ner_labels_for_pseudonymize(detector: &NerDetector) -> Result<(), Pi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regex_scan_error_has_safe_input_context_and_preserves_its_source() {
+        let err = PiiError::RegexScan {
+            input_bytes: 42,
+            message: "blocking worker failed".into(),
+            source: Box::new(std::io::Error::other("worker panicked")),
+        };
+        let display = err.to_string();
+        assert!(display.contains("42-byte input"));
+        assert!(display.contains("retry the scan"));
+        assert!(std::error::Error::source(&err).is_some());
+    }
     use crate::pii::types::PiiCategory;
     use crate::redaction::RedactionMode;
     use crate::tenancy::TenantId;

@@ -144,18 +144,23 @@ mod faux_positifs {
 
     #[test]
     fn un_label_ne_qualifie_pas_un_montant_de_la_phrase_suivante() {
-        let texte = "SIREN 732829320. Total : 944 681 634 EUR";
-        let montant = texte.find("944 681 634").unwrap() as u32;
-        let trouvees = RegexEngine::new().unwrap().find_all(texte);
-        assert!(
-            !trouvees.iter().any(|e| {
-                e.start == montant
-                    && (e.category == PiiCategory::FrSiren || e.category == PiiCategory::FrSiret)
-            }),
-            "le montant ne doit pas devenir un SIREN : {trouvees:?}"
-        );
+        for texte in [
+            "SIREN 732829320. Total : 944 681 634 EUR",
+            "SIREN 732829320 montant dû sur dossier 944 681 634 EUR",
+        ] {
+            let montant = texte.find("944 681 634").unwrap() as u32;
+            let trouvees = RegexEngine::new().unwrap().find_all(texte);
+            assert!(
+                !trouvees.iter().any(|e| {
+                    e.start == montant
+                        && (e.category == PiiCategory::FrSiren
+                            || e.category == PiiCategory::FrSiret)
+                }),
+                "le montant ne doit pas devenir un SIREN : {trouvees:?}"
+            );
+        }
         // Le vrai SIREN, lui, reste détecté.
-        assert!(trouvees.iter().any(|e| e.category == PiiCategory::FrSiren));
+        assert!(categories("SIREN 732829320").contains(&PiiCategory::FrSiren));
     }
 
     #[test]

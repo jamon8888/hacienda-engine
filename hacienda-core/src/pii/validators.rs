@@ -399,6 +399,7 @@ const LA_POSTE_SIREN: &str = "356000000";
 /// value on a real form. `EUID` counts because the European identifier embeds
 /// the SIREN verbatim (`FR7501.944681634`).
 const LABEL_LOOKBEHIND_CHARS: usize = 48;
+const MAX_LABEL_VALUE_GAP_CHARS: usize = 24;
 
 fn labelled_before(text: &str, start: u32) -> bool {
     let end = start as usize;
@@ -425,7 +426,9 @@ fn labelled_before(text: &str, start: u32) -> bool {
         .to_ascii_uppercase();
     ["SIRET", "SIREN", "RCS", "EUID"]
         .iter()
-        .any(|key| window.contains(key))
+        .filter_map(|key| window.rfind(key).map(|index| index + key.len()))
+        .max()
+        .is_some_and(|label_end| window[label_end..].chars().count() <= MAX_LABEL_VALUE_GAP_CHARS)
 }
 
 /// The canonical French SIRET display grouping: 3-3-3-5 with a space or dot
