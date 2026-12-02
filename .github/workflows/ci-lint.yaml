@@ -30,6 +30,9 @@ jobs:
 
       - name: Verify generated Alef outputs
         run: alef verify --exit-code
+      - name: Test VPS agent harness
+        working-directory: vps-harness
+        run: python3 -m unittest discover -s tests -t .
 
       - name: Install Tauri Linux dependencies
         run: |
