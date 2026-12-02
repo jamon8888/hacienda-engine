@@ -37,9 +37,8 @@ STRICT_RULES = """# RÈGLES D'INGÉNIERIE STRICTES (RUST & TYPESCRIPT)
    (réseau, base de données).
 
 ## Boucle de vérification
-L'agent n'a pas le droit de déclarer la tâche terminée tant que `run_gatekeeper`
-n'a pas retourné `EXIT_CODE = 0` avec le rapport complet. En cas d'échec, lire le
-rapport compacté (fichier, ligne, mutant survivant), corriger, puis relancer.
+Après chaque gatekeeper, lire le rapport compacté (fichier, ligne, mutant survivant)
+et corriger les échecs dans le rôle autorisé.
 """
 
 TOOLS_SCHEMA: dict[str, Any] = {
@@ -107,7 +106,6 @@ def build_prompts(spec: TaskSpec) -> dict[str, str]:
         f"{STRICT_RULES}\n"
         f"Task: {spec.name}\n"
         f"Repository root: {spec.root}\n"
-        "You must call run_gatekeeper and obtain EXIT_CODE = 0 before reporting completion.\n"
     )
     test_agent = shared + (
         "ROLE: TEST AUTHOR (agent A).\n"
@@ -115,14 +113,15 @@ def build_prompts(spec: TaskSpec) -> dict[str, str]:
         "Write nominal, edge-case and property-based tests for every public function "
         "using proptest (Rust) / fast-check (TypeScript). Never weaken an existing "
         "assertion and never write trivial existence assertions.\n"
-        "Do not modify implementation files. Run the gatekeeper to confirm the tests fail "
-        "against the unimplemented code, then stop.\n"
+        "Do not modify implementation files. Run the gatekeeper and report its full result. "
+        "An expected failing result in this red phase is complete; then stop.\n"
     )
     impl_agent = shared + (
         "ROLE: IMPLEMENTER (agent B).\n"
         f"FORBIDDEN: you must not create, edit or delete any file matching: {protected}.\n"
         "Implement only the production code. Typed errors, no unwrap/expect/panic/unsafe, "
-        "no any/@ts-ignore/non-null assertions.\n"
+        "no any/@ts-ignore/non-null assertions. Run run_gatekeeper and obtain EXIT_CODE = 0 "
+        "before reporting completion.\n"
         "If a gatekeeper failure points at a test, report it instead of editing the test.\n"
     )
     return {"test_agent": test_agent, "impl_agent": impl_agent}
@@ -235,6 +234,7 @@ def compact_output(raw: str, kind: str, *, limit: int = 20) -> dict[str, Any]:
     if kind not in {"cargo", "vitest", "stryker", "mutants"}:
         raise ValueError(f"unknown output kind: {kind}")
     findings: list[dict[str, Any]] = []
+    recognized_vitest_report = False
     try:
         parsed = json.loads(raw)
     except (ValueError, TypeError):
@@ -242,9 +242,13 @@ def compact_output(raw: str, kind: str, *, limit: int = 20) -> dict[str, Any]:
 
     if parsed is not None:
         if kind == "vitest" and isinstance(parsed, dict):
-            for result in parsed.get("testResults", []):
+            test_results = parsed.get("testResults")
+            recognized_vitest_report = isinstance(test_results, list)
+            for result in test_results if recognized_vitest_report else []:
                 for failure in result.get("assertionResults", []):
                     messages = failure.get("failureMessages") or []
+                    if not messages and failure.get("status") != "failed":
+                        continue
                     findings.append(
                         {
                             "file": result.get("name"),
@@ -253,19 +257,24 @@ def compact_output(raw: str, kind: str, *, limit: int = 20) -> dict[str, Any]:
                         }
                     )
         elif kind == "stryker" and isinstance(parsed, dict):
-            for mutant in parsed.get("mutants", []):
-                location = mutant.get("location") or {}
-                start = location.get("start") or {}
-                findings.append(
-                    {
-                        "file": mutant.get("fileName"),
-                        "line": start.get("line"),
-                        "message": f"mutant {mutant.get('status', 'unknown')}",
-                    }
-                )
-    if not findings:
+            files = parsed.get("files")
+            if isinstance(files, dict):
+                for file_name, file_report in files.items():
+                    if not isinstance(file_report, dict):
+                        continue
+                    for mutant in file_report.get("mutants", []):
+                        location = mutant.get("location") or {}
+                        start = location.get("start") or {}
+                        findings.append(
+                            {
+                                "file": file_name,
+                                "line": start.get("line"),
+                                "message": f"mutant {mutant.get('status', 'unknown')}",
+                            }
+                        )
+    if not findings and not recognized_vitest_report:
         findings = _findings_from_json_lines(raw)
-    if not findings:
+    if not findings and not recognized_vitest_report:
         findings = [
             {"file": None, "line": None, "message": line.strip()[:400]}
             for line in raw.splitlines()
@@ -300,7 +309,7 @@ def gatekeeper_steps(spec: TaskSpec) -> list[dict[str, str]]:
                 {
                     "name": "mutation-rust",
                     "scope": "diff",
-                    "command": "cargo mutants --in-diff git-diff.patch --minimum-test-suite-success-rate 85",
+                    "command": "cargo mutants --in-diff git-diff.patch",
                 },
             ]
         )

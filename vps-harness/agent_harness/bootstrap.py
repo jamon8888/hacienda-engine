@@ -8,6 +8,7 @@ absent are reported as ``not_installed`` and never cause a failure.
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -79,7 +80,8 @@ def plan_agent(spec, runner: "Runner") -> dict:
         return result
 
     try:
-        text = path.read_text(encoding="utf-8")
+        source_bytes = path.read_bytes()
+        text = source_bytes.decode("utf-8")
         new_text = _desired_text(spec, text)
     except (OSError, UnicodeError, ConfigError) as exc:
         result.update({"status": "config_error", "change": False, "detail": str(exc)})
@@ -94,7 +96,7 @@ def plan_agent(spec, runner: "Runner") -> dict:
             {"status": "needs_change", "change": True, "detail": "basemind MCP entry will be added/updated"}
         )
         result["_new_text"] = new_text
-        result["_source_hash"] = sha256_file(path)
+        result["_source_hash"] = hashlib.sha256(source_bytes).hexdigest()
     return result
 
 

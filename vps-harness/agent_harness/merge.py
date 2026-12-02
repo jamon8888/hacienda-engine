@@ -205,29 +205,61 @@ def render_toml_table(section: str, entry: dict) -> str:
     return "\n".join(lines)
 
 
+def _toml_header_path(line: str) -> tuple[str, ...] | None:
+    """Parse a TOML table or array-of-table header into decoded key parts."""
+    stripped = line.strip()
+    match = re.match(r"^(\[\[.*\]\]|\[.*\])\s*(?:#.*)?$", stripped)
+    if match is None:
+        return None
+    marker = "__agent_harness_header_marker__"
+    try:
+        current: object = tomllib.loads(f"{match.group(1)}\n{marker} = true\n")
+    except tomllib.TOMLDecodeError:
+        return None
+    parts: list[str] = []
+    while isinstance(current, dict) and marker not in current:
+        if len(current) != 1:
+            return None
+        key, current = next(iter(current.items()))
+        parts.append(key)
+        if isinstance(current, list):
+            if len(current) != 1:
+                return None
+            current = current[0]
+    return tuple(parts) if isinstance(current, dict) and marker in current else None
+
+
+def _toml_key(line: str) -> str | None:
+    """Decode the first TOML key in an assignment line."""
+    match = re.match(r'^("(?:\\.|[^"])*"|\'[^\']*\'|[A-Za-z0-9_-]+)\s*=', line.strip())
+    if match is None:
+        return None
+    try:
+        parsed = tomllib.loads(f"{match.group(1)} = true\n")
+    except tomllib.TOMLDecodeError:
+        return None
+    return next(iter(parsed), None)
+
+
 def remove_toml_table(text: str, section: str) -> str:
     """Delete ``section`` and its sub-tables without disturbing other tables."""
-    prefix = section + "."
+    section_path = tuple(section.split("."))
+    parent_path = section_path[:-1]
     leaf = section.rsplit(".", 1)[-1]
-    inline_pattern = re.compile(rf"^{re.escape(leaf)}\s*=")
-    # A TOML table header may be followed by whitespace and a trailing comment.
-    header_pattern = re.compile(r"^\[([^\]]+)\]\s*(?:#.*)?$")
     kept: list[str] = []
-    current_table = ""
+    current_table: tuple[str, ...] = ()
     skipping = False
     for line in text.splitlines():
-        stripped = line.strip()
-        header_match = header_pattern.match(stripped)
-        is_header = header_match is not None and not stripped.startswith("[[")
-        if is_header:
-            current_table = header_match.group(1).strip()  # type: ignore[union-attr]
-            if current_table == section or current_table.startswith(prefix):
+        header_path = _toml_header_path(line)
+        if header_path is not None:
+            current_table = header_path
+            if header_path[: len(section_path)] == section_path:
                 skipping = True
                 continue
             skipping = False
         if skipping:
             continue
-        if current_table == section.rsplit(".", 1)[0] and inline_pattern.match(stripped):
+        if current_table == parent_path and _toml_key(line) == leaf:
             continue
         kept.append(line)
     return "\n".join(kept)
@@ -243,7 +275,9 @@ def merge_toml_config(text: str, section: str, desired: dict) -> str | None:
         cleaned += "\n"
     if cleaned and not cleaned.endswith("\n\n"):
         cleaned += "\n"
-    return cleaned + render_toml_table(section, desired) + "\n"
+    merged = cleaned + render_toml_table(section, desired) + "\n"
+    parse_toml(merged)
+    return merged
 
 
 # ---------------------------------------------------------------------------

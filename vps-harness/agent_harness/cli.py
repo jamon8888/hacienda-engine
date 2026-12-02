@@ -109,6 +109,27 @@ def _dispatch_agentic(args: argparse.Namespace, runner) -> tuple[dict, int]:
         return {"schema": "agent-harness/strict-rules/1", "rules": agentic_mod.STRICT_RULES}, 0
     if command == "plan":
         data = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("task spec must be a JSON object")
+        allowed = {"name", "root", "rust", "typescript", "tests_paths", "max_iterations", "repeat_threshold"}
+        if "name" not in data or not isinstance(data["name"], str):
+            raise ValueError("task spec name must be a string")
+        if set(data) - allowed:
+            raise ValueError(f"task spec has unknown fields: {', '.join(sorted(set(data) - allowed))}")
+        for field_name in ("root",):
+            if field_name in data and not isinstance(data[field_name], str):
+                raise ValueError(f"task spec {field_name} must be a string")
+        for field_name in ("rust", "typescript"):
+            if field_name in data and not isinstance(data[field_name], bool):
+                raise ValueError(f"task spec {field_name} must be a boolean")
+        if "tests_paths" in data:
+            paths_value = data["tests_paths"]
+            if not isinstance(paths_value, list) or any(not isinstance(path, str) for path in paths_value):
+                raise ValueError("task spec tests_paths must be an array of strings")
+            data["tests_paths"] = tuple(paths_value)
+        for field_name in ("max_iterations", "repeat_threshold"):
+            if field_name in data and (not isinstance(data[field_name], int) or isinstance(data[field_name], bool)):
+                raise ValueError(f"task spec {field_name} must be an integer")
         return agentic_mod.plan(agentic_mod.TaskSpec(**data)), 0
     if command == "compact":
         raw = Path(args.input).read_text(encoding="utf-8")

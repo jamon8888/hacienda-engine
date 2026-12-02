@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent_harness.install import install, source_manifest
 from agent_harness.version import __version__
@@ -78,6 +80,23 @@ class InstallTests(TempEnvTestCase):
         report = self.run_install()
         self.assertEqual(report["status"], "installed")
         self.assertIn("VALUE = 2", (self.data_home / "current" / "agent_harness" / "__init__.py").read_text())
+
+    def test_failed_promotion_restores_the_previous_version(self):
+        self.run_install()
+        version_dir = self.data_home / "versions" / __version__
+        (self.source / "agent_harness" / "__init__.py").write_text("VALUE = 2\n", encoding="utf-8")
+        real_move = shutil.move
+
+        def fail_staging_promotion(source, destination):
+            if Path(source).name.startswith(".staging-"):
+                raise OSError("promotion failed")
+            return real_move(source, destination)
+
+        with mock.patch("agent_harness.install.shutil.move", side_effect=fail_staging_promotion):
+            with self.assertRaisesRegex(OSError, "promotion failed"):
+                self.run_install()
+        self.assertEqual((version_dir / "agent_harness" / "__init__.py").read_text(), "VALUE = 1\n")
+        self.assertFalse(list((self.data_home / "versions").glob(".backup-*")))
 
     def test_non_symlink_launcher_is_backed_up(self):
         self.bin_home.mkdir(parents=True, exist_ok=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import unittest
 from unittest import mock
 
@@ -116,6 +117,20 @@ class BootstrapTests(TempEnvTestCase):
             report = bootstrap("apply", self.runner)
         self.assertEqual(self._by_id(report, "claude")["status"], "conflict")
         self.assertEqual(self.claude_cfg.read_bytes(), before)
+
+    def test_plan_hashes_the_bytes_used_to_build_merged_config(self):
+        original = self.claude_cfg.read_bytes()
+        real_desired_text = bootstrap_mod._desired_text
+
+        def edit_after_read(spec, text):
+            merged = real_desired_text(spec, text)
+            self.claude_cfg.write_bytes(original + b"\n\n")
+            return merged
+
+        with mock.patch.object(bootstrap_mod, "_desired_text", side_effect=edit_after_read):
+            plan = bootstrap_mod.plan_agent(get_agent("claude"), self.runner)
+        self.assertEqual(plan["_source_hash"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(self.claude_cfg.read_bytes(), original + b"\n\n")
 
 
 if __name__ == "__main__":

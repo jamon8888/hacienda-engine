@@ -134,6 +134,28 @@ command = "npx"
         self.assertEqual(parsed["mcp_servers"]["basemind"], CODEX_ENTRY)
         self.assertEqual(parsed["mcp_servers"]["exa"]["command"], "npx")
 
+    def test_merge_toml_removes_quoted_managed_table_and_preserves_array_tables(self):
+        text = (
+            '[mcp_servers."basemind"]\ncommand = "old"\n'
+            "[[profiles.custom.items]]\nname = \"keep\"\n"
+        )
+        merged = merge_toml_config(text, "mcp_servers.basemind", CODEX_ENTRY)
+        assert merged is not None
+        parsed = parse_toml(merged)
+        self.assertEqual(parsed["mcp_servers"]["basemind"], CODEX_ENTRY)
+        self.assertEqual(parsed["profiles"]["custom"]["items"], [{"name": "keep"}])
+
+    def test_remove_managed_table_keeps_quoted_equivalent_and_array_siblings(self):
+        text = (
+            "[mcp_servers]\n\"basemind\" = { command = \"old\" }\n"
+            "[[mcp_servers.\"basemind\".extra]]\nvalue = 1\n"
+            "[[profiles.custom.items]]\nname = \"keep\"\n"
+        )
+        cleaned = remove_toml_table(text, "mcp_servers.basemind")
+        parsed = parse_toml(cleaned)
+        self.assertNotIn("basemind", parsed["mcp_servers"])
+        self.assertEqual(parsed["profiles"]["custom"]["items"], [{"name": "keep"}])
+
     def test_merge_toml_bad_config_raises(self):
         with self.assertRaises(ConfigError):
             merge_toml_config("not = = toml", "mcp_servers.basemind", CODEX_ENTRY)

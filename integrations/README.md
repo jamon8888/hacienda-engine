@@ -11,11 +11,13 @@ planned packages are manifests/READMEs only, no adapter code yet.)
 
 ## Why this is not just "xberg's integrations, renamed"
 
-xberg's loaders answer "how do I get documents into my RAG pipeline." These adapters
-send inputs through Hacienda's configured document-processing API before returning
-content to the host framework. `POST /v1/documents` returns processed content, detected
-entities, and optional document/version identifiers. The current `DocumentResult` does
-**not** include an `audit_chain_tip` or rich extraction metadata; see
+Xberg's loaders answer "how do I get documents into my RAG pipeline." Hacienda loaders
+send documents through the configured document-processing API before returning processed
+content to the host framework. This guarantee does not apply to retrievers: they return
+the content already stored in a RAG collection, which may be unredacted if it was pushed
+directly instead of ingested through Hacienda's redacting document path. `POST
+/v1/documents` returns processed content, detected entities, and optional document/version
+identifiers. The current `DocumentResult` does **not** include an `audit_chain_tip` or rich extraction metadata; see
 [`LIMITATIONS.md`](./LIMITATIONS.md). Implemented adapters preserve the fields they
 receive as framework metadata. Traceability is limited to the identifiers and metadata
 actually returned by the API, not a per-batch audit-tip guarantee.
