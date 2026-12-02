@@ -2025,14 +2025,16 @@ mod local_extraction_validation_tests {
             .expect("parent test must set TESSDATA_PREFIX");
         validate_bundled_tessdata_dir(&tessdata_dir).unwrap();
 
-        let mut config = xberg::ExtractionConfig::default();
-        config.force_ocr = true;
-        config.use_cache = false;
-        config.ocr = Some(xberg::OcrConfig {
-            backend: "tesseract".to_owned(),
-            language: vec!["fra".to_owned(), "eng".to_owned()],
+        let config = xberg::ExtractionConfig {
+            force_ocr: true,
+            use_cache: false,
+            ocr: Some(xberg::OcrConfig {
+                backend: "tesseract".to_owned(),
+                language: vec!["fra".to_owned(), "eng".to_owned()],
+                ..Default::default()
+            }),
             ..Default::default()
-        });
+        };
         let extracted = xberg::extract(
             xberg::ExtractInput::from_bytes(
                 include_bytes!("../tests/fixtures/ocr-fra-eng.png").to_vec(),

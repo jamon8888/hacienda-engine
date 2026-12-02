@@ -146,7 +146,7 @@ impl VaultIntegration {
 
     fn verify_vault_key(&self) -> Result<(), VaultIntegrationError> {
         let key = self.key_resolver.key();
-        let proposed = *blake3::keyed_hash(&**key, b"hacienda-local-full-vault-key-v1").as_bytes();
+        let proposed = *blake3::keyed_hash(key, b"hacienda-local-full-vault-key-v1").as_bytes();
         if let Some(stored) = self.vault.vault_key_check()? {
             if stored != proposed {
                 return Err(VaultIntegrationError::KeyMismatch);

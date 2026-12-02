@@ -57,6 +57,8 @@ jobs:
             target: aarch64-pc-windows-msvc
             args: "--target aarch64-pc-windows-msvc"
     runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "10.15"
     steps:
       - uses: actions/checkout@v4
 
