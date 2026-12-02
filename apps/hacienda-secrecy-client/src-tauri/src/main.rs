@@ -191,6 +191,7 @@ const LOCAL_KEY_INIT_LOCK_FILE: &str = "local-key-initialization.lock";
 /// blocking the launch forever.
 const KEY_INIT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY_INIT_LOCK_POLL: Duration = Duration::from_millis(20);
+const LOCAL_DOSSIER_INGESTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const NER_MODEL_DIR_ENV: &str = "HACIENDA_NER_MODEL_DIR";
 const NER_MODEL_APP_DATA_RELATIVE_DIR: &str = "models/gliner2-pii";
 const PINNED_NER_MODEL_ID: &str = "fastino/gliner2-privacy-filter-PII-multi";
@@ -3792,6 +3793,39 @@ async fn persist_local_dossier_snapshot(
         })?
 }
 
+#[derive(Debug)]
+enum DossierIngestFailure {
+    Processing(String),
+    TimedOut,
+}
+
+async fn await_dossier_ingestion<T>(
+    timeout: Duration,
+    ingestion: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, DossierIngestFailure> {
+    match tokio::time::timeout(timeout, ingestion).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(DossierIngestFailure::Processing(error)),
+        Err(_) => Err(DossierIngestFailure::TimedOut),
+    }
+}
+
+#[cfg(test)]
+mod dossier_ingestion_timeout_tests {
+    use super::{await_dossier_ingestion, DossierIngestFailure};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn stalled_ingestion_returns_an_uncertain_timeout() {
+        let result = await_dossier_ingestion(
+            Duration::from_millis(1),
+            std::future::pending::<Result<(), String>>(),
+        )
+        .await;
+        assert!(matches!(result, Err(DossierIngestFailure::TimedOut)));
+    }
+}
+
 #[tauri::command(rename = "ingest-dossier-entry")]
 async fn ingest_dossier_entry(
     window: WebviewWindow,
@@ -3823,13 +3857,13 @@ async fn ingest_dossier_entry(
         tracing::error!(%error, "Could not persist dossier processing state");
         return Err(error);
     }
-    let result = async {
+    let result = await_dossier_ingestion(LOCAL_DOSSIER_INGESTION_TIMEOUT, async {
         let mut service_guard = state.service().await?;
         let service = service_guard
             .as_mut()
             .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
         service.ingest_open_file(filename, file).await
-    }
+    })
     .await;
     match result {
         Ok((projection, binding)) => {
@@ -3869,14 +3903,25 @@ async fn ingest_dossier_entry(
             originals.register_original(binding);
             Ok(projection)
         }
-        Err(error) => {
+        Err(failure) => {
+            let (reason, error, timed_out) = match failure {
+                DossierIngestFailure::Processing(error) => ("processing_failed", error, false),
+                DossierIngestFailure::TimedOut => (
+                    "ingestion_timeout",
+                    "Dossier ingestion timed out after 30 minutes; its outcome is uncertain. Check saved documents before retrying".to_owned(),
+                    true,
+                ),
+            };
             dossiers.update_status(
                 &request.dossier_ref,
                 &request.entry_ref,
                 "failed",
-                Some("processing_failed"),
+                Some(reason),
             )?;
-            if let Err(persist_error) =
+            if timed_out {
+                // A detached vault commit may still finish; startup maps the durable processing state to uncertain.
+                tracing::warn!(%error, "Dossier ingestion timed out; recovery will keep the entry non-retryable");
+            } else if let Err(persist_error) =
                 persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
             {
                 tracing::error!(%error, %persist_error, "Ingestion failed and failure state could not be saved");

@@ -741,7 +741,7 @@ fn migrate_projection_catalogue(
     }
     tx.execute(
         "UPDATE vault_meta SET schema_version = ?1 WHERE id = 1",
-        [crate::sqlite_vault::SCHEMA_VERSION],
+        [crate::sqlite_vault::ENCRYPTED_CATALOGUE_SCHEMA_VERSION],
     )
     .map_err(crate::sqlite_vault::VaultError::from)?;
     tx.commit().map_err(crate::sqlite_vault::VaultError::from)?;

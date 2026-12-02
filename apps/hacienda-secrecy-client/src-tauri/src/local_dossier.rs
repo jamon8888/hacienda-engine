@@ -400,6 +400,7 @@ fn scan_canonical(
             };
             let file_name = child.file_name();
             let relative_path = relative_directory.join(&file_name);
+            // shortcut: reject non-UTF-8 paths, upgrade when snapshots can persist lossless native-path identities.
             if relative_path.to_str().is_none() {
                 complete = false;
                 entries.push(entry(
