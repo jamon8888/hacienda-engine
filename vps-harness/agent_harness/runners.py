@@ -18,7 +18,7 @@ class Runner(Protocol):
 
     def which(self, name: str) -> str | None: ...
 
-    def run(self, argv: list[str], *, timeout: int = 15) -> tuple[int, str, str]: ...
+    def run(self, argv: list[str], *, timeout: int | None = 15) -> tuple[int, str, str]: ...
 
 
 class SubprocessRunner:
@@ -27,7 +27,7 @@ class SubprocessRunner:
     def which(self, name: str) -> str | None:
         return shutil.which(name)
 
-    def run(self, argv: list[str], *, timeout: int = 15) -> tuple[int, str, str]:
+    def run(self, argv: list[str], *, timeout: int | None = 15) -> tuple[int, str, str]:
         if (
             not isinstance(argv, (list, tuple))
             or not argv

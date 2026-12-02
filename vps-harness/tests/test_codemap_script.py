@@ -96,6 +96,53 @@ class CodemapScriptTests(unittest.TestCase):
         self.assertEqual((installed_bin / "codemap").read_text(), "repo codemap source\n")
         self.assertEqual((installed_bin / "setup-codemap").read_text(), "repo setup source\n")
 
+    def test_existing_automation_gets_fleet_stale_precheck(self):
+        repo = self.root / "repo"
+        scripts = repo / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "codemap.sh").write_text("repo codemap source\n", encoding="utf-8")
+        (scripts / "setup-codemap-user.sh").write_text("repo setup source\n", encoding="utf-8")
+        self._git("init", cwd=repo)
+
+        home = self.root / "home"
+        installed_bin = home / ".local" / "bin"
+        installed_bin.mkdir(parents=True)
+        setup_copy = installed_bin / "setup-codemap-user.sh"
+        setup_copy.write_text((REPO_ROOT / "scripts/setup-codemap-user.sh").read_text(), encoding="utf-8")
+        self._write_executable(
+            self.bin / "orca",
+            "#!/bin/sh\n"
+            "case \"$1:$2\" in\n"
+            "  status:*) echo '{}';;\n"
+            "  automations:list) echo '{\"result\":{\"automations\":[{\"id\":\"old-id\",\"name\":\"Refresh CODEMAP (fleet)\"}]}}';;\n"
+            "  automations:edit) printf '%s\\n' \"$@\" > \"$ORCA_CALL_LOG\";;\n"
+            "  *) exit 1;;\n"
+            "esac\n",
+        )
+        self._write_executable(self.bin / "basemind", "#!/bin/sh\nexit 0\n")
+        env = {
+            **self.env,
+            "HOME": str(home),
+            "ORCA_CLI_COMMAND": "orca",
+            "ORCA_CALL_LOG": str(self.root / "orca-args.log"),
+        }
+
+        result = subprocess.run(
+            ["bash", str(setup_copy), "--apply"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = (self.root / "orca-args.log").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(args[:2], ["automations", "edit"])
+        precheck = args.index("--precheck")
+        self.assertEqual(args[precheck + 1], "codemap fleet-stale")
+        timeout = args.index("--precheck-timeout")
+        self.assertEqual(args[timeout + 1], "120")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -142,7 +142,9 @@ def _dispatch_agentic(args: argparse.Namespace, runner) -> tuple[dict, int]:
             return {"schema": "agent-harness/gatekeeper/1", "EXIT_CODE": 0, "argv": argv}, 0
         if not script.is_file():
             raise RuntimeError(f"gatekeeper not installed: {script} (run agent-harness install)")
-        code, out, err = runner.run(argv, timeout=600)
+        # The gatekeeper enforces a timeout per stage; a shorter wrapper timeout
+        # can kill it before those checks finish and suppress its stage report.
+        code, out, err = runner.run(argv, timeout=None)
         return {
             "schema": "agent-harness/gatekeeper/1",
             "EXIT_CODE": code,

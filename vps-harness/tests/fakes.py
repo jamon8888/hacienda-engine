@@ -21,12 +21,14 @@ class FakeRunner:
         self.which_map = dict(which_map or {})
         self.programs = dict(programs or {})
         self.calls: list[list[str]] = []
+        self.timeouts: list[int | None] = []
 
     def which(self, name: str) -> str | None:
         return self.which_map.get(name)
 
-    def run(self, argv: list[str], *, timeout: int = 15) -> tuple[int, str, str]:
+    def run(self, argv: list[str], *, timeout: int | None = 15) -> tuple[int, str, str]:
         self.calls.append(list(argv))
+        self.timeouts.append(timeout)
         handler = self.programs.get(argv[0])
         if handler is None:
             return 127, "", f"command not found: {argv[0]}"

@@ -68,7 +68,7 @@ controls:
 * a circuit breaker (5 correction loops, reflection after two identical errors,
   escalation afterwards) and JSON log compaction down to file/line/mutant.
 
-All 91 unit tests are offline. `bin/gatekeeper --print-plan` shows the exact stage
+All 105 unit tests are offline. `bin/gatekeeper --print-plan` shows the exact stage
 commands without running them.
 
 ## Tests

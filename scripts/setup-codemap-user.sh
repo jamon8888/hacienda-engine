@@ -119,7 +119,9 @@ basemind daemon ensure --root "$repo_root" -q >/dev/null 2>&1 \
 if [ -n "$existing" ]; then
   "$ORCA" automations edit "$existing" \
     --name "$NAME" --trigger "$SCHEDULE" --prompt "$PROMPT" \
-    --provider "$PROVIDER" --workspace current --fresh-session --enabled --json >/dev/null 2>&1 \
+    --provider "$PROVIDER" --workspace current \
+    --precheck 'codemap fleet-stale' --precheck-timeout 120 \
+    --fresh-session --enabled --json >/dev/null 2>&1 \
     && note "automation updated + enabled: $existing" \
     || fail "could not update automation $existing"
 else

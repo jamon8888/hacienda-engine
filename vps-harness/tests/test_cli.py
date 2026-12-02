@@ -53,6 +53,20 @@ class DispatchTests(TempEnvTestCase):
         self.assertEqual(code, 3)
         self.assertEqual(payload["status"], "unsupported")
 
+    def test_gatekeeper_uses_its_per_stage_timeouts(self):
+        executable = self.root / "data" / "current" / "bin" / "gatekeeper"
+        executable.parent.mkdir(parents=True)
+        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake = FakeRunner(programs={str(executable): (0, "{}", "")})
+
+        code, output = self._run(
+            ["agentic", "gatekeeper", "--root", str(self.root), "--json"], fake
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["EXIT_CODE"], 0)
+        self.assertEqual(fake.timeouts, [None])
+
 
 if __name__ == "__main__":
     unittest.main()

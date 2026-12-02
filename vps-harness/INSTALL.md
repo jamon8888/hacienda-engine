@@ -189,6 +189,6 @@ cd vps-harness
 python3 -m unittest discover -s tests -t . -v
 ```
 
-Les 54 tests sont **offline** : les outils externes sont remplacés par un
+Les 105 tests sont **offline** : les outils externes sont remplacés par un
 runner en mémoire et tous les chemins pointent vers un `HOME`/XDG temporaire.
 Ils ne touchent jamais les configs globales réelles.
