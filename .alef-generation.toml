@@ -11,4 +11,4 @@
 # Do not hand-edit; it is rewritten by `alef generate`/`alef all` on every successful run.
 
 [crates]
-hacienda = "d0f467d022b27a61704c68d11240498f51a688390dc5fa383460e32e9fdd0ce7"
+hacienda = "f59683a7d3f2a2a84b01a5f5e35d5d27fb2ad8302386fcdb9334017667320d5e"

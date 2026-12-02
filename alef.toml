@@ -81,6 +81,8 @@ name = "hacienda"
 core_import = "hacienda::hacienda_core"
 error_type = "HaciendaError"
 features = ["jobs", "ner-candle", "ner-candle-wasm", "postgres", "rag-embeddings", "s3"]
+# Generated Rust bindings preserve deprecated facade methods for compatibility.
+crate_attributes = ["allow(deprecated)"]
 sources = [
   "hacienda/src/lib.rs",
   "hacienda-core/src/lib.rs",
@@ -293,6 +295,7 @@ exclude_functions = [
 ]
 
 [crates.kotlin_android]
+features = ["jobs", "ner-candle", "s3"]
 # IndexedDbAuditStore is gated on target_arch = "wasm32" in hacienda-core; the native
 # Android JNI crate cannot name it. Its trait impl is also the source of the bogus
 # `use super::AuditStore;` in generated crate roots (fixed at the source instead).

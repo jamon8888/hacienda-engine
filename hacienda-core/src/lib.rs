@@ -67,19 +67,37 @@ pub mod store;
 // call site (`crates/hacienda-wasm/src/lib.rs`) uncompilable.
 pub mod tenancy;
 
+// These globs expose the binding API at the facade root; some nested modules have
+// identical names, so the compiler's ambiguity warning is expected here.
+#[allow(ambiguous_glob_reexports)]
 pub use audit::*;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(ambiguous_glob_reexports)]
 pub use auth::*;
 pub use capabilities::*;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(ambiguous_glob_reexports)]
 pub use compliance::*;
 pub use editor_projection::*;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(ambiguous_glob_reexports)]
 pub use glossary::*;
+#[cfg(all(feature = "jobs", not(target_arch = "wasm32")))]
+#[allow(ambiguous_glob_reexports)]
 pub use jobs::*;
+#[allow(ambiguous_glob_reexports)]
 pub use pii::*;
 pub use redaction::pseudonym::TenantPseudonymiserRegistry;
+#[allow(ambiguous_glob_reexports)]
 pub use redaction::*;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(ambiguous_glob_reexports)]
 pub use reveal_ticket::*;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(ambiguous_glob_reexports)]
 pub use review::*;
 pub use tenancy::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use xberg_surface::*;
 
 #[cfg(not(target_arch = "wasm32"))]
