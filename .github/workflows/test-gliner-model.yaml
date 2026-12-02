@@ -1,0 +1,73 @@
+name: Test pinned GLiNER model
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/hacienda-secrecy-client/src-tauri/Cargo.toml"
+      - "apps/hacienda-secrecy-client/src-tauri/Cargo.lock"
+      - "apps/hacienda-secrecy-client/src-tauri/src/**"
+      - "apps/hacienda-secrecy-client/scripts/install_gliner2_pii.py"
+      - "apps/hacienda-secrecy-client/models/gliner2-pii/manifest.json"
+      - ".github/workflows/test-gliner-model.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Linux model redaction test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri and model build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            build-essential \
+            cmake \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            liblzma-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            librsvg2-dev \
+            patchelf \
+            pkg-config \
+            protobuf-compiler
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Install frontend dependencies
+        run: npm ci --prefix apps/hacienda-secrecy-client
+
+      - name: Stage ONNX Runtime
+        run: npm run prepare:onnxruntime --prefix apps/hacienda-secrecy-client
+
+      - name: Stage Tesseract language data
+        run: npm run prepare:tessdata --prefix apps/hacienda-secrecy-client
+
+      - name: Download and verify pinned GLiNER checkpoint
+        run: |
+          python3 apps/hacienda-secrecy-client/scripts/install_gliner2_pii.py \
+            --destination "$RUNNER_TEMP/gliner2-pii" \
+            --download
+
+      - name: Test Claude and Codex request and response redaction
+        env:
+          HACIENDA_NER_MODEL_DIR: ${{ runner.temp }}/gliner2-pii
+        run: >-
+          cargo test --locked
+          --manifest-path apps/hacienda-secrecy-client/src-tauri/Cargo.toml
+          --bin hacienda-secrecy-client
+          pinned_gliner2_model_redacts_claude_codex_requests_and_responses
+          -- --ignored --nocapture

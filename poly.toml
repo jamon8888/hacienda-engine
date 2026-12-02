@@ -410,7 +410,9 @@ preserve_patterns = ["SAFETY", "SPDX", "Copyright", "License", "licensed under"]
 "tools/perf/*.py" = ["D103", "T201"]
 
 [hooks]
-stages = ["pre-commit"]
+# Run the same local gates at both boundaries. This catches errors from commits
+# created through tools that do not execute the commit hook before they reach CI.
+stages = ["pre-commit", "pre-push"]
 
 [hooks.builtin]
 lint = { exclude = [

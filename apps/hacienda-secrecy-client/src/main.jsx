@@ -5,7 +5,14 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { Mark, mergeAttributes } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
-import { canSendToProvider, createRendererBridge, createTurnRequest, normalizePiiClass, readTokenizedChunks, tokenizedTextToDocument } from "./tauri-bridge.js";
+import {
+  canSendToProvider,
+  createRendererBridge,
+  createTurnRequest,
+  normalizePiiClass,
+  readTokenizedChunks,
+  tokenizedTextToDocument,
+} from "./tauri-bridge.js";
 import "./styles.css";
 
 const SensitiveMark = Mark.create({
@@ -61,7 +68,10 @@ let sessionNumber = 0;
 function createSessionIds() {
   sessionNumber += 1;
   const session = `${Date.now().toString(36)}-${sessionNumber.toString(36)}`;
-  return { conversationId: `conversation-${session}`, contextId: `context-${session}` };
+  return {
+    conversationId: `conversation-${session}`,
+    contextId: `context-${session}`,
+  };
 }
 
 function TokenizedChunk({ chunk, label }) {
@@ -83,7 +93,11 @@ function TokenizedChunk({ chunk, label }) {
 
 function TokenizedHistory({ turns, onOpenViewer, openingViewer }) {
   if (!turns.length) {
-    return <p className="empty-history">Les réponses tokenisées apparaîtront ici. Le texte saisi n’est pas ajouté à l’historique.</p>;
+    return (
+      <p className="empty-history">
+        Les réponses tokenisées apparaîtront ici. Le texte saisi n’est pas ajouté à l’historique.
+      </p>
+    );
   }
   return (
     <ol className="history" aria-label="Historique des réponses tokenisées" aria-live="polite">
@@ -94,14 +108,21 @@ function TokenizedHistory({ turns, onOpenViewer, openingViewer }) {
             <button
               type="button"
               className="viewer-button"
-              disabled={openingViewer || !turn.chunks.some((chunk) => chunk.references.some((reference) => chunk.text.includes(reference.token)))}
+              disabled={
+                openingViewer ||
+                !turn.chunks.some((chunk) => chunk.references.some((reference) => chunk.text.includes(reference.token)))
+              }
               onClick={() => onOpenViewer(turn.chunks)}
             >
               {openingViewer ? "Ouverture…" : "Ouvrir le viewer local"}
             </button>
           </div>
           {turn.chunks.map((chunk, chunkIndex) => (
-            <TokenizedChunk chunk={chunk} label={`Réponse tokenisée, extrait ${chunkIndex + 1}`} key={`${chunk.sequence}-${chunkIndex}`} />
+            <TokenizedChunk
+              chunk={chunk}
+              label={`Réponse tokenisée, extrait ${chunkIndex + 1}`}
+              key={`${chunk.sequence}-${chunkIndex}`}
+            />
           ))}
         </li>
       ))}
@@ -114,8 +135,8 @@ function OriginalViewer() {
     <details className="original-panel">
       <summary>Ouvrir l’original dans le viewer natif</summary>
       <p className="status" role="status">
-        Viewer indisponible dans cette session : le renderer ne reçoit pas de références opaques
-        issues par un viewer autorisé, expirant et audité. Aucun contenu original n’est affiché ici.
+        Viewer indisponible dans cette session : le renderer ne reçoit pas de références opaques issues par un viewer
+        autorisé, expirant et audité. Aucun contenu original n’est affiché ici.
       </p>
     </details>
   );
@@ -146,8 +167,8 @@ function ManualPseudonymizationPanel({ category, onCategoryChange, disabled, onP
         </button>
       </div>
       <p className="status" role="status">
-        Sélectionnez le texte du message. La valeur brute passe uniquement par la commande locale;
-        le texte sélectionné est remplacé par le token avant l’envoi.
+        Sélectionnez le texte du message. La valeur brute passe uniquement par la commande locale; le texte sélectionné
+        est remplacé par le token avant l’envoi.
       </p>
     </section>
   );
@@ -155,6 +176,8 @@ function ManualPseudonymizationPanel({ category, onCategoryChange, disabled, onP
 
 function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [projection, setProjection] = useState(null);
+  const [savedDocuments, setSavedDocuments] = useState([]);
+  const [inventory, setInventory] = useState(null);
   const [busy, setBusy] = useState(false);
   const [embeddingReady, setEmbeddingReady] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -164,7 +187,10 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     extensions: [StarterKit.configure({ history: true }), SensitiveMark],
     content: { type: "doc", content: [{ type: "paragraph" }] },
     editorProps: {
-      attributes: { class: "document-editor", "aria-label": "Document tokenisé éditable" },
+      attributes: {
+        class: "document-editor",
+        "aria-label": "Document tokenisé éditable",
+      },
     },
   });
 
@@ -172,32 +198,259 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     if (projection && editor) editor.commands.setContent(projection.editor, false);
   }, [projection, editor]);
 
-  async function pick() {
-    if (busy || !embeddingReady) return;
+  useEffect(() => {
+    editor?.setEditable(!busy);
+  }, [busy, editor]);
+
+  useEffect(() => {
+    let cancelled = false;
+    bridge
+      .listLocalDocuments()
+      .then((documents) => {
+        if (!cancelled) setSavedDocuments(documents);
+      })
+      .catch(() => {
+        if (!cancelled) setSavedDocuments([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge]);
+
+  async function refreshSavedDocuments() {
+    try {
+      setSavedDocuments(await bridge.listLocalDocuments());
+    } catch {
+      setSavedDocuments([]);
+    }
+  }
+
+  function confirmProjectionReplacement() {
+    if (!projection || !editor) return true;
+    const hasUnsavedEdits = JSON.stringify(editor.getJSON()) !== JSON.stringify(projection.editor);
+    return (
+      !hasUnsavedEdits ||
+      window.confirm("Les modifications non enregistrées de l’éditeur seront perdues si vous continuez. Continuer ?")
+    );
+  }
+
+  async function loadSavedDocument(document) {
+    if (busy) return;
+    if (!confirmProjectionReplacement()) return;
     setBusy(true);
     setStatus("");
     try {
-      const next = await bridge.pickDocument();
+      const next = await bridge.loadDocument({
+        documentRef: document.document_ref,
+        versionRef: document.version_ref,
+      });
       setProjection(next);
-      setStatus("Document tokenisé chargé localement.");
-    } catch (error) {
-      setStatus(error?.message === "Document selection was cancelled" ? "Sélection annulée." : "Échec fermé de l’ingestion locale.");
+      setEmbeddingReady(next.rag_ready);
+      setStatus("Document restauré depuis le coffre local.");
+    } catch {
+      setStatus("Impossible de restaurer ce document depuis le coffre local.");
     } finally {
       setBusy(false);
     }
   }
 
+  async function pick() {
+    if (busy) return;
+    if (!confirmProjectionReplacement()) return;
+    setBusy(true);
+    setStatus("");
+    try {
+      const next = await bridge.pickDocument();
+      setProjection(next);
+      setEmbeddingReady(next.rag_ready);
+      await refreshSavedDocuments();
+      setStatus("Document tokenisé chargé localement.");
+    } catch (error) {
+      setStatus(
+        error?.message === "Document selection was cancelled"
+          ? "Sélection annulée."
+          : "Échec fermé de l’ingestion locale.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function pickDossier() {
+    if (busy) return;
+    setBusy(true);
+    setStatus("");
+    try {
+      const next = await bridge.pickLocalDossier();
+      setInventory(next);
+      setStatus(
+        next.complete
+          ? `Inventaire terminé : ${next.entries.filter((entry) => entry.kind === "file").length} fichier(s).`
+          : "Inventaire incomplet : vérifiez les limites et erreurs affichées avant toute suite.",
+      );
+    } catch (error) {
+      const reason = typeof error === "string" ? error : error?.message;
+      const messages = {
+        "Dossier selection was cancelled": "Sélection annulée ou sélecteur système indisponible.",
+        "Selected dossier cannot be opened": "Impossible d’ouvrir le dossier sélectionné.",
+        "Selected path is not a directory": "La sélection n’est pas un dossier.",
+        "Dossier inventory is unavailable": "L’inventaire local est indisponible.",
+        "Invalid local dossier inventory": "L’inventaire reçu est invalide.",
+        "Invalid local dossier entry": "Une entrée de l’inventaire est invalide.",
+      };
+      setStatus(
+        messages[reason] || "Impossible d’inventorier ce dossier local. Vérifiez l’accès au dossier et réessayez.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function ingestDossierEntry(entry) {
+    if (busy || !inventory?.complete || entry.status !== "discovered" || entry.kind !== "file") return;
+    if (!confirmProjectionReplacement()) return;
+    setBusy(true);
+    setStatus("Traitement Hacienda du fichier…");
+    setInventory(
+      (current) =>
+        current && {
+          ...current,
+          entries: current.entries.map((item) =>
+            item.reference === entry.reference ? { ...item, status: "processing", reason: null } : item,
+          ),
+        },
+    );
+    try {
+      const next = await bridge.ingestDossierEntry({
+        dossierRef: inventory.dossier_ref,
+        entryRef: entry.reference,
+      });
+      setProjection(next);
+      setEmbeddingReady(next.rag_ready);
+      await refreshSavedDocuments();
+      setInventory(
+        (current) =>
+          current && {
+            ...current,
+            entries: current.entries.map((item) =>
+              item.reference === entry.reference
+                ? {
+                    ...item,
+                    status: next.review_required ? "needs_review" : "ready",
+                    reason: null,
+                  }
+                : item,
+            ),
+          },
+      );
+      setStatus(
+        next.review_required
+          ? `Revue requise pour ${entry.relative_path}.`
+          : `Projection tokenisée chargée : ${entry.relative_path}${next.rag_ready ? "" : " (recherche RAG indisponible)"}.`,
+      );
+    } catch {
+      setInventory(
+        (current) =>
+          current && {
+            ...current,
+            entries: current.entries.map((item) =>
+              item.reference === entry.reference ? { ...item, status: "failed", reason: "processing_failed" } : item,
+            ),
+          },
+      );
+      setStatus(`Échec fermé pour ${entry.relative_path}.`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function ingestWholeDossier() {
+    if (busy || !inventory) return;
+    if (!confirmProjectionReplacement()) return;
+    if (!inventory.complete) {
+      setStatus("Inventaire incomplet : traitement interdit.");
+      return;
+    }
+    const entries = inventory.entries.filter((entry) => entry.kind === "file" && entry.status === "discovered");
+    if (!entries.length) {
+      setStatus("Aucun fichier pris en charge à traiter.");
+      return;
+    }
+    setBusy(true);
+    setStatus("Traitement Hacienda du dossier…");
+    let ready = 0;
+    let needsReview = 0;
+    let failed = 0;
+    for (const [index, entry] of entries.entries()) {
+      setStatus(`Pipeline Hacienda locale · ${index + 1}/${entries.length} · ${entry.relative_path}`);
+      setInventory(
+        (current) =>
+          current && {
+            ...current,
+            entries: current.entries.map((item) =>
+              item.reference === entry.reference ? { ...item, status: "processing", reason: null } : item,
+            ),
+          },
+      );
+      try {
+        const next = await bridge.ingestDossierEntry({
+          dossierRef: inventory.dossier_ref,
+          entryRef: entry.reference,
+        });
+        setProjection(next);
+        setEmbeddingReady(next.rag_ready);
+        if (next.review_required) needsReview += 1;
+        else ready += 1;
+        setInventory(
+          (current) =>
+            current && {
+              ...current,
+              entries: current.entries.map((item) =>
+                item.reference === entry.reference
+                  ? {
+                      ...item,
+                      status: next.review_required ? "needs_review" : "ready",
+                      reason: null,
+                    }
+                  : item,
+              ),
+            },
+        );
+      } catch {
+        failed += 1;
+        setInventory(
+          (current) =>
+            current && {
+              ...current,
+              entries: current.entries.map((item) =>
+                item.reference === entry.reference ? { ...item, status: "failed", reason: "processing_failed" } : item,
+              ),
+            },
+        );
+      }
+    }
+    setStatus(
+      `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Recherche RAG facultative.`,
+    );
+    await refreshSavedDocuments();
+    setBusy(false);
+  }
+
   async function installEmbeddingModel() {
     if (busy) return;
     setBusy(true);
-    setStatus("Chargement ou installation du modèle multilingue Xberg. Aucun document n’est transmis pendant cette opération.");
+    setStatus(
+      "Chargement ou installation du modèle multilingue Xberg. Aucun document n’est transmis pendant cette opération.",
+    );
     try {
       const model = await bridge.installLocalRagModel();
       setEmbeddingReady(true);
       setStatus(`Modèle de recherche prêt : ${model.model}.`);
     } catch {
       setEmbeddingReady(false);
-      setStatus("Modèle de recherche indisponible. L’ingestion reste désactivée.");
+      setStatus(
+        "Modèle de recherche indisponible. Les fichiers peuvent être traités localement, mais pas indexés ni recherchés.",
+      );
     } finally {
       setBusy(false);
     }
@@ -218,9 +471,38 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         versionRef: saved.version_id,
       });
       setProjection(next);
+      setEmbeddingReady(next.rag_ready);
+      await refreshSavedDocuments();
       setStatus(saved.idempotent ? "Version déjà enregistrée." : "Nouvelle version tokenisée enregistrée.");
     } catch {
       setStatus("Échec fermé : la version n’a pas été enregistrée.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function approveCurrentDocument() {
+    if (!projection?.review_required || !editor || busy) return;
+    if (!window.confirm("Confirmer l’approbation humaine de cette version tokenisée ?")) return;
+    setBusy(true);
+    setStatus("");
+    try {
+      const saved = await bridge.saveDocument({
+        documentRef: projection.document_id,
+        versionRef: projection.version_id,
+        editor: editor.getJSON(),
+        approve: true,
+      });
+      const next = await bridge.loadDocument({
+        documentRef: saved.document_id,
+        versionRef: saved.version_id,
+      });
+      setProjection(next);
+      setEmbeddingReady(next.rag_ready);
+      await refreshSavedDocuments();
+      setStatus("Version tokenisée approuvée et enregistrée dans le coffre local.");
+    } catch {
+      setStatus("Échec fermé : l’approbation n’a pas été enregistrée.");
     } finally {
       setBusy(false);
     }
@@ -234,7 +516,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     try {
       const results = await bridge.searchLocalDocuments(searchQuery);
       setSearchResults(results);
-      setStatus(results.length ? `${results.length} extrait(s) tokenisé(s) trouvé(s).` : "Aucun extrait pertinent trouvé.");
+      setStatus(
+        results.length ? `${results.length} extrait(s) tokenisé(s) trouvé(s).` : "Aucun extrait pertinent trouvé.",
+      );
     } catch {
       setSearchResults([]);
       setStatus("Recherche locale indisponible ou redaction incomplète. Aucun extrait n’a été transmis.");
@@ -268,42 +552,158 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         </div>
         <div className="document-actions">
           <button type="button" onClick={() => void installEmbeddingModel()} disabled={busy}>
-            {busy && !embeddingReady ? "Chargement du modèle…" : embeddingReady ? "Modèle RAG prêt" : "Installer / activer le modèle RAG"}
+            {busy && !embeddingReady
+              ? "Chargement du modèle…"
+              : embeddingReady
+                ? "Modèle RAG prêt"
+                : "Installer / activer le modèle RAG"}
           </button>
-          <button type="button" onClick={() => void pick()} disabled={busy || !embeddingReady}>{busy ? "Traitement…" : "Choisir un fichier"}</button>
-          <button type="button" onClick={() => void save()} disabled={busy || !projection || !editor}>Enregistrer une version</button>
-          <button type="button" onClick={() => void openOriginal()} disabled={busy || !projection}>Viewer natif</button>
+          <button type="button" onClick={() => void pickDossier()} disabled={busy}>
+            Choisir un dossier
+          </button>
+          <button type="button" onClick={() => void pick()} disabled={busy}>
+            {busy ? "Traitement…" : "Choisir un fichier"}
+          </button>
+          {projection?.review_required && (
+            <button type="button" onClick={() => void approveCurrentDocument()} disabled={busy || !editor}>
+              Approuver la version
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void save()}
+            disabled={busy || !projection || projection.review_required || !editor}
+          >
+            Enregistrer une version
+          </button>
+          <button type="button" onClick={() => void openOriginal()} disabled={busy || !projection}>
+            Viewer natif
+          </button>
         </div>
       </div>
+      {savedDocuments.length > 0 && (
+        <nav className="saved-local-documents" aria-label="Documents du coffre local">
+          <strong>Documents enregistrés</strong>
+          <ul>
+            {savedDocuments.map((document) => (
+              <li key={document.document_ref}>
+                <button type="button" onClick={() => void loadSavedDocument(document)} disabled={busy}>
+                  {document.title_token_only || "Document sans titre"}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      )}
+      {inventory && (
+        <div className="local-dossier-inventory" aria-label="Inventaire du dossier local">
+          <div className="dossier-summary">
+            <strong>{inventory.complete ? "Scan du dossier terminé" : "Scan du dossier incomplet"}</strong>
+            <span>
+              {inventory.entries.length} entrée(s) · le scan est distinct du traitement. Les fichiers sont ensuite
+              traités séquentiellement.
+            </span>
+            {inventory.complete &&
+              inventory.entries.some((entry) => entry.kind === "file" && entry.status === "discovered") && (
+                <button type="button" onClick={() => void ingestWholeDossier()} disabled={busy}>
+                  Traiter tout le dossier (
+                  {inventory.entries.filter((entry) => entry.kind === "file" && entry.status === "discovered").length}{" "}
+                  fichiers)
+                </button>
+              )}
+          </div>
+          <ul>
+            {inventory.entries.map((entry) => (
+              <li key={entry.reference}>
+                <span className={`dossier-entry-status ${entry.status}`}>
+                  {{
+                    discovered: "À traiter",
+                    processing: "En cours",
+                    ready: "Prêt",
+                    needs_review: "À revoir",
+                    failed: "Échec",
+                  }[entry.status] || entry.status}
+                </span>
+                <span className="dossier-entry-path">{entry.relative_path}</span>
+                {entry.reason && (
+                  <small>
+                    {entry.reason === "processing_failed"
+                      ? "Extraction, pseudonymisation ou stockage en échec. Le texte du document n’est pas affiché ici."
+                      : entry.reason}
+                  </small>
+                )}
+                {inventory.complete && entry.kind === "file" && entry.status === "discovered" && (
+                  <button type="button" onClick={() => void ingestDossierEntry(entry)} disabled={busy}>
+                    Traiter
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+          {!embeddingReady && (
+            <p className="status">
+              Le modèle RAG est facultatif pour le traitement. Le modèle GLiNER2 doit déjà être installé.
+            </p>
+          )}
+        </div>
+      )}
       {projection && (
         <>
-          <p className="document-meta">{projection.source.mime_type} · version opaque {projection.version_id}</p>
-          <div className="document-editor-frame"><EditorContent editor={editor} /></div>
+          <p className="document-meta">
+            {projection.source.mime_type} · version opaque {projection.version_id}
+          </p>
+          <div className="document-editor-frame">
+            <EditorContent editor={editor} />
+          </div>
         </>
       )}
       <form className="local-search" onSubmit={(event) => void searchDocuments(event)}>
         <label htmlFor="local-search-query">Rechercher dans les documents tokenisés</label>
         <div className="document-actions">
-          <input id="local-search-query" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)}
-            maxLength={16_000} placeholder="Question ou mots-clés, y compris des PII" disabled={busy || !embeddingReady} />
-          <button type="submit" disabled={busy || !embeddingReady || !searchQuery.trim()}>Rechercher localement</button>
-        </div>
-        <p className="status">La requête peut contenir des informations sensibles : elle est traitée par le détecteur local avant l’index lexical et vectoriel.</p>
-      </form>
-      {searchResults.length > 0 && <ol className="local-search-results" aria-label="Résultats de recherche locale">
-        {searchResults.map((result, index) => <li key={`${result.ordinal}-${index}`}>
-          <strong>{result.title_token_only}</strong>
-          <p>{result.content_token_only}</p>
-          <small>Extrait {result.ordinal + 1} · score {result.score.toFixed(3)}</small>
-          <button type="button" disabled={busy} onClick={() => onAddSearchContext(result)}>
-            Ajouter au contexte de Claude / Codex
+          <input
+            id="local-search-query"
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            maxLength={16_000}
+            placeholder="Question ou mots-clés, y compris des PII"
+            disabled={busy || !embeddingReady}
+          />
+          <button type="submit" disabled={busy || !embeddingReady || !searchQuery.trim()}>
+            Rechercher localement
           </button>
-        </li>)}
-      </ol>}
-      {status && <p className="status" role="status">{status}</p>}
-      {!projection && <p className="empty-history">{embeddingReady
-        ? "Choisissez un document : seuls sa projection Tiptap tokenisée et ses références opaques entreront dans le renderer."
-        : "Activez d’abord le modèle Xberg multilingue pour créer des chunks et embeddings token-only dans LanceDB."}</p>}
+        </div>
+        <p className="status">
+          La requête peut contenir des informations sensibles : elle est traitée par le détecteur local avant l’index
+          lexical et vectoriel.
+        </p>
+      </form>
+      {searchResults.length > 0 && (
+        <ol className="local-search-results" aria-label="Résultats de recherche locale">
+          {searchResults.map((result, index) => (
+            <li key={`${result.ordinal}-${index}`}>
+              <strong>{result.title_token_only}</strong>
+              <p>{result.content_token_only}</p>
+              <small>
+                Extrait {result.ordinal + 1} · score {result.score.toFixed(3)}
+              </small>
+              <button type="button" disabled={busy} onClick={() => onAddSearchContext(result)}>
+                Ajouter au contexte de Claude / Codex
+              </button>
+            </li>
+          ))}
+        </ol>
+      )}
+      {status && (
+        <p className="status" role="status">
+          {status}
+        </p>
+      )}
+      {!projection && (
+        <p className="empty-history">
+          Choisissez un document ou un dossier : Hacienda lance l’extraction, l’OCR requis, la détection NER et la
+          pseudonymisation localement; l’indexation RAG est facultative.
+        </p>
+      )}
     </section>
   );
 }
@@ -336,7 +736,8 @@ function LocalViewer() {
       void closeViewerWindow();
     }, VIEWER_TTL_MS);
 
-    bridge.localViewerContent()
+    bridge
+      .localViewerContent()
       .then((content) => {
         if (!active) return;
         setPayload(content);
@@ -379,14 +780,30 @@ function LocalViewer() {
   return (
     <main className="shell local-viewer-shell">
       <header className="topbar">
-        <div className="brand-mark" aria-hidden="true">H</div>
+        <div className="brand-mark" aria-hidden="true">
+          H
+        </div>
         <div>
           <p className="eyebrow">VIEWER LOCAL · SESSION 60 S</p>
           <h1>Révélation contrôlée</h1>
         </div>
-        <button type="button" className="close-viewer" onClick={() => { sessionActive.current = false; setRevealed({}); void closeViewerWindow(); }}>Fermer</button>
+        <button
+          type="button"
+          className="close-viewer"
+          onClick={() => {
+            sessionActive.current = false;
+            setRevealed({});
+            void closeViewerWindow();
+          }}
+        >
+          Fermer
+        </button>
       </header>
-      {status && <p className="status viewer-status" role="status">{status}</p>}
+      {status && (
+        <p className="status viewer-status" role="status">
+          {status}
+        </p>
+      )}
       {payload && (
         <section className="workspace" aria-label="Contenu tokenisé dans le viewer local">
           <h2>Contenu tokenisé</h2>
@@ -397,16 +814,29 @@ function LocalViewer() {
               <div className="viewer-reference" key={`${reference.token}-${reference.class}`}>
                 <span className={`pii-token pii-${normalizePiiClass(reference.class)}`}>
                   <span className="token-value">{reference.token}</span>
-                  <span className="token-class-label">{CLASS_LABELS[normalizePiiClass(reference.class)] ?? CLASS_LABELS.sensitive}</span>
+                  <span className="token-class-label">
+                    {CLASS_LABELS[normalizePiiClass(reference.class)] ?? CLASS_LABELS.sensitive}
+                  </span>
                 </span>
-                <button type="button" disabled={Boolean(loadingToken) || Boolean(revealed[reference.token])} onClick={() => void reveal(reference.token)}>
+                <button
+                  type="button"
+                  disabled={Boolean(loadingToken) || Boolean(revealed[reference.token])}
+                  onClick={() => void reveal(reference.token)}
+                >
                   {loadingToken === reference.token ? "Révélation…" : revealed[reference.token] ? "Révélé" : "Révéler"}
                 </button>
-                {revealed[reference.token] && <p className="revealed-value" role="status">{revealed[reference.token]}</p>}
+                {revealed[reference.token] && (
+                  <p className="revealed-value" role="status">
+                    {revealed[reference.token]}
+                  </p>
+                )}
               </div>
             ))}
           </div>
-          <p className="viewer-disclosure">Chaque clic demande un reveal local audité à usage unique. Cette fenêtre ne transmet jamais le plaintext au fournisseur.</p>
+          <p className="viewer-disclosure">
+            Chaque clic demande un reveal local audité à usage unique. Cette fenêtre ne transmet jamais le plaintext au
+            fournisseur.
+          </p>
         </section>
       )}
     </main>
@@ -424,7 +854,10 @@ function buildLocalViewerPayload(chunks) {
     }
   }
   const tokenReferences = [...references.values()];
-  return { tokenized: { text, references: tokenReferences }, references: tokenReferences };
+  return {
+    tokenized: { text, references: tokenReferences },
+    references: tokenReferences,
+  };
 }
 
 function App() {
@@ -464,7 +897,8 @@ function App() {
 
   useEffect(() => {
     let active = true;
-    bridge.localPiiStatus()
+    bridge
+      .localPiiStatus()
       .then((status) => {
         if (active) setPiiStatus(status);
       })
@@ -489,22 +923,30 @@ function App() {
     setBusy(true);
     setError("");
     try {
-      const tokenized = await bridge.pseudonymizeSelection({ category: manualCategory, value });
-      const reference = tokenized.references[0];
-      const inserted = editor.commands.insertContentAt({ from, to }, {
-        type: "text",
-        text: tokenized.text,
-        marks: [{
-          type: "haciendaSensitive",
-          attrs: {
-            tokenId: reference.token,
-            tokenClass: reference.class,
-            mode: "pseudonymize",
-            source: "manual",
-            disclosure: "viewer-only",
-          },
-        }],
+      const tokenized = await bridge.pseudonymizeSelection({
+        category: manualCategory,
+        value,
       });
+      const reference = tokenized.references[0];
+      const inserted = editor.commands.insertContentAt(
+        { from, to },
+        {
+          type: "text",
+          text: tokenized.text,
+          marks: [
+            {
+              type: "haciendaSensitive",
+              attrs: {
+                tokenId: reference.token,
+                tokenClass: reference.class,
+                mode: "pseudonymize",
+                source: "manual",
+                disclosure: "viewer-only",
+              },
+            },
+          ],
+        },
+      );
       if (!inserted || !reference) throw new Error("Local pseudonymization did not produce an insertable token");
       setHasSelection(false);
     } catch {
@@ -543,19 +985,29 @@ function App() {
     setBusy(true);
     setError("");
     try {
-      const request = createTurnRequest({ ...ids, prompt, context: [...conversationContext, ...retrievedContext] });
+      const request = createTurnRequest({
+        ...ids,
+        prompt,
+        context: [...conversationContext, ...retrievedContext],
+      });
       const response = await bridge.stream(provider, request);
-      const chunks = readTokenizedChunks(response, ids.conversationId, ids.contextId)
-        .sort((left, right) => left.sequence - right.sequence);
+      const chunks = readTokenizedChunks(response, ids.conversationId, ids.contextId).sort(
+        (left, right) => left.sequence - right.sequence,
+      );
       const turnNumber = conversationContext.length / 2 + 1;
       setConversationContext((current) => [
         ...current,
         { label: `User turn ${turnNumber}`, content: prompt },
-        { label: `Assistant turn ${turnNumber}`, content: chunks.map((chunk) => chunk.text).join("\n") },
+        {
+          label: `Assistant turn ${turnNumber}`,
+          content: chunks.map((chunk) => chunk.text).join("\n"),
+        },
       ]);
       setTurns((current) => [...current, { provider, chunks, sequence: current.length }]);
     } catch {
-      setError("Échec fermé : le fournisseur ou le filtre local est indisponible. Aucun texte de réponse n’a été ajouté à l’historique.");
+      setError(
+        "Échec fermé : le fournisseur ou le filtre local est indisponible. Aucun texte de réponse n’a été ajouté à l’historique.",
+      );
     } finally {
       setBusy(false);
     }
@@ -564,19 +1016,32 @@ function App() {
   return (
     <main className="shell">
       <header className="topbar">
-        <div className="brand-mark" aria-hidden="true">H</div>
+        <div className="brand-mark" aria-hidden="true">
+          H
+        </div>
         <div>
           <p className="eyebrow">HACIENDA · LOCAL FIRST</p>
           <h1>Secrecy Client</h1>
         </div>
-        <span className="session-badge"><span className="session-dot" />Session éphémère</span>
+        <span className="session-badge">
+          <span className="session-dot" />
+          Session éphémère
+        </span>
       </header>
 
       <section className="workspace" aria-label="Conversation sécurisée">
-        <LocalDocumentWorkspace bridge={bridge} onAddSearchContext={(result) => setRetrievedContext((current) => [
-          ...current.filter((item) => item.content !== result.content_token_only),
-          { label: result.title_token_only, content: result.content_token_only },
-        ])} />
+        <LocalDocumentWorkspace
+          bridge={bridge}
+          onAddSearchContext={(result) =>
+            setRetrievedContext((current) => [
+              ...current.filter((item) => item.content !== result.content_token_only),
+              {
+                label: result.title_token_only,
+                content: result.content_token_only,
+              },
+            ])
+          }
+        />
         <div className="section-title">
           <div>
             <p className="eyebrow">ESPACE DE TRAVAIL</p>
@@ -592,14 +1057,21 @@ function App() {
         </div>
 
         <p className={`detector-status ${providerReady ? "ready" : "blocked"}`} role="status" aria-live="polite">
-          Détecteur local : {piiStatus?.detector === "local_model" ? "modèle local prêt" : piiStatus?.detector === "regex_only" ? "regex uniquement" : "indisponible"}
+          Détecteur local :{" "}
+          {piiStatus?.detector === "local_model"
+            ? "modèle local prêt"
+            : piiStatus?.detector === "regex_only"
+              ? "regex uniquement"
+              : "indisponible"}
           {providerReady ? " · envoi autorisé" : " · envoi bloqué"}
         </p>
 
         <TokenizedHistory turns={turns} onOpenViewer={openLocalViewer} openingViewer={openingViewer} />
 
         <form className="composer" onSubmit={submit}>
-          <label className="composer-label" htmlFor="message-composer">Votre message</label>
+          <label className="composer-label" htmlFor="message-composer">
+            Votre message
+          </label>
           <div className="editor-frame">
             <EditorContent editor={editor} />
           </div>
@@ -616,11 +1088,17 @@ function App() {
             </button>
           </div>
         </form>
-        {error && <p className="error-banner" role="alert">{error}</p>}
+        {error && (
+          <p className="error-banner" role="alert">
+            {error}
+          </p>
+        )}
 
         <OriginalViewer />
       </section>
-      <footer className="footer-note">Les conversations et les messages ne sont pas enregistrés sur cet appareil.</footer>
+      <footer className="footer-note">
+        Les conversations et les messages ne sont pas enregistrés sur cet appareil.
+      </footer>
     </main>
   );
 }

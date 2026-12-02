@@ -7,7 +7,7 @@ fields inside the command's `request` argument. The renderer keeps the same
 ephemeral conversation and context IDs while switching providers and across
 turns.
 
-The message composer uses Tiptap 2.27.3 and the same `haciendaSensitive` mark
+The message composer uses Tiptap 3.35.1 and the same `haciendaSensitive` mark
 schema as Hacienda Studio. The validated response chunks become canonical,
 token-only Tiptap JSON and the read-only history renders that JSON. The renderer
 sends the current editor text plus prior turns in the Tauri `context` DTO. Prior

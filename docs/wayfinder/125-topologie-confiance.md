@@ -1,11 +1,28 @@
 # Wayfinder #125 — Topologie de confiance : mode local et mode équipe/on-premise
 
-**Statut :** note de grilling (lecture seule, `origin/main` = `db8d895`, merge #132), non arbitrée.
+**Statut :** décisions validées avec le product owner le 2026-11-27 ; écarts d’implémentation suivis séparément.
 **Parent :** #118 (carte Wayfinder) · **Bloquée par :** #126 (audit redaction/révélation), #124 (frontière Claude/Codex/MCP), #123 (sécurité RAG).
 **Livrable :** cadrage du problème, options de topologie, menaces couvertes/non couvertes, questions à trancher. Pas une décision.
 **Ancres vérifiées** (lecture seule `git show origin/main:<path>`) : `crates/hacienda-client-core/src/lib.rs`, `crates/hacienda-backend/src/lib.rs`, `crates/hacienda-rag/src/backends/lancedb.rs`, `apps/hacienda-secrecy-client/src-tauri/src/main.rs`, `docs/research/2026-11-14-wayfinder-130-lancedb-full-rag.md`, `docs/research/2026-11-14-wayfinder-131-xberg-lancedb-rehydration.md`.
 
 ---
+
+## 0. Décisions validées
+
+La topologie retenue combine l’Option A pour l’invariant du data plane et l’Option B pour la frontière de confiance propre à chaque profil. Elle ne prétend pas protéger un poste compromis.
+
+- **Invariant commun** : aucune donnée en clair ni clé de réversibilité dans les index, journaux, sauvegardes, exports ou chez les fournisseurs. Le point d’application est le processus local en Local Full et la passerelle de tenant authentifiée en Team.
+- **Poste compromis** : malware/root est hors de la garantie. Un worker confiné et du clair éphémère réduisent le risque ; la limite est mesurée par #133, jamais présentée comme une protection absolue.
+- **Coffre et clés locales** : keyring OS pour les opérations courantes ; authentification utilisateur explicite pour révéler. Une sauvegarde chiffrée est conservée séparément. Les anciennes clés restent en lecture jusqu’à migration ; une révocation bloque immédiatement les révélations.
+- **Pannes** : serveur indisponible en Team bloque réhydratation et egress. Lecture locale depuis un cache token-only reste permise s’il n’a ni clair ni clé et n’est pas autoritaire. Politique absente, détecteur requis indisponible, audit durable impossible ou mise à jour non vérifiée entraînent un échec fermé.
+- **Mise à jour** : signature vérifiée du binaire et digest validé des modèles avant usage ; clé publique de vérification épinglée dans l’application.
+- **Data plane** : séparation physique entre l’index LanceDB token-only et les originaux conservés dans coffre/object store, avec références opaques.
+- **Réhydratation** : contrat Hacienda stable par défaut ; `RehydrationMap` Xberg uniquement en option explicite, document-local et Local Full. En Team, révélation côté serveur ; le client ne reçoit jamais la clé tenant. Données très sensibles en Team : double approbation ; Local Full : confirmation renforcée et justification.
+- **Local Full** : un tenant par poste au premier lot, isolation par coffre. Un transfert vers Team exige une action utilisateur explicite et auditée.
+- **Audit local** : journal chaîné/scellé avec acteur, motif, document, référence de token, horodatage et capacité ; aucun clair enregistré.
+- **Preuve** : matrice par profil, marqueurs synthétiques et observateur indépendant pour LanceDB, logs, exports et requêtes fournisseur ; tester les cinq chemins de panne, en commençant par clé et politique indisponibles.
+
+Ces choix répondent aux questions du ticket ; ils ne signifient pas que les contrôles sont tous implémentés. Les écarts T1–T5 et la preuve #133 restent des travaux à suivre dans leurs issues dédiées.
 
 ## 1. Reformulation du problème
 

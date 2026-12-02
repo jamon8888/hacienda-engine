@@ -160,6 +160,7 @@ CLAUDE.md
 .vercel
 .env*
 apps/hacienda-secrecy-client/src-tauri/resources/onnxruntime/
+apps/hacienda-secrecy-client/src-tauri/resources/tessdata/
 
 # Per-worktree private Cargo target dirs (CodeRabbit fixes)
 target-i6/

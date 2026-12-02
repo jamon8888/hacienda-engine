@@ -67,12 +67,15 @@ jobs:
             target: aarch64-pc-windows-msvc
             args: "--target aarch64-pc-windows-msvc"
     runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "10.15"
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: "1.99"
           targets: ${{ matrix.target }}
 
       # macOS Universal needs both slices installed before Tauri bundles them.
@@ -87,6 +90,17 @@ jobs:
       - name: Install protoc (Windows)
         if: runner.os == 'Windows'
         run: choco install protoc -y --no-progress
+
+      - name: Install zlib (Windows)
+        if: runner.os == 'Windows'
+        run: vcpkg install zlib:x64-windows-static-md
+
+      # CMake's inherited MACOSX_DEPLOYMENT_TARGET is overridden by the
+      # Rust target flags in native build dependencies; force it in CMake's
+      # toolchain before those projects initialize their compiler.
+      - name: Configure macOS deployment target
+        if: runner.os == 'macOS'
+        run: echo "CMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/scripts/cmake/macos-deployment-target.cmake" >> "$GITHUB_ENV"
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -113,9 +127,19 @@ jobs:
           # the host runner is x86_64.
           HACIENDA_ORT_TARGET: ${{ matrix.name == 'windows-arm64' && 'aarch64-pc-windows-msvc' || '' }}
 
+      # Stage both model packs in the app bundle so runtime OCR never downloads data.
+      - name: Stage Tesseract language data (checksum-pinned)
+        working-directory: apps/hacienda-secrecy-client
+        run: npm run prepare:tessdata
+
       - name: Build frontend
         working-directory: apps/hacienda-secrecy-client
         run: npm run build
+
+      # The Tauri host is a separate workspace, so root workspace tests do not cover it.
+      - name: Test secrecy client (native runners)
+        if: matrix.name == 'macos-arm64' || matrix.name == 'windows-x86_64'
+        run: cargo test --locked --manifest-path apps/hacienda-secrecy-client/src-tauri/Cargo.toml --bin hacienda-secrecy-client
 
       # Windows ARM64 cross-compilation needs the MSVC arm64 toolchain, already
       # present on windows-2022; Tauri handles the rest via --target.

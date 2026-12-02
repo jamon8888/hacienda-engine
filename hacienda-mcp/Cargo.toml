@@ -6,6 +6,7 @@ description = "MCP (Model Context Protocol) server exposing HaciendaFacade to AI
 license.workspace = true
 
 [dependencies]
+data-encoding = { workspace = true }
 # The guarded facade — every tool in this crate calls through it, never through `xberg`
 # directly. See the crate's module doc for why: xberg ships its own MCP server behind its
 # `mcp` feature, and it is deliberately never enabled here (root `Cargo.toml`'s `xberg`
@@ -15,13 +16,6 @@ hacienda = { path = "../hacienda" }
 hacienda-core = { path = "../hacienda-core" }
 hacienda-email = { path = "../crates/hacienda-email", features = ["maildir", "rustls-ring", "attachments"] }
 hacienda-legal = { path = "../crates/hacienda-legal" }
-serde = { workspace = true }
-serde_json = { workspace = true }
-data-encoding = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
-xberg = { workspace = true }
 
 # Use the maintained 3.x SDK for the agent-facing server. Xberg's own MCP feature
 # remains disabled by the workspace, so its separate SDK requirement is irrelevant
@@ -31,6 +25,12 @@ xberg = { workspace = true }
 # (`transport-streamable-http-server`, `server-side-http`) is deferred to M1b — see the
 # crate's module doc.
 rmcp = { version = "3.10.0", features = ["server", "macros", "transport-io"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+xberg = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
