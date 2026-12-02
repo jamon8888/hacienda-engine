@@ -3848,18 +3848,8 @@ async fn publish_tokenized_workspace(
         .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
     let vault = service
         .vault
-        .as_ref()
-        .ok_or_else(|| "Durable local vault is required for publication".to_owned())?
-        .lock()
-        .await;
-    let active_documents = vault
-        .active_documents()
-        .map_err(|e| format!("Vault catalogue read failed: {e}"))?;
-    if !active_documents.iter().any(|(document_ref, version_ref)| {
-        document_ref == &request.document_ref && version_ref == &request.version_ref
-    }) {
-        return Err("Selected workspace document is stale".to_owned());
-    }
+        .clone()
+        .ok_or_else(|| "Durable local vault is required for publication".to_owned())?;
     let document = service
         .documents
         .get(&request.document_ref)
@@ -3868,25 +3858,35 @@ async fn publish_tokenized_workspace(
                 && !document.review_required
         })
         .ok_or_else(|| "Selected workspace document is not ready".to_owned())?;
-    let record = vault
-        .version_record(&request.version_ref)
-        .map_err(|e| format!("Vault version read failed: {e}"))?
-        .ok_or_else(|| "Selected vault version is missing".to_owned())?;
-    if record.save_state != "saved" || record.approval_state != "approved" {
-        return Err("Selected workspace document is not approved".to_owned());
-    }
     let projection = document.backend_document.editor().editor.clone();
-    let excluded_count = active_documents.len().saturating_sub(1);
     let document_ref = request.document_ref;
     let version_ref = request.version_ref;
     let root = state.root.clone();
     let workspace = state.token_workspace.clone();
-    drop(vault);
     let publication = tokio::task::spawn_blocking(move || {
+        let vault = vault.blocking_lock();
+        let active_documents = vault
+            .active_documents()
+            .map_err(|e| format!("Vault catalogue read failed: {e}"))?;
+        if !active_documents
+            .iter()
+            .any(|(active_document, active_version)| {
+                active_document == &document_ref && active_version == &version_ref
+            })
+        {
+            return Err("Selected workspace document is stale".to_owned());
+        }
+        let record = vault
+            .version_record(&version_ref)
+            .map_err(|e| format!("Vault version read failed: {e}"))?
+            .ok_or_else(|| "Selected vault version is missing".to_owned())?;
+        if record.save_state != "saved" || record.approval_state != "approved" {
+            return Err("Selected workspace document is not approved".to_owned());
+        }
         workspace.publish_once(
             &root,
             &[projection],
-            excluded_count,
+            active_documents.len().saturating_sub(1),
             &document_ref,
             &version_ref,
         )
@@ -4385,8 +4385,6 @@ fn main() {
                 .path()
                 .app_local_data_dir()
                 .map_err(|_| "LocalFull storage path is unavailable")?;
-            let _ = token_workspace::cleanup_previous(&app_data_dir);
-
             // Initialize vault key and integration
             let vault_key = VaultKeyResolver::load_or_create(&app_data_dir)
                 .map_err(|e| format!("Failed to load or create vault key: {e}"))?;

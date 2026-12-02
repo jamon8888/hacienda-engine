@@ -319,12 +319,14 @@ pub fn revoke(app_data_dir: &Path, workspace_id: &str) -> Result<(), String> {
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err("Token workspace path is unsafe".to_owned());
     }
-    fs::remove_dir_all(&workspace).map_err(|error| {
-        format!(
+    match fs::remove_dir_all(&workspace) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
             "Could not revoke token workspace {}: {error}",
             workspace.display()
-        )
-    })
+        )),
+    }
 }
 
 /// Removes interrupted staging folders and previously published snapshots at startup.
@@ -420,12 +422,14 @@ fn cleanup_previous_locked(app_data_dir: &Path) -> Result<bool, String> {
                     entry.path().display()
                 ));
             }
-            fs::remove_dir_all(entry.path()).map_err(|error| {
-                format!(
-                    "Could not clean up previous token workspace {}: {error}",
-                    entry.path().display()
-                )
-            })?;
+            if let Err(error) = fs::remove_dir_all(entry.path()) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!(
+                        "Could not clean up previous token workspace {}: {error}",
+                        entry.path().display()
+                    ));
+                }
+            }
             drop(lease);
             let _ = fs::remove_file(lease_path);
         }
