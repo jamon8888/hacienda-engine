@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -121,6 +122,23 @@ class InstallTests(TempEnvTestCase):
         empty.mkdir()
         with self.assertRaises(RuntimeError):
             install(empty, data_home=self.data_home, bin_home=self.bin_home)
+
+    def test_install_copies_runnable_launchers_and_gatekeeper_prints_its_plan(self):
+        source = Path(__file__).resolve().parents[1]
+        install(source, data_home=self.data_home, bin_home=self.bin_home)
+        launcher = self.bin_home / "agent-harness"
+        gatekeeper = self.data_home / "current" / "bin" / "gatekeeper"
+        self.assertEqual(subprocess.run([str(launcher), "--help"], check=False).returncode, 0)
+        result = subprocess.run(
+            [str(gatekeeper), "--root", str(source.parent), "--print-plan"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        stages = {step["name"] for step in json.loads(result.stdout)["stages"]}
+        self.assertIn("static-rust", stages)
+        self.assertIn("static-ts", stages)
 
 
 if __name__ == "__main__":

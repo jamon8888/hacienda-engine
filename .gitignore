@@ -79,6 +79,10 @@ obj/
 *.user
 *.suo
 
+# The VPS harness launchers are checked-in source, not C# build output.
+!vps-harness/bin/
+!vps-harness/bin/*
+
 # Elixir
 _build/
 deps/
