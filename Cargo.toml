@@ -1,6 +1,20 @@
 [workspace]
 resolver = "2"
-members = ["crates/hacienda-client-core", "crates/hacienda-installation", "crates/hacienda-model-assets", "crates/hacienda-rag", "crates/hacienda-backend", "crates/hacienda-wasm", "crates/hacienda-email", "crates/hacienda-legal", "hacienda", "hacienda-api", "hacienda-cli", "hacienda-core", "hacienda-mcp"]
+members = [
+    "crates/hacienda-backend",
+    "crates/hacienda-client-core",
+    "crates/hacienda-email",
+    "crates/hacienda-installation",
+    "crates/hacienda-legal",
+    "crates/hacienda-model-assets",
+    "crates/hacienda-rag",
+    "crates/hacienda-wasm",
+    "hacienda",
+    "hacienda-api",
+    "hacienda-cli",
+    "hacienda-core",
+    "hacienda-mcp",
+]
 exclude = ["packages/*"]
 
 [workspace.package]
@@ -20,6 +34,8 @@ license = "Apache-2.0"
 # in a compliance control.
 aes-siv = "0.7"
 anyhow = "1.0"
+# Argon2id for API key hashing (Phase 11). Slow hash for credential storage.
+argon2 = { version = "0.5", features = ["std"] }
 async-trait = "0.1"
 # Used by three crates: hacienda-core (auth middleware), hacienda-api (the router), and
 # hacienda-cli (`axum::serve`). Declared once so the version cannot skew — a `Router`
@@ -44,6 +60,23 @@ data-encoding = "2.11"
 # `hacienda-rag`'s `stream` feature) — maps a `liter-llm` token-chunk stream to
 # `AnswerEvent`s without pulling in a full async-runtime-specific stream crate.
 futures = "0.3"
+
+# Email crate dependencies
+gethostname = "1"
+
+# Pimalaya email ecosystem (himalaya, io-email, io-imap, io-maildir, etc.)
+# I/O-free coroutine-based email libraries for IMAP, JMAP, Gmail, Microsoft Graph, Maildir, SMTP
+# See https://github.com/pimalaya/pimalaya
+io-email = { version = "0.1", default-features = false }
+io-gmail = { version = "0.3", default-features = false }
+io-imap = { version = "0.6", default-features = false }
+io-jmap = { version = "0.3", default-features = false }
+io-m2dir = { version = "0.2", default-features = false }
+io-maildir = { version = "0.3", default-features = false }
+io-managesieve = { version = "0.1", default-features = false }
+io-msgraph = { version = "0.3", default-features = false }
+io-sasl = { version = "0.1", default-features = false, features = ["scram"] }
+io-smtp = { version = "0.3", default-features = false }
 # Direct LLM client for streaming chat completions (Track 3, `hacienda-rag`'s `stream`
 # feature). A *direct* dependency deliberately bypassing xberg's own `llm` module: that
 # module's `complete_text`/`complete_with_json_schema` are whole-response only (no
@@ -57,7 +90,19 @@ futures = "0.3"
 # `Cargo.toml`) so the wire types constructed here match what liter-llm's HTTP layer
 # expects.
 liter-llm = { version = "1.11.3", default-features = false, features = ["native-http", "tracing"] }
+mime_guess = "2"
+mock-imap = "0.1"
+pimalaya-cli = { version = "0.2", default-features = false }
+pimalaya-config = { version = "0.1", default-features = false }
+pimalaya-stream = { version = "0.3", default-features = false }
+# Random number generation for API key entropy.
+rand = { version = "0.8", features = ["std"] }
 regex = "1.10"
+# libphonenumber-grade phone validation for PII detection (hacienda-core).
+# `lite` swaps the heavy `regex` engine for `regex-lite` to keep the WASM build
+# small; `builtin_metadata` + `global_static` provide the shared matcher;
+# `protox` keeps metadata compilation pure-Rust (no system `protoc`).
+rlibphonenumber = { version = "2.2", default-features = false, features = ["lite", "builtin_metadata", "global_static", "protox"] }
 # HTTP client for the presigned-upload `confirm` step's server-side HEAD request against
 # the object store (Phase 13 Task 4). Already resolved transitively via `xberg`'s `hf-hub`
 # dependency with a rustls (not native-tls/openssl) backend and no other TLS stack appears
@@ -71,44 +116,26 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 # `reqwest` above). `rusty-s3` has no HTTP client of its own; it only computes SigV4 URLs,
 # which keeps this dependency-light on a RAM-constrained build host.
 rusty-s3 = "0.10"
+secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Only needed for the double-SHA256 Base58Check checksum in `pii::validators::validate_crypto_wallet`
 # (hacienda-core) -- not used for anything security-sensitive (audit hashing is blake3).
 sha2 = "0.10"
+# Postgres client for Phase 9 durable store backend. `runtime-tokio` for pool,
+# `postgres` for the driver, `uuid`/`chrono`/`json` for compile-time checked
+# query! macros with native types. `migrate` feature for embedded migrations.
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
 tempfile = "3"
 thiserror = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time", "sync"] }
+tokio-test = "0.4"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # NFKC normalisation. Part of the pseudonym token contract: it decides which spellings
 # co-refer, so changing it later re-derives every token ever emitted.
 unicode-normalization = "0.1"
-
-# Pimalaya email ecosystem (himalaya, io-email, io-imap, io-maildir, etc.)
-# I/O-free coroutine-based email libraries for IMAP, JMAP, Gmail, Microsoft Graph, Maildir, SMTP
-# See https://github.com/pimalaya/pimalaya
-io-email = { version = "0.1", default-features = false }
-io-imap = { version = "0.6", default-features = false }
-io-jmap = { version = "0.3", default-features = false }
-io-gmail = { version = "0.3", default-features = false }
-io-msgraph = { version = "0.3", default-features = false }
-io-maildir = { version = "0.3", default-features = false }
-io-m2dir = { version = "0.2", default-features = false }
-io-smtp = { version = "0.3", default-features = false }
-io-sasl = { version = "0.1", default-features = false, features = ["scram"] }
-io-managesieve = { version = "0.1", default-features = false }
-pimalaya-stream = { version = "0.3", default-features = false }
-pimalaya-config = { version = "0.1", default-features = false }
-pimalaya-cli = { version = "0.2", default-features = false }
-
-# Email crate dependencies
-gethostname = "1"
-mime_guess = "2"
-secrecy = "0.10"
-tokio-test = "0.4"
-mock-imap = "0.1"
 # `rusty-s3`'s `Bucket::new` takes a `url::Url` directly and does not re-export the
 # `url` crate itself — needed by `S3Config::endpoint` (Phase 13 Task 4). Already resolved
 # transitively via `reqwest`/`rusty-s3`; version pinned to match.
@@ -245,14 +272,6 @@ xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "507fca3d3cc5b8e7
 # Key material must not survive a drop. `PseudonymKey` holds the secret that
 # de-pseudonymises an entire corpus.
 zeroize = { version = "1.9", features = ["zeroize_derive"] }
-# Postgres client for Phase 9 durable store backend. `runtime-tokio` for pool,
-# `postgres` for the driver, `uuid`/`chrono`/`json` for compile-time checked
-# query! macros with native types. `migrate` feature for embedded migrations.
-sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
-# Argon2id for API key hashing (Phase 11). Slow hash for credential storage.
-argon2 = { version = "0.5", features = ["std"] }
-# Random number generation for API key entropy.
-rand = { version = "0.8", features = ["std"] }
 # Disposable-Postgres test fixture for the `postgres` feature's integration tests (Phase 9
 # Task 1 Step 5) — spins up a real container via the local Docker daemon so
 # `connect_and_migrate` and friends don't need a human-supplied `DATABASE_URL`. Dev-only:
@@ -291,19 +310,9 @@ debug = false
 opt-level = 3
 codegen-units = 1
 
-# `lto` cannot be set per-package via `[profile.*.package.*]` (Cargo only allows
-# opt-level/codegen-units/debug/debug-assertions/overflow-checks/strip there), so
-# hacienda-wasm's speed-over-size tradeoff needs its own profile rather than reusing
-# `[profile.release]` — doing that would silently apply fat LTO to every workspace
-# member's release build, including the hacienda-cli/hacienda-api server binaries.
-# Build with `wasm-pack build --profile wasm-release` (see `build:wasm` script).
-[profile.wasm-release]
-inherits = "release"
-lto = "fat"
-
-[profile.wasm-release.package.hacienda-wasm]
-opt-level = 3
-codegen-units = 1
+# wasm-pack always builds the `release` profile. The CI build sets fat LTO only
+# for its wasm-pack command via CARGO_PROFILE_RELEASE_LTO, keeping server builds
+# on the regular release profile.
 
 # Tier 1.3 (SIMD128) and Tier 3.1 prep (atomics/bulk-memory) both require
 # `[target.wasm32-unknown-unknown] rustflags` in `.cargo/config.toml` — Cargo does

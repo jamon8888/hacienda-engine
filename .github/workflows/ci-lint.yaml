@@ -16,6 +16,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test VPS agent harness
+        working-directory: vps-harness
+        run: python3 -m unittest discover -s tests -t .
+
       - name: Install Tauri Linux dependencies
         run: |
           sudo apt-get update
@@ -25,6 +29,8 @@ jobs:
             curl \
             wget \
             file \
+            cmake \
+            liblzma-dev \
             libxdo-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
@@ -35,7 +41,7 @@ jobs:
       # Pinned date: see ci-rust.yaml's top-of-file comment for why an unpinned
       # nightly channel broke CI on 2026-08-08.
       - name: Install rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly-2026-08-06
         with:
           toolchain: nightly-2026-08-06
           components: rustfmt, clippy

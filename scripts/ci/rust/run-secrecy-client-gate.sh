@@ -45,6 +45,8 @@ run_gate secrecy-client-check \
 # Stage the checksum-verified native runtime before the client Cargo gate.
 run_gate secrecy-client-onnxruntime \
     npm run prepare:onnxruntime --prefix apps/hacienda-secrecy-client
+run_gate secrecy-client-tessdata \
+    npm run prepare:tessdata --prefix apps/hacienda-secrecy-client
 
 run_gate client-tests cargo test -p hacienda-client-core
 run_gate rag-tests cargo test -p hacienda-rag --features lancedb

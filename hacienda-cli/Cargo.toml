@@ -40,24 +40,24 @@ hacienda-api = { path = "../hacienda-api" }
 # with a sibling in order to compile.
 hacienda-core = { path = "../hacienda-core", features = ["jobs", "ner-candle"] }
 hacienda-email = { path = "../crates/hacienda-email", features = ["imap", "maildir", "rustls-ring", "attachments", "rag"] }
-hacienda-mcp = { path = "../hacienda-mcp" }
 hacienda-legal = { path = "../crates/hacienda-legal" }
+hacienda-mcp = { path = "../hacienda-mcp" }
 # `serve` attaches an in-memory RAG store by default, matching the job store's own
 # in-memory-by-default precedent — see `run_serve` in src/commands.rs.
 hacienda-rag = { path = "../crates/hacienda-rag" }
 num_cpus = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
-# YAML config file support, so hacienda.yaml discovers alongside hacienda.toml/.json.
-yaml_serde = "0.10"
 tokio = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 xberg = { workspace = true }
+# YAML config file support, so hacienda.yaml discovers alongside hacienda.toml/.json.
+yaml_serde = "0.10"
 
 [dev-dependencies]
-tempfile = "3"
 # Only used by tests/audit_store.rs to compute a span hash while seeding a FileAuditStore
 # directly (the same value hacienda-core computes internally for a real redaction).
 blake3 = { workspace = true }
+tempfile = "3"
