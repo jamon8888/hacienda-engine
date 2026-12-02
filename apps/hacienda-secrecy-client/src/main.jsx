@@ -164,16 +164,27 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [workspacePublication, setWorkspacePublication] = useState(null);
   const [workspaceStateReady, setWorkspaceStateReady] = useState(false);
   const [status, setStatus] = useState("");
+  const [editorRevision, setEditorRevision] = useState(0);
   const editor = useEditor({
     extensions: [StarterKit.configure({ history: true }), SensitiveMark],
     content: { type: "doc", content: [{ type: "paragraph" }] },
     editorProps: {
       attributes: { class: "document-editor", "aria-label": "Document tokenisé éditable" },
     },
+    onUpdate() {
+      setEditorRevision((revision) => revision + 1);
+    },
   });
 
   useEffect(() => {
-    if (projection && editor) editor.commands.setContent(projection.editor, false);
+    editor?.setEditable(!busy);
+  }, [editor, busy]);
+
+  useEffect(() => {
+    if (projection && editor) {
+      editor.commands.setContent(projection.editor, false);
+      setEditorRevision((revision) => revision + 1);
+    }
   }, [projection, editor]);
 
   useEffect(() => {
@@ -188,8 +199,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           setWorkspaceStateReady(true);
         }
       })
-      .catch(() => {
-        if (!cancelled) setStatus("Impossible de restaurer l’état de la copie tokenisée; publication bloquée.");
+      .catch((error) => {
+        if (!cancelled) {
+          const detail = typeof error === "string" ? error : error?.message;
+          setStatus(detail
+            ? `${detail}. Publication bloquée jusqu’au nettoyage de la copie précédente.`
+            : "Impossible de restaurer l’état de la copie tokenisée; publication bloquée.");
+        }
       });
     return () => { cancelled = true; };
   }, [bridge]);
@@ -387,37 +403,36 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function save() {
-    if (!projection || !editor || busy) return;
-    const workspaceToRevoke = workspacePublication?.document_ref === projection.document_id &&
-      workspacePublication.version_ref === projection.version_id ? workspacePublication : null;
+    if (!workspaceStateReady || !projection || !editor || busy) return;
     setBusy(true);
     setStatus("");
+    let saved;
     try {
-      const saved = await bridge.saveDocument({
+      saved = await bridge.saveDocument({
         documentRef: projection.document_id,
         versionRef: projection.version_id,
         editor: editor.getJSON(),
       });
+    } catch {
+      setStatus("Enregistrement non confirmé. Rechargez le document avant de réessayer.");
+      setBusy(false);
+      return;
+    }
+    if (saved.workspace_revoked) setWorkspacePublication(null);
+    try {
       const next = await bridge.loadDocument({
         documentRef: saved.document_id,
         versionRef: saved.version_id,
       });
       setProjection(next);
       await refreshSavedDocuments();
-      let workspaceRevocationFailed = false;
-      if (workspaceToRevoke) {
-        try {
-          await bridge.revokeTokenizedWorkspace(workspaceToRevoke.workspace_id);
-          setWorkspacePublication(null);
-        } catch {
-          workspaceRevocationFailed = true;
-        }
-      }
-      setStatus(workspaceRevocationFailed
+      setStatus(saved.workspace_revocation_error
         ? "Nouvelle version enregistrée, mais l’ancienne copie reste publiée. Révoquez-la ou supprimez-la manuellement."
         : saved.idempotent ? "Version déjà enregistrée." : "Nouvelle version tokenisée enregistrée.");
     } catch {
-      setStatus("Échec fermé : la version n’a pas été enregistrée.");
+      setStatus(saved.workspace_revocation_error
+        ? "Version enregistrée, mais sa projection n’a pas pu être rechargée et l’ancienne copie reste publiée. Révoquez-la ou supprimez-la manuellement."
+        : "Version enregistrée, mais sa projection n’a pas pu être rechargée.");
     } finally {
       setBusy(false);
     }
@@ -456,9 +471,14 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     }
   }
 
-  const savedProjectionIsCurrent = Boolean(
-    projection && editor && JSON.stringify(editor.getJSON()) === JSON.stringify(projection.editor),
-  );
+  const savedProjectionIsCurrent = useMemo(() => {
+    if (!projection || !editor) return false;
+    try {
+      return editor.state.doc.eq(editor.schema.nodeFromJSON(projection.editor));
+    } catch {
+      return false;
+    }
+  }, [projection, editor, editorRevision]);
 
   return (
     <section className="document-workspace" aria-label="Dossier LocalFull tokenisé">
@@ -476,7 +496,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             Publier cette sélection (partielle)
           </button>
           <button type="button" onClick={() => void pick()} disabled={busy}>{busy ? "Traitement…" : "Choisir un fichier"}</button>
-          <button type="button" onClick={() => void save()} disabled={busy || !embeddingReady || !projection || projection.review_required || !editor}>Enregistrer une version</button>
+          <button type="button" onClick={() => void save()} disabled={busy || !workspaceStateReady || !embeddingReady || !projection || projection.review_required || !editor}>Enregistrer une version</button>
           <button type="button" onClick={() => void openOriginal()} disabled={busy || !projection}>Viewer natif</button>
         </div>
       </div>
@@ -544,6 +564,18 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         </li>)}
       </ol>}
       {status && <p className="status" role="status">{status}</p>}
+      {!workspaceStateReady && <button type="button" disabled={busy} onClick={() => {
+        void bridge.getTokenizedWorkspace().then((publication) => {
+          setWorkspacePublication(publication);
+          setWorkspaceStateReady(true);
+          setStatus("");
+        }).catch((error) => {
+          const detail = typeof error === "string" ? error : error?.message;
+          setStatus(detail
+            ? `${detail}. Publication bloquée jusqu’au nettoyage de la copie précédente.`
+            : "Impossible de restaurer l’état de la copie tokenisée; publication bloquée.");
+        });
+      }}>Réessayer la restauration de la copie</button>}
       {!projection && <p className="empty-history">Choisissez un document ou un dossier : Hacienda lance l’extraction, l’OCR requis, la détection NER et la pseudonymisation localement; l’indexation RAG est facultative.</p>}
     </section>
   );

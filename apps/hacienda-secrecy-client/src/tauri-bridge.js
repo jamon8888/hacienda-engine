@@ -615,7 +615,7 @@ export function tokenizedTextToDocument(tokenizedText) {
  *   searchLocalDocuments: (query: string) => Promise<LocalSearchResult[]>,
  *   loadDocument: (request: { documentRef: string, versionRef: string }) => Promise<DocumentProjection>,
  *   listLocalDocuments: () => Promise<Array<{ document_ref: string, version_ref: string, title_token_only: string }>>,
- *   saveDocument: (request: { documentRef: string, versionRef: string, editor: Record<string, unknown> }) => Promise<{ document_id: string, version_id: string, parent_version_id: string, idempotent: boolean }>,
+ *   saveDocument: (request: { documentRef: string, versionRef: string, editor: Record<string, unknown> }) => Promise<{ document_id: string, version_id: string, parent_version_id: string, idempotent: boolean, workspace_revoked: boolean, workspace_revocation_error: string | null }>,
  *   teamEmailSources: () => Promise<TeamEmailSourcesResponse>,
    *   teamEmailIngest: (request: { sourceRef: string, mailboxRef: string, operation: string, privacyMode?: string, dossierId?: string }) => Promise<TeamAcceptedJob>,
    *   teamEmailJob: (request: { jobId: string }) => Promise<TeamJobStatus>,
@@ -840,10 +840,11 @@ export function createRendererBridge(invoke) {
       });
       if (!isRecord(response) || !isOpaqueReference(response.document_id) ||
           !isOpaqueReference(response.version_id) || !isOpaqueReference(response.parent_version_id) ||
-          typeof response.idempotent !== "boolean") {
+          typeof response.idempotent !== "boolean" || typeof response.workspace_revoked !== "boolean" ||
+          !(response.workspace_revocation_error === null || typeof response.workspace_revocation_error === "string")) {
         throw new Error("Invalid document save response");
       }
-      return /** @type {{ document_id: string, version_id: string, parent_version_id: string, idempotent: boolean }} */ (/** @type {unknown} */ (response));
+      return /** @type {{ document_id: string, version_id: string, parent_version_id: string, idempotent: boolean, workspace_revoked: boolean, workspace_revocation_error: string | null }} */ (/** @type {unknown} */ (response));
     },
     async teamEmailSources() {
       return readTeamSources(await invoke("team-email-sources"));

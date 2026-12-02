@@ -142,6 +142,14 @@ struct SaveDocumentResponse {
     idempotent: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct SaveDocumentCommandResponse {
+    #[serde(flatten)]
+    saved: SaveDocumentResponse,
+    workspace_revoked: bool,
+    workspace_revocation_error: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct LocalSearchRequest {
     query: String,
@@ -3627,8 +3635,8 @@ async fn publish_tokenized_workspace(
     request: PublishTokenizedWorkspaceRequest,
 ) -> Result<token_workspace::TokenWorkspacePublication, String> {
     require_main_window(&window)?;
-    let service = state.service().await?;
-    let service = service
+    let service_guard = state.service().await?;
+    let service = service_guard
         .as_ref()
         .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
     let vault = service
@@ -3660,13 +3668,25 @@ async fn publish_tokenized_workspace(
     if record.save_state != "saved" || record.approval_state != "approved" {
         return Err("Selected workspace document is not approved".to_owned());
     }
-    state.token_workspace.publish_once(
-        &state.root,
-        &[document.backend_document.editor().editor.clone()],
-        active_documents.len().saturating_sub(1),
-        &request.document_ref,
-        &request.version_ref,
-    )
+    let projection = document.backend_document.editor().editor.clone();
+    let excluded_count = active_documents.len().saturating_sub(1);
+    let document_ref = request.document_ref;
+    let version_ref = request.version_ref;
+    let root = state.root.clone();
+    let workspace = state.token_workspace.clone();
+    drop(vault);
+    drop(service_guard);
+    tokio::task::spawn_blocking(move || {
+        workspace.publish_once(
+            &root,
+            &[projection],
+            excluded_count,
+            &document_ref,
+            &version_ref,
+        )
+    })
+    .await
+    .map_err(|_| "Token workspace publication task failed".to_owned())?
 }
 
 #[tauri::command(rename = "get-tokenized-workspace")]
@@ -3675,7 +3695,13 @@ fn get_tokenized_workspace(
     state: tauri::State<'_, LocalFullDocumentState>,
 ) -> Result<Option<token_workspace::TokenWorkspacePublication>, String> {
     require_main_window(&window)?;
-    state.token_workspace.current()
+    if let Some(publication) = state.token_workspace.current()? {
+        return Ok(Some(publication));
+    }
+    if token_workspace::cleanup_previous(&state.root)? {
+        return Err("Another process has an active token workspace".to_owned());
+    }
+    Ok(None)
 }
 
 #[tauri::command(rename = "revoke-tokenized-workspace")]
@@ -3768,17 +3794,38 @@ async fn save_document(
     state: tauri::State<'_, LocalFullDocumentState>,
     originals: tauri::State<'_, OriginalViewerCommandState>,
     request: SaveDocumentRequest,
-) -> Result<SaveDocumentResponse, String> {
+) -> Result<SaveDocumentCommandResponse, String> {
     require_main_window(&window)?;
-    let mut service = state.service().await?;
-    let service = service
+    let mut service_guard = state.service().await?;
+    let service = service_guard
         .as_mut()
         .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
     let document_ref = request.document_ref.clone();
+    let version_ref = request.version_ref.clone();
     let saved = service.save(request).await?;
-    let binding = service.binding_for(&document_ref)?;
-    originals.register_original(binding);
-    Ok(saved)
+    let binding = service.binding_for(&document_ref);
+    drop(service_guard);
+    let root = state.root.clone();
+    let workspace = state.token_workspace.clone();
+    let (workspace_revoked, workspace_revocation_error) =
+        match tokio::task::spawn_blocking(move || {
+            workspace.revoke_saved_version(&root, &document_ref, &version_ref)
+        })
+        .await
+        {
+            Ok(Ok(revoked)) => (revoked, None),
+            Ok(Err(error)) => (false, Some(error)),
+            Err(_) => (
+                false,
+                Some("Token workspace revocation task failed".to_owned()),
+            ),
+        };
+    originals.register_original(binding?);
+    Ok(SaveDocumentCommandResponse {
+        saved,
+        workspace_revoked,
+        workspace_revocation_error,
+    })
 }
 
 // ── LocalFull email commands ────────────────────────────────────────────────
@@ -4110,8 +4157,7 @@ fn main() {
                 .path()
                 .app_local_data_dir()
                 .map_err(|_| "LocalFull storage path is unavailable")?;
-            token_workspace::cleanup_previous(&app_data_dir)
-                .map_err(|error| format!("Previous token workspace cleanup failed: {error}"))?;
+            let _ = token_workspace::cleanup_previous(&app_data_dir);
 
             // Initialize vault key and integration
             let vault_key = VaultKeyResolver::load_or_create(&app_data_dir)

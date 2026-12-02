@@ -119,10 +119,11 @@ test("document bridge accepts token-only projections and appends editor versions
   const bridge = createRendererBridge(async (...args) => {
     calls.push(args);
     if (args[0] === "pick-document" || args[0] === "load-document") return projection;
-    return { document_id: "doc_opaque", version_id: "ver_next", parent_version_id: "ver_opaque", idempotent: false };
+    return { document_id: "doc_opaque", version_id: "ver_next", parent_version_id: "ver_opaque", idempotent: false, workspace_revoked: true, workspace_revocation_error: null };
   });
   assert.equal((await bridge.pickDocument()).source.original_ref, "orig_opaque");
-  await bridge.saveDocument({ documentRef: "doc_opaque", versionRef: "ver_opaque", editor: projection.editor });
+  const saved = await bridge.saveDocument({ documentRef: "doc_opaque", versionRef: "ver_opaque", editor: projection.editor });
+  assert.equal(saved.workspace_revoked, true);
   assert.deepEqual(calls[0], ["pick-document"]);
   assert.deepEqual(calls[1], ["save-document", {
     request: { document_ref: "doc_opaque", version_ref: "ver_opaque", editor: projection.editor },
