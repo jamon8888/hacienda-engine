@@ -164,6 +164,12 @@ jobs:
 
       # Windows ARM64 cross-compilation needs the MSVC arm64 toolchain, already
       # present on windows-2022; Tauri handles the rest via --target.
+      # Keep CMake's nested Tesseract try-compile paths below Windows' path limit.
+      - name: Set short Cargo target path (Windows ARM64)
+        if: matrix.name == 'windows-arm64'
+        shell: pwsh
+        run: "Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_TARGET_DIR=D:\\t'"
+
       - name: Build Tauri bundle (single arch)
         if: matrix.universal != true
         working-directory: apps/hacienda-secrecy-client
