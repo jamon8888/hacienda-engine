@@ -76,7 +76,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: "1.99"
           targets: ${{ matrix.target }}
 
       # macOS Universal needs both slices installed before Tauri bundles them.
