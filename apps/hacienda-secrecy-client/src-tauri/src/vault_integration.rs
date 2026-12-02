@@ -1027,6 +1027,17 @@ mod tests {
             integration.dossier_state().unwrap().unwrap().as_slice(),
             snapshot
         );
+
+        assert!(VaultIntegration::open(
+            dir.path(),
+            VaultKeyResolver(Zeroizing::new([0x24; VAULT_KEY_BYTES])),
+            "install-test".to_string(),
+            "vault-test".to_string(),
+            "tenant-test".to_string(),
+            "test-config-hash".to_string(),
+            VaultLimits::default(),
+        )
+        .is_err());
     }
 
     #[cfg(unix)]
