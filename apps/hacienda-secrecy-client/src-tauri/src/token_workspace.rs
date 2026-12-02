@@ -278,8 +278,6 @@ fn publish_partial_with_lease(
             )),
         };
     }
-    drop(root_lease);
-
     let result = (|| {
         for projection in projections {
             let alias = format!("document-{}.txt", uuid::Uuid::new_v4().simple());
@@ -322,7 +320,7 @@ fn publish_partial_with_lease(
         })
     })();
 
-    match result {
+    let result = match result {
         Ok(publication) => Ok((publication, lease)),
         Err(error) => {
             for path in [&staging, &destination] {
@@ -337,7 +335,9 @@ fn publish_partial_with_lease(
             }
             Err(error)
         }
-    }
+    };
+    drop(root_lease);
+    result
 }
 
 fn tokenized_text(projection: &Value) -> Result<String, String> {
