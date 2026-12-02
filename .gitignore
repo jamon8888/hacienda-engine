@@ -26,6 +26,10 @@ build/
 # Rust
 rust-toolchain.toml
 .cargo/
+!/.cargo/
+/.cargo/*
+!/.cargo/config.toml
+!/rust-toolchain.toml
 
 # Python
 __pycache__/
@@ -162,6 +166,13 @@ target-i6/
 target-i7/
 target-cr157/
 target-cr160/
+.alef/
+*.node
+.gems/
+vendor/
+*.h.bak
+*.test
+*.nupkg
 .ai-rulez/local/
 
 # Generated live code map

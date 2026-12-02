@@ -150,7 +150,7 @@ pub struct HaciendaMetadata {
 ///
 /// `SpanText::Include` causes an additional audit entry to be written to the
 /// chain recording that raw span text was revealed, and to whom.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpanText {
     /// Clear the `text` field on every returned entity. The caller learns what
     /// *categories* of PII were found but not the exact values.
