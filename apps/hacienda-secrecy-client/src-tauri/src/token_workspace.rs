@@ -468,13 +468,14 @@ fn cleanup_previous_locked(app_data_dir: &Path) -> Result<bool, String> {
                 path.display()
             ));
         }
-        let lease = open_file_no_follow(OpenOptions::new().read(true).write(true), &path)
-            .map_err(|error| {
+        let lease = open_file_no_follow(OpenOptions::new().read(true).write(true), &path).map_err(
+            |error| {
                 format!(
                     "Token workspace lease cannot be opened: {}: {error}",
                     path.display()
                 )
-            })?;
+            },
+        )?;
         if let Err(error) = lease.try_lock() {
             if matches!(error, std::fs::TryLockError::WouldBlock) {
                 active_workspace_exists = true;
