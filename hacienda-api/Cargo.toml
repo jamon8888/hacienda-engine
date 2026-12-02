@@ -5,6 +5,22 @@ edition.workspace = true
 description = "HTTP API layer over HaciendaFacade — axum router for hacienda-engine"
 license.workspace = true
 
+[features]
+# Off by default: turns `POST .../migrate-embeddings` from "validates the
+# request, then fails every job with a clear error" into "actually
+# re-embeds", by pulling in hacienda-rag's `embeddings` feature, which pulls
+# in xberg's ONNX-Runtime-gated `embeddings` feature (`ort`, `ndarray`, the
+# ICU segmenter family). This is a real, justified call site (unlike the
+# workspace root xberg feature list, whose comment explains why other ONNX
+# features stay off) — see `handlers/rag.rs`'s `migrate_embeddings` module
+# doc. Left opt-in rather than default-on because `ort`'s accelerator feature
+# selection (see `xberg`'s own `Cargo.toml`) is not portable to every build
+# host: enabling it unconditionally here broke `cargo test -p hacienda-api`
+# on a host with no prebuilt ONNX Runtime binary for the requested
+# accelerator combination. Build with `--features rag-embeddings` to enable
+# real re-embedding.
+rag-embeddings = ["hacienda-core/rag-embeddings", "hacienda-rag/embeddings"]
+
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
@@ -33,9 +49,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
 utoipa = { version = "5.5.0", features = ["axum_extras", "uuid", "chrono"] }
 uuid = { workspace = true }
-url = { workspace = true }
 # `embedding-presets` is xberg's lightweight, ORT-free feature (`= []`, just
 # unlocks `get_embedding_preset`/`list_embedding_presets`/the real
 # `EmbeddingPreset` type — no ONNX Runtime, no extra deps). Always on so
@@ -46,24 +62,8 @@ url = { workspace = true }
 # being off) — see `[features] rag-embeddings` for the real implementation.
 xberg = { workspace = true, features = ["embedding-presets"] }
 
-[features]
-# Off by default: turns `POST .../migrate-embeddings` from "validates the
-# request, then fails every job with a clear error" into "actually
-# re-embeds", by pulling in hacienda-rag's `embeddings` feature, which pulls
-# in xberg's ONNX-Runtime-gated `embeddings` feature (`ort`, `ndarray`, the
-# ICU segmenter family). This is a real, justified call site (unlike the
-# workspace root xberg feature list, whose comment explains why other ONNX
-# features stay off) — see `handlers/rag.rs`'s `migrate_embeddings` module
-# doc. Left opt-in rather than default-on because `ort`'s accelerator feature
-# selection (see `xberg`'s own `Cargo.toml`) is not portable to every build
-# host: enabling it unconditionally here broke `cargo test -p hacienda-api`
-# on a host with no prebuilt ONNX Runtime binary for the requested
-# accelerator combination. Build with `--features rag-embeddings` to enable
-# real re-embedding.
-rag-embeddings = ["hacienda-core/rag-embeddings", "hacienda-rag/embeddings"]
-
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 # The real loopback HTTP test binds a TCP listener and speaks HTTP/1.1 over a
 # raw socket; no HTTP client dependency is needed.
 tokio = { workspace = true, features = ["net", "io-util"] }
+tower = { version = "0.5", features = ["util"] }

@@ -6,13 +6,6 @@ rust-version = "1.85"
 license.workspace = true
 description = "Trust-boundary contracts for Hacienda client installation profiles"
 
-[lints.rust]
-unsafe_code = "warn"
-
-[lints.clippy]
-all = "warn"
-pedantic = "warn"
-
 [dependencies]
 # The installation contract re-exported above (`InstallationConfig`, validation,
 # resolution) lives in its own leaf crate so `hacienda-core` can depend on it too —
@@ -22,3 +15,10 @@ reqwest = { workspace = true, features = ["blocking"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
