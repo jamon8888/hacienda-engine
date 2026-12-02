@@ -30,6 +30,7 @@ struct ActivePublication {
 }
 
 impl TokenWorkspaceState {
+    #[cfg(test)]
     pub fn current(&self) -> Result<Option<TokenWorkspacePublication>, String> {
         self.0
             .lock()
@@ -380,7 +381,7 @@ fn cleanup_previous_locked(app_data_dir: &Path) -> Result<bool, String> {
                     ));
                 }
                 Ok(_) => match open_file_no_follow(
-                    &mut OpenOptions::new().read(true).write(true),
+                    OpenOptions::new().read(true).write(true),
                     &lease_path,
                 ) {
                     Ok(lease) => {
@@ -467,7 +468,7 @@ fn cleanup_previous_locked(app_data_dir: &Path) -> Result<bool, String> {
                 path.display()
             ));
         }
-        let lease = open_file_no_follow(&mut OpenOptions::new().read(true).write(true), &path)
+        let lease = open_file_no_follow(OpenOptions::new().read(true).write(true), &path)
             .map_err(|error| {
                 format!(
                     "Token workspace lease cannot be opened: {}: {error}",

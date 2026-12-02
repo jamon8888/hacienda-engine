@@ -70,6 +70,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "10.15"
+      # libz-sys needs zlibstatic.lib; the hosted vcpkg port does not provide it.
+      VCPKGRS_DISABLE: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -91,10 +93,6 @@ jobs:
       - name: Install protoc (Windows)
         if: runner.os == 'Windows'
         run: choco install protoc -y --no-progress
-
-      - name: Install zlib (Windows)
-        if: runner.os == 'Windows'
-        run: vcpkg install zlib:x64-windows-static-md
 
       # CMake's inherited MACOSX_DEPLOYMENT_TARGET is overridden by the
       # Rust target flags in native build dependencies; force it in CMake's
