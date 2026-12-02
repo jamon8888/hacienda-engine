@@ -91,6 +91,17 @@ jobs:
         if: runner.os == 'Windows'
         run: choco install protoc -y --no-progress
 
+      - name: Install zlib (Windows)
+        if: runner.os == 'Windows'
+        run: vcpkg install zlib:x64-windows-static-md
+
+      # CMake's inherited MACOSX_DEPLOYMENT_TARGET is overridden by the
+      # Rust target flags in native build dependencies; force it in CMake's
+      # toolchain before those projects initialize their compiler.
+      - name: Configure macOS deployment target
+        if: runner.os == 'macOS'
+        run: echo "CMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/scripts/cmake/macos-deployment-target.cmake" >> "$GITHUB_ENV"
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
