@@ -170,7 +170,7 @@ pub struct AuditEntry {
 }
 
 /// Everything needed to mint an [`AuditEntry`] except its position in the chain.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntryInput {
     pub id: String,
     pub category: String,

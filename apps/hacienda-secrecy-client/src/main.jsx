@@ -212,6 +212,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [status, setStatus] = useState("");
   const cancelDossierBatch = useRef(false);
   const [dossierProgress, setDossierProgress] = useState(null);
+  const dossierSelectionRef = useRef(0);
   const editor = useEditor({
     extensions: [StarterKit.configure({ history: true }), SensitiveMark],
     content: { type: "doc", content: [{ type: "paragraph" }] },
@@ -245,7 +246,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     bridge
       .restoreLocalDossier()
       .then((restored) => {
-        if (cancelled || !restored) return;
+        if (cancelled || !restored || dossierSelectionRef.current !== 0) return;
         setInventory(restored);
         setStatus(
           restored.complete
@@ -328,6 +329,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function pickDossier() {
     if (busy) return;
+    dossierSelectionRef.current += 1;
     setBusy(true);
     setStatus("");
     try {
@@ -355,6 +357,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       };
       setStatus(
         messages[reason] ||
+          (reason?.startsWith("Dossier inventory exceeds the supported encrypted size")
+            ? "Ce dossier dépasse la taille maximale prise en charge. Sélectionnez un sous-dossier plus petit."
+            : null) ||
           "Impossible d’inventorier ce dossier local. Vérifiez l’accès au dossier et réessayez.",
       );
     } finally {
@@ -415,19 +420,24 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           ? `Revue requise pour ${entry.relative_path}.`
           : `Projection tokenisée chargée : ${entry.relative_path}${next.rag_ready ? "" : " (recherche RAG indisponible)"}.`,
       );
-    } catch {
+    } catch (error) {
+      const reason = dossierFailureReason(error);
       setInventory(
         (current) =>
           current && {
             ...current,
             entries: current.entries.map((item) =>
               item.reference === entry.reference
-                ? { ...item, status: "failed", reason: "processing_failed" }
+                ? { ...item, status: "failed", reason }
                 : item,
             ),
           },
       );
-      setStatus(`Échec fermé pour ${entry.relative_path}.`);
+      setStatus({
+        source_changed: `Source modifiée pendant le traitement : ${entry.relative_path}. Scannez à nouveau le dossier.`,
+        outcome_uncertain: `Résultat incertain pour ${entry.relative_path}. Vérifiez les documents enregistrés avant toute nouvelle ingestion.`,
+        processing_failed: `Échec fermé pour ${entry.relative_path}.`,
+      }[reason]);
     } finally {
       setBusy(false);
     }
@@ -458,6 +468,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     let needsReview = 0;
     let failed = 0;
     let stopped = false;
+    let uncertain = 0;
     for (const [index, entry] of entries.entries()) {
       if (cancelDossierBatch.current) {
         stopped = true;
@@ -502,15 +513,17 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
               ),
             },
         );
-      } catch {
+      } catch (error) {
         failed += 1;
+        const reason = dossierFailureReason(error);
+        if (reason === "outcome_uncertain") uncertain += 1;
         setInventory(
           (current) =>
             current && {
               ...current,
               entries: current.entries.map((item) =>
                 item.reference === entry.reference
-                  ? { ...item, status: "failed", reason: "processing_failed" }
+                  ? { ...item, status: "failed", reason }
                   : item,
               ),
             },
@@ -518,10 +531,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       }
     }
     stopped = stopped || (cancelDossierBatch.current && ready + needsReview + failed < entries.length);
+    const uncertainSummary = uncertain
+      ? ` dont ${uncertain} résultat(s) incertain(s) à vérifier avant toute relance`
+      : "";
     setStatus(
       stopped
-        ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Le fichier actif est terminé; les autres restent à traiter.`
-        : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Recherche RAG facultative.`,
+        ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}. Le fichier actif est terminé; les autres restent à traiter.`
+        : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}. Recherche RAG facultative.`,
     );
     await refreshSavedDocuments();
     setDossierProgress(null);
@@ -711,6 +727,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           </button>
         </div>
       </div>
+      <p className="status">
+        Limites avant scan : 20 000 entrées, 128 niveaux et un état local chiffré
+        d’environ 8 Mio. Une limite atteinte bloque le traitement complet;
+        choisissez un sous-dossier si nécessaire.
+      </p>
       {savedDocuments.length > 0 && (
         <nav
           className="saved-local-documents"
@@ -813,6 +834,10 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                   <small>
                     {entry.reason === "processing_failed"
                       ? "Extraction, pseudonymisation ou stockage en échec. Le texte du document n’est pas affiché ici."
+                      : entry.reason === "outcome_uncertain"
+                        ? "Le document a peut-être été enregistré. Vérifiez les documents enregistrés avant toute relance."
+                        : entry.reason === "source_changed"
+                          ? "La source a changé. Scannez à nouveau le dossier avant de traiter cette version."
                       : entry.reason}
                   </small>
                 )}
@@ -918,6 +943,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       )}
     </section>
   );
+}
+
+function dossierFailureReason(error) {
+  const detail = typeof error === "string" ? error : error?.message;
+  if (detail?.startsWith("Dossier source changed")) return "source_changed";
+  if (detail?.startsWith("Dossier outcome is uncertain")) return "outcome_uncertain";
+  return "processing_failed";
 }
 
 const VIEWER_TTL_MS = 59_000;
