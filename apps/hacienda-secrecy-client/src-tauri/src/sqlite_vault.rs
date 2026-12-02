@@ -1601,7 +1601,7 @@ fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), VaultError> {
     )?;
     if schema_version == PREVIOUS_SCHEMA_VERSION {
         tx.execute_batch(
-            "CREATE TABLE dossier_state (
+            "CREATE TABLE IF NOT EXISTS dossier_state (
                  id              INTEGER PRIMARY KEY CHECK (id = 1),
                  encrypted_state BLOB NOT NULL CHECK (length(encrypted_state) BETWEEN 1 AND 8388608),
                  state_len       INTEGER NOT NULL CHECK (state_len = length(encrypted_state)),
