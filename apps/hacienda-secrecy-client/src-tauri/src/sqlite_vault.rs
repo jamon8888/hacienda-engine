@@ -33,7 +33,7 @@
 //! |---|---|---|
 //! | `vault_meta` | schema version, installation/vault/tenant identity, audit config hash, ceilings | `init` only |
 //! | `documents` | one row per document, with the pointer to its **active** version | canonical commit (CAS) |
-//! | `versions` | one row per immutable version: encrypted payload, token-only projection, digests, the three orthogonal state axes | canonical commit |
+//! | `versions` | one row per immutable version: encrypted payload and catalogue, digests, the three orthogonal state axes | canonical commit |
 //! | `index_work` | the durable intent to index a version | canonical commit |
 //! | `audit` | the Hacienda audit entries, in chain order | canonical commit |
 //!
@@ -113,7 +113,7 @@
 //!     parent_version: None,
 //!     expected_active_version: None, // first import: the active pointer must be NULL
 //!     encrypted_payload: &ciphertext,
-//!     projection: &token_only_projection,
+//!     encrypted_projection: &encrypted_catalogue_blob,
 //!     key_id: "local",
 //!     approval_state: ApprovalState::NeedsReview,
 //!     index_collection: "documents",
@@ -169,7 +169,7 @@ use std::{
 ///
 /// A change to the DDL below must bump this value; `open_existing` refuses a
 /// database whose schema version it does not know, instead of guessing.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Maximum length, in bytes, of an opaque reference (document, version, key id).
 pub const MAX_REF_BYTES: usize = 128;
@@ -274,9 +274,8 @@ pub struct VersionCommit<'a> {
     pub expected_active_version: Option<&'a str>,
     /// The already-encrypted and authenticated original. Stored verbatim.
     pub encrypted_payload: &'a [u8],
-    /// The token-only projection, stored as bytes for re-reading and for an
-    /// eventual index replay. It contains no original text.
-    pub projection: &'a str,
+    /// The already-encrypted token-only projection. Stored verbatim.
+    pub encrypted_projection: &'a [u8],
     /// The non-secret identifier of the key that produced the ciphertext.
     pub key_id: &'a str,
     /// The review state of this version.
@@ -678,6 +677,44 @@ impl fmt::Debug for SqliteVault {
 }
 
 impl SqliteVault {
+    /// Read a vault's persisted identity before applying a schema migration.
+    pub fn read_stored_identity(path: &Path) -> Result<Option<VaultIdentity>, VaultError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let has_meta: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_meta == 0 {
+            return Ok(None);
+        }
+        let identity = conn.query_row(
+            "SELECT installation_id, vault_id, tenant, audit_config_hash
+             FROM vault_meta WHERE id = 1",
+            [],
+            |row| {
+                Ok(VaultIdentity {
+                    installation_id: row.get(0)?,
+                    vault_id: row.get(1)?,
+                    tenant: row.get(2)?,
+                    audit_config_hash: row.get(3)?,
+                })
+            },
+        )?;
+        Ok(Some(identity))
+    }
+
+    /// Maximum number of bytes stored for an encrypted catalogue blob.
+    pub fn max_projection_bytes(&self) -> usize {
+        self.limits.max_projection_bytes
+    }
+
     /// Create a **new** vault at `path`.
     ///
     /// This is the only function that creates schema. It refuses to run over
@@ -983,7 +1020,7 @@ impl SqliteVault {
             });
         }
         let payload_digest = sha256_hex(commit.encrypted_payload);
-        let projection_bytes = commit.projection.as_bytes();
+        let projection_bytes = commit.encrypted_projection;
         let projection_digest = sha256_hex(projection_bytes);
         let inserted = tx.execute(
             "INSERT INTO versions
@@ -1178,12 +1215,13 @@ impl SqliteVault {
         self.vault_key_check()?.ok_or(VaultError::KeyCheckInvalid)
     }
 
-    /// Read the token-only projection of a version.
+    /// Read the encrypted catalogue blob of a version.
     ///
     /// Same ceiling discipline as [`SqliteVault::read_payload`]: the stored
     /// size is known before the buffer is allocated, and the projection is
-    /// returned as text only after it matched the ceiling and its digest.
-    pub fn read_projection(&self, version_ref: &str) -> Result<String, VaultError> {
+    /// returned only after it matched the ceiling and its digest. Decryption
+    /// belongs to the integration layer, which has the vault key.
+    pub fn read_projection_blob(&self, version_ref: &str) -> Result<Vec<u8>, VaultError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
         let row: Option<(i64, String, i64)> = tx
             .query_row(
@@ -1224,11 +1262,8 @@ impl SqliteVault {
             });
         }
 
-        let projection = String::from_utf8(bytes).map_err(|_| VaultError::InvalidUtf8 {
-            field: "projection",
-        })?;
         tx.rollback()?;
-        Ok(projection)
+        Ok(bytes)
     }
 
     /// The catalogue metadata of a version, without its payload.
@@ -1396,10 +1431,10 @@ impl SqliteVault {
                 actual: commit.encrypted_payload.len(),
             });
         }
-        if commit.projection.len() > self.limits.max_projection_bytes {
+        if commit.encrypted_projection.len() > self.limits.max_projection_bytes {
             return Err(VaultError::ProjectionTooLarge {
                 limit: self.limits.max_projection_bytes,
-                actual: commit.projection.len(),
+                actual: commit.encrypted_projection.len(),
             });
         }
         validate_reference("audit_entry.id", &commit.audit_entry.id)?;
@@ -1636,7 +1671,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();

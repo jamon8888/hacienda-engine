@@ -1179,7 +1179,7 @@ impl KeyResolver for LocalKeyResolver {
     }
 }
 
-fn local_full_profile(lancedb_path: &Path) -> InstallationConfig {
+fn local_full_profile(lancedb_path: &Path, vault_id: &str) -> InstallationConfig {
     InstallationConfig::LocalFull(LocalFullConfig {
         client: ClientSurface::LocalTauri,
         trust_boundary: TrustBoundary::LocalProcess,
@@ -1191,7 +1191,7 @@ fn local_full_profile(lancedb_path: &Path) -> InstallationConfig {
         }),
         storage: LocalStorageTopology {
             vault: Some(EncryptedLocalVault {
-                id: VaultId("local-full-vault".into()),
+                id: VaultId(vault_id.to_owned()),
                 path: StoragePath("<native-vault>".into()),
                 key_reference: SecretReference("os-keychain:local-full".into()),
             }),
@@ -1318,7 +1318,19 @@ impl LocalFullRuntime {
                 })
                 .await
                 .map_err(|_| "LocalFull document runtime initialization failed".to_owned())??;
-                let profile = local_full_profile(&root.join("lancedb"));
+                let vault_root = root.clone();
+                let vault_id = tokio::task::spawn_blocking(move || {
+                    crate::sqlite_vault::SqliteVault::open_existing(
+                        &vault_root.join("vault.sqlite"),
+                        None,
+                        VaultLimits::default(),
+                    )
+                    .map(|vault| vault.identity().vault_id.clone())
+                    .map_err(|_| "LocalFull vault identity is unavailable".to_owned())
+                })
+                .await
+                .map_err(|_| "LocalFull vault identity lookup failed".to_owned())??;
+                let profile = local_full_profile(&root.join("lancedb"), &vault_id);
                 let (backend, store) = Backend::connect_configured_lancedb(profile)
                     .await
                     .map_err(|_| "LocalFull LanceDB is unavailable".to_owned())?;
@@ -4227,11 +4239,9 @@ fn main() {
             let vault_key = VaultKeyResolver::load_or_create(&app_data_dir)
                 .map_err(|e| format!("Failed to load or create vault key: {e}"))?;
             let vault = Arc::new(tokio::sync::Mutex::new(
-                VaultIntegration::open(
+                VaultIntegration::open_local(
                     &app_data_dir,
                     vault_key,
-                    "local-full-installation".to_string(),
-                    "local-full-vault".to_string(),
                     "local-full".to_string(),
                     LOCAL_AUDIT_CONFIG_HASH.to_string(),
                     VaultLimits::default(),
