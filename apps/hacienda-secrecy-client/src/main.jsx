@@ -487,6 +487,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       setStatus({
         source_changed: `Source modifiée pendant le traitement : ${entry.relative_path}. Scannez à nouveau le dossier.`,
         outcome_uncertain: `Résultat incertain pour ${entry.relative_path}. Vérifiez les documents enregistrés avant toute nouvelle ingestion.`,
+        ingestion_timeout: `Délai dépassé pour ${entry.relative_path}. Résultat incertain : vérifiez les documents enregistrés avant toute nouvelle ingestion.`,
         processing_failed: `Échec fermé pour ${entry.relative_path}.`,
       }[reason]);
     } finally {
@@ -520,6 +521,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     let needsReview = 0;
     let failed = 0;
     let uncertain = 0;
+    let timedOut = 0;
     let capacityBlocked = 0;
     let stopped = false;
     for (const [index, entry] of entries.entries()) {
@@ -584,7 +586,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         }
         failed += 1;
         const reason = dossierFailureReason(error);
-        if (reason === "outcome_uncertain") uncertain += 1;
+        if (reason === "outcome_uncertain" || reason === "ingestion_timeout")
+          uncertain += 1;
+        if (reason === "ingestion_timeout") timedOut += 1;
         setInventory(
           (current) =>
             current && {
@@ -602,9 +606,15 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       (!capacityBlocked &&
         cancelDossierBatch.current &&
         ready + needsReview + failed < entries.length);
+    const uncertainSummary = uncertain
+      ? ` dont ${uncertain} résultat(s) incertain(s) à vérifier avant toute relance`
+      : "";
+    const timeoutSummary = timedOut
+      ? ` (${timedOut} délai(s) dépassé(s) après 30 minutes)`
+      : "";
     setStatus(stopped
-      ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Le fichier actif est terminé; les autres restent à traiter.`
-      : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertain ? ` dont ${uncertain} résultat(s) incertain(s) à vérifier avant toute relance` : ""}${capacityBlocked ? `. ${capacityBlocked} fichier(s) non traité(s) : dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.` : ". Recherche RAG facultative."}`);
+      ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}. Le fichier actif est terminé ou marqué incertain; les autres restent à traiter.`
+      : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}${capacityBlocked ? `. ${capacityBlocked} fichier(s) non traité(s) : dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.` : ". Recherche RAG facultative."}`);
     await refreshSavedDocuments();
     setDossierProgress(null);
     setBusy(false);
@@ -1016,6 +1026,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                   <small>
                     {entry.reason === "processing_failed"
                       ? "Extraction, pseudonymisation ou stockage en échec. Le texte du document n’est pas affiché ici."
+                      : entry.reason === "ingestion_timeout"
+                        ? "Délai dépassé après 30 minutes. Le document a peut-être été enregistré; vérifiez les documents enregistrés avant toute nouvelle ingestion."
                       : entry.reason === "outcome_uncertain"
                         ? "Le document a peut-être été enregistré. Vérifiez les documents enregistrés avant toute relance."
                         : entry.reason === "source_changed"
@@ -1164,6 +1176,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 function dossierFailureReason(error) {
   const detail = typeof error === "string" ? error : error?.message;
   if (detail?.startsWith("Dossier source changed")) return "source_changed";
+  if (detail?.startsWith("Dossier ingestion timed out")) return "ingestion_timeout";
   if (detail?.startsWith("Dossier outcome is uncertain")) return "outcome_uncertain";
   return "processing_failed";
 }
