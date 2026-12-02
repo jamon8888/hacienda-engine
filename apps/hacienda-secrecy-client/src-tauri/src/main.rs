@@ -4,6 +4,9 @@
 // Those items are live in the shipped app; only the test-harness build sees them as dead.
 #![cfg_attr(test, allow(dead_code))]
 
+use crate::sqlite_vault::VaultLimits;
+#[cfg(not(test))]
+use crate::vault_key::VaultKeyResolver;
 use futures::executor::block_on;
 use hacienda_backend::{
     Backend, BackendDocument, RedactedXbergDocument, TrustedEditorRevisionIssuer,
@@ -42,8 +45,6 @@ mod sqlite_vault;
 mod team_email;
 mod vault_integration;
 mod vault_key;
-#[cfg(not(test))]
-use crate::{sqlite_vault::VaultLimits, vault_key::VaultKeyResolver};
 use local_dossier::{
     is_supported_document, restore as restore_local_dossier, scan as scan_local_dossier,
     LocalDossierInventory, LocalDossierSnapshot, LocalDossierState,
@@ -54,7 +55,7 @@ use team_email::{
     TeamViewerActionRequest, TeamViewerCapabilityDto, TeamViewerCapabilityRequest,
     TeamViewerProjectionDto, TeamViewerRevealResultDto,
 };
-use vault_integration::VaultIntegration;
+use vault_integration::{VaultIntegration, MAX_LOCAL_DOSSIER_STATE_BYTES};
 
 use hacienda_client_core::{
     ClaudeDesktopRequest, ClaudeDesktopResponse, ClientError, CodexRequest, CodexResponse,
@@ -110,6 +111,8 @@ struct SaveDocumentRequest {
     document_ref: String,
     version_ref: String,
     editor: serde_json::Value,
+    #[serde(default)]
+    approve: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -201,9 +204,9 @@ const ONNXRUNTIME_RESOURCE_TARGET: &str = "windows-x86_64";
 const ONNXRUNTIME_RESOURCE_TARGET: &str = "windows-aarch64";
 
 #[cfg(target_os = "macos")]
-const ONNXRUNTIME_LIBRARY_FILE: &str = "libonnxruntime.1.23.2.dylib";
+const ONNXRUNTIME_LIBRARY_FILE: &str = "libonnxruntime.dylib";
 #[cfg(target_os = "linux")]
-const ONNXRUNTIME_LIBRARY_FILE: &str = "libonnxruntime.so.1.23.2";
+const ONNXRUNTIME_LIBRARY_FILE: &str = "libonnxruntime.so";
 #[cfg(target_os = "windows")]
 const ONNXRUNTIME_LIBRARY_FILE: &str = "onnxruntime.dll";
 const LOCAL_EMBEDDING_COLLECTION: &str = "documents-multilingual-v1";
@@ -433,8 +436,8 @@ impl LocalPseudonymKeyStore for OsCredentialKeyStore {
 /// serialised by a lock derived from either root; guaranteeing no divergence would
 /// require a per-root credential identity plus migration of existing data, which
 /// is deliberately not attempted here. Fail-closed behaviour is preserved by the
-/// `has_existing_local_data` probe: a root holding prior data never generates a
-/// replacement key when its keyring entry is missing.
+/// `has_existing_local_data` probe: a root holding prior vault or audit data never
+/// generates a replacement key when its keyring entry is missing.
 struct KeyInitializationLock {
     file: std::fs::File,
 }
@@ -529,18 +532,6 @@ fn load_or_create_key(
 }
 
 fn has_existing_local_data(root: &Path) -> Result<bool, VaultError> {
-    let lancedb = root.join("lancedb");
-    if let Some(entries) = read_dir_if_exists(&lancedb)? {
-        for entry in entries {
-            let entry = entry.map_err(|_| VaultError::StorageUnavailable)?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            // shortcut: an empty document table also blocks; use read-only row counts if this matters.
-            if name.starts_with("__hacienda_rag_") && name.ends_with("_documents.lance") {
-                return Ok(true);
-            }
-        }
-    }
     if has_existing_vault_artifacts(root)? {
         return Ok(true);
     }
@@ -679,16 +670,13 @@ mod local_key_store_tests {
     #[test]
     fn missing_key_with_existing_document_or_audit_refuses_creation() {
         for artifact in [
-            "lancedb/__hacienda_rag_646f6373_documents.lance",
             "audit/node/local-full/segment.jsonl",
             "audit/node/local-full/segment.seal.json",
         ] {
             let root = test_root();
             let path = root.join(artifact);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            if artifact.ends_with(".lance") {
-                fs::create_dir(&path).unwrap();
-            } else if artifact.ends_with(".jsonl") {
+            if artifact.ends_with(".jsonl") {
                 fs::write(&path, b"synthetic audit entry\n").unwrap();
             } else {
                 fs::write(&path, b"synthetic seal").unwrap();
@@ -709,6 +697,28 @@ mod local_key_store_tests {
             assert_eq!(sets.get(), 0);
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn unkeyed_lancedb_data_does_not_block_vault_key_creation() {
+        let root = test_root();
+        let table = root.join("lancedb/__hacienda_rag_646f6373_documents.lance");
+        fs::create_dir_all(&table).unwrap();
+
+        let sets = Cell::new(0);
+        let stored = RefCell::new(None);
+        load_or_create_key(
+            Some(&root),
+            || Ok(stored.borrow().clone()),
+            |secret| {
+                sets.set(sets.get() + 1);
+                *stored.borrow_mut() = Some(secret.to_vec());
+                Ok(())
+            },
+        )
+        .expect("LanceDB data is not protected by the vault key");
+        assert_eq!(sets.get(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn assert_no_key_created(root: &Path, expected: VaultError) {
@@ -1171,7 +1181,7 @@ impl KeyResolver for LocalKeyResolver {
     }
 }
 
-fn local_full_profile(lancedb_path: &Path) -> InstallationConfig {
+fn local_full_profile(lancedb_path: &Path, vault_id: &str) -> InstallationConfig {
     InstallationConfig::LocalFull(LocalFullConfig {
         client: ClientSurface::LocalTauri,
         trust_boundary: TrustBoundary::LocalProcess,
@@ -1183,7 +1193,7 @@ fn local_full_profile(lancedb_path: &Path) -> InstallationConfig {
         }),
         storage: LocalStorageTopology {
             vault: Some(EncryptedLocalVault {
-                id: VaultId("local-full-vault".into()),
+                id: VaultId(vault_id.to_owned()),
                 path: StoragePath("<native-vault>".into()),
                 key_reference: SecretReference("os-keychain:local-full".into()),
             }),
@@ -1303,14 +1313,26 @@ impl LocalFullRuntime {
                     let key = OsCredentialKeyStore(Some(runtime_root.clone()))
                         .load_or_create()
                         .map_err(|error| match error {
-                            VaultError::ExistingDataWithoutKey => "LocalFull key is missing while local documents, vault artifacts, or audit records exist".to_owned(),
+                            VaultError::ExistingDataWithoutKey => "LocalFull key is missing while vault artifacts or audit records exist".to_owned(),
                             _ => "LocalFull pseudonym vault is unavailable".to_owned(),
                         })?;
                     configured_document_runtime(&key, &runtime_root)
                 })
                 .await
                 .map_err(|_| "LocalFull document runtime initialization failed".to_owned())??;
-                let profile = local_full_profile(&root.join("lancedb"));
+                let vault_root = root.clone();
+                let vault_id = tokio::task::spawn_blocking(move || {
+                    crate::sqlite_vault::SqliteVault::open_existing(
+                        &vault_root.join("vault.sqlite"),
+                        None,
+                        VaultLimits::default(),
+                    )
+                    .map(|vault| vault.identity().vault_id.clone())
+                    .map_err(|_| "LocalFull vault identity is unavailable".to_owned())
+                })
+                .await
+                .map_err(|_| "LocalFull vault identity lookup failed".to_owned())??;
+                let profile = local_full_profile(&root.join("lancedb"), &vault_id);
                 let (backend, store) = Backend::connect_configured_lancedb(profile)
                     .await
                     .map_err(|_| "LocalFull LanceDB is unavailable".to_owned())?;
@@ -1346,6 +1368,17 @@ struct LocalFullDocumentService {
 }
 
 impl LocalFullDocumentService {
+    async fn mark_vault_indexed(
+        vault: Arc<tokio::sync::Mutex<VaultIntegration>>,
+        version_ref: String,
+    ) -> Result<(), String> {
+        let mut guard = vault.lock_owned().await;
+        tokio::task::spawn_blocking(move || guard.mark_indexed(&version_ref))
+            .await
+            .map_err(|_| "Local vault indexing worker failed".to_owned())?
+            .map_err(|error| format!("Local vault could not acknowledge the RAG index: {error}"))
+    }
+
     async fn new(
         root: &Path,
         audit: Arc<dyn AuditStore>,
@@ -1380,32 +1413,50 @@ impl LocalFullDocumentService {
             .and_then(Result::ok);
         let mut documents = HashMap::new();
         if let Some(vault) = &vault {
-            let vault = vault.lock().await;
-            vault
-                .verify_audit_chain()
-                .map_err(|e| format!("Vault audit verification failed: {e}"))?;
-            for (document_ref, version_ref) in vault
-                .active_documents()
-                .map_err(|e| format!("Vault catalogue restore failed: {e}"))?
-            {
-                let record = vault
-                    .version_record(&version_ref)
-                    .map_err(|e| format!("Vault version restore failed: {e}"))?
-                    .ok_or_else(|| "Active vault version is missing".to_owned())?;
-                if record.save_state != "saved" {
-                    return Err("Active vault version is not in a saved state".to_owned());
-                }
-                let snapshot = vault
-                    .read_projection(&version_ref)
-                    .map_err(|e| format!("Vault projection restore failed: {e}"))?;
-                let backend_document = backend
-                    .restore_document(&snapshot)
-                    .map_err(|e| format!("Vault projection is invalid: {e}"))?;
-                if backend_document.editor().document_ref != document_ref
-                    || backend_document.editor().version_ref != version_ref
-                {
-                    return Err("Vault projection references do not match its catalogue".to_owned());
-                }
+            let guard = Arc::clone(vault).lock_owned().await;
+            let restore_backend = backend.clone();
+            let restored = tokio::task::spawn_blocking(move || {
+                guard
+                    .verify_audit_chain()
+                    .map_err(|error| format!("Vault audit verification failed: {error}"))?;
+                let active_documents = guard
+                    .active_documents()
+                    .map_err(|error| format!("Vault catalogue restore failed: {error}"))?;
+                active_documents
+                    .into_iter()
+                    .map(|(document_ref, version_ref)| {
+                        let record = guard
+                            .version_record(&version_ref)
+                            .map_err(|error| format!("Vault version restore failed: {error}"))?
+                            .ok_or_else(|| "Active vault version is missing".to_owned())?;
+                        if record.save_state != "saved" {
+                            return Err("Active vault version is not in a saved state".to_owned());
+                        }
+                        let snapshot = guard
+                            .read_projection(&version_ref)
+                            .map_err(|error| format!("Vault projection restore failed: {error}"))?;
+                        let backend_document = restore_backend
+                            .restore_document(&snapshot)
+                            .map_err(|error| format!("Vault projection is invalid: {error}"))?;
+                        if backend_document.editor().document_ref != document_ref
+                            || backend_document.editor().version_ref != version_ref
+                        {
+                            return Err(
+                                "Vault projection references do not match its catalogue".to_owned()
+                            );
+                        }
+                        Ok((
+                            document_ref,
+                            version_ref,
+                            record.approval_state != "approved",
+                            backend_document,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            })
+            .await
+            .map_err(|_| "Local vault restoration worker failed".to_owned())??;
+            for (document_ref, version_ref, review_required, backend_document) in restored {
                 documents.insert(
                     document_ref.clone(),
                     StoredLocalDocument {
@@ -1417,7 +1468,7 @@ impl LocalFullDocumentService {
                             viewer_ref: opaque_reference("viewer"),
                             capability_ref: opaque_reference("cap"),
                         },
-                        review_required: record.approval_state != "approved",
+                        review_required,
                     },
                 );
             }
@@ -1451,6 +1502,29 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_document(&path).await?;
+        self.ingest_bytes(filename, expected_mime, bytes).await
+    }
+
+    async fn ingest_open_file(
+        &mut self,
+        filename: String,
+        file: std::fs::File,
+    ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
+        if !is_supported_document(std::ffi::OsStr::new(&filename)) {
+            return Err("Selected document format is outside the local v1 allowlist".to_owned());
+        }
+        let expected_mime = xberg::detect_mime_type(filename.clone(), false)
+            .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
+        let bytes = read_selected_file(file).await?;
+        self.ingest_bytes(filename, expected_mime, bytes).await
+    }
+
+    async fn ingest_bytes(
+        &mut self,
+        filename: String,
+        expected_mime: String,
+        bytes: Vec<u8>,
+    ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         let detected_mime = xberg::detect_mime_type_from_bytes(&bytes)
             .map_err(|_| "Selected document format could not be identified".to_owned())?;
         if detected_mime != expected_mime && !is_generic_text_mime(&detected_mime, &expected_mime) {
@@ -1487,20 +1561,27 @@ impl LocalFullDocumentService {
 
         // Commit to vault if available
         if let Some(vault) = &self.vault {
-            let mut vault = vault.lock().await;
-            let outcome = vault
-                .ingest_document(crate::vault_integration::VaultIngest {
-                    document_bytes: &bytes,
-                    projection: &projection_json,
-                    document_ref: &document_ref,
-                    version_ref: &version_ref,
+            let guard = Arc::clone(vault).lock_owned().await;
+            let ingest_bytes = bytes.clone();
+            let ingest_projection = projection_json.clone();
+            let ingest_document_ref = document_ref.clone();
+            let ingest_version_ref = version_ref.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let mut guard = guard;
+                guard.ingest_document(crate::vault_integration::VaultIngest {
+                    document_bytes: &ingest_bytes,
+                    projection: &ingest_projection,
+                    document_ref: &ingest_document_ref,
+                    version_ref: &ingest_version_ref,
                     parent_version: None,
                     expected_active_version: None,
                     review_required,
                     index_collection: LOCAL_EMBEDDING_COLLECTION,
                 })
-                .await
-                .map_err(|e| format!("Vault ingest failed: {e}"))?;
+            })
+            .await
+            .map_err(|_| "Local vault ingest worker failed".to_owned())?
+            .map_err(|error| format!("Vault ingest failed: {error}"))?;
 
             // Verify the commit
             assert_eq!(outcome.document_ref, document_ref);
@@ -1520,7 +1601,10 @@ impl LocalFullDocumentService {
                 .is_ok();
             if indexed {
                 if let Some(vault) = &self.vault {
-                    if vault.lock().await.mark_indexed(&version_ref).is_err() {
+                    if Self::mark_vault_indexed(Arc::clone(vault), version_ref.clone())
+                        .await
+                        .is_err()
+                    {
                         self.embedding_ready = false;
                     }
                 }
@@ -1608,6 +1692,7 @@ impl LocalFullDocumentService {
     }
 
     async fn save(&mut self, request: SaveDocumentRequest) -> Result<SaveDocumentResponse, String> {
+        let approve = request.approve;
         let base = self
             .documents
             .get(&request.document_ref)
@@ -1615,9 +1700,13 @@ impl LocalFullDocumentService {
         if base.backend_document.editor().version_ref != request.version_ref {
             return Err("Document version is stale".to_owned());
         }
-        if base.review_required {
+        if approve && !base.review_required {
+            return Err("Document does not require approval".to_owned());
+        }
+        if base.review_required && !approve {
             return Err("Document requires review before a new version can be saved".to_owned());
         }
+        let review_required = base.review_required && !approve;
         let base_document = base.backend_document.clone();
         let revision = self
             .issuer
@@ -1638,19 +1727,26 @@ impl LocalFullDocumentService {
 
         // SQLite commits the version before the derived LanceDB index is changed.
         if let Some(vault) = &self.vault {
-            let mut vault = vault.lock().await;
-            let outcome = vault
-                .commit_revision(crate::vault_integration::VaultRevision {
-                    document_ref: &request.document_ref,
-                    version_ref: &version_ref,
-                    parent_version: &request.version_ref,
-                    expected_active_version: &request.version_ref,
-                    projection: &projection_json,
-                    review_required: base.review_required,
+            let guard = Arc::clone(vault).lock_owned().await;
+            let revision_document_ref = request.document_ref.clone();
+            let revision_version_ref = version_ref.clone();
+            let revision_parent_version = request.version_ref.clone();
+            let revision_projection = projection_json.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let mut guard = guard;
+                guard.commit_revision(crate::vault_integration::VaultRevision {
+                    document_ref: &revision_document_ref,
+                    version_ref: &revision_version_ref,
+                    parent_version: &revision_parent_version,
+                    expected_active_version: &revision_parent_version,
+                    projection: &revision_projection,
+                    review_required,
                     index_collection: LOCAL_EMBEDDING_COLLECTION,
                 })
-                .await
-                .map_err(|e| format!("Vault revision commit failed: {e}"))?;
+            })
+            .await
+            .map_err(|_| "Local vault revision worker failed".to_owned())?
+            .map_err(|error| format!("Vault revision commit failed: {error}"))?;
 
             if outcome.document_ref != request.document_ref
                 || outcome.version_ref != version_ref
@@ -1676,7 +1772,10 @@ impl LocalFullDocumentService {
                 false
             };
             if indexed {
-                if vault.mark_indexed(&version_ref).is_err() {
+                if Self::mark_vault_indexed(Arc::clone(vault), version_ref.clone())
+                    .await
+                    .is_err()
+                {
                     self.embedding_ready = false;
                 }
             } else {
@@ -1700,6 +1799,7 @@ impl LocalFullDocumentService {
 
         if let Some(stored) = self.documents.get_mut(&request.document_ref) {
             stored.backend_document = next_document;
+            stored.review_required = review_required;
             stored.binding.version_ref = version_ref.clone();
             stored.binding.original_ref = opaque_reference("orig");
             stored.binding.viewer_ref = opaque_reference("viewer");
@@ -1745,11 +1845,8 @@ impl LocalFullDocumentService {
                 .await
                 .map_err(|_| "Token-only document backfill into local RAG failed".to_owned())?;
             if let Some(vault) = &self.vault {
-                vault
-                    .lock()
-                    .await
-                    .mark_indexed(&document.editor().version_ref)
-                    .map_err(|_| "Local vault could not acknowledge the RAG index".to_owned())?;
+                Self::mark_vault_indexed(Arc::clone(vault), document.editor().version_ref.clone())
+                    .await?;
             }
         }
         self.embedding_ready = true;
@@ -1861,7 +1958,15 @@ impl LocalFullDocumentService {
 }
 
 fn ensure_complete_local_extraction(extraction: &xberg::ExtractionResult) -> Result<(), String> {
-    if extraction.results.len() == 1 && extraction.errors.is_empty() {
+    if extraction.results.len() == 1
+        && extraction.errors.is_empty()
+        && extraction.results.iter().all(|document| {
+            document
+                .ocr_page_failures
+                .as_ref()
+                .is_none_or(|failures| failures.iter().all(|failure| failure.recovered))
+        })
+    {
         Ok(())
     } else {
         Err("LocalFull extraction failed closed".to_owned())
@@ -1930,14 +2035,16 @@ mod local_extraction_validation_tests {
             .expect("parent test must set TESSDATA_PREFIX");
         validate_bundled_tessdata_dir(&tessdata_dir).unwrap();
 
-        let mut config = xberg::ExtractionConfig::default();
-        config.force_ocr = true;
-        config.use_cache = false;
-        config.ocr = Some(xberg::OcrConfig {
-            backend: "tesseract".to_owned(),
-            language: vec!["fra".to_owned(), "eng".to_owned()],
+        let config = xberg::ExtractionConfig {
+            force_ocr: true,
+            use_cache: false,
+            ocr: Some(xberg::OcrConfig {
+                backend: "tesseract".to_owned(),
+                language: vec!["fra".to_owned(), "eng".to_owned()],
+                ..Default::default()
+            }),
             ..Default::default()
-        });
+        };
         let extracted = xberg::extract(
             xberg::ExtractInput::from_bytes(
                 include_bytes!("../tests/fixtures/ocr-fra-eng.png").to_vec(),
@@ -1984,10 +2091,18 @@ mod local_extraction_validation_tests {
 }
 
 async fn read_selected_document(path: &Path) -> Result<Vec<u8>, String> {
-    let limit = xberg::SecurityLimits::default().max_archive_size;
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|_| "Selected document could not be read".to_owned())?;
+    read_selected_tokio_file(file).await
+}
+
+async fn read_selected_file(file: std::fs::File) -> Result<Vec<u8>, String> {
+    read_selected_tokio_file(tokio::fs::File::from_std(file)).await
+}
+
+async fn read_selected_tokio_file(file: tokio::fs::File) -> Result<Vec<u8>, String> {
+    let limit = xberg::SecurityLimits::default().max_archive_size;
     let metadata = file
         .metadata()
         .await
@@ -2885,6 +3000,77 @@ struct OriginalBindingEntry {
     consumed: bool,
 }
 
+const ORIGINAL_VIEWER_FILE_RETENTION: Duration = Duration::from_secs(10 * 60);
+
+fn original_file_extension(bytes: &[u8]) -> &'static str {
+    match xberg::detect_mime_type_from_bytes(bytes).ok().as_deref() {
+        Some("application/pdf") => "pdf",
+        Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document") => "docx",
+        Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") => "xlsx",
+        Some("application/vnd.openxmlformats-officedocument.presentationml.presentation") => "pptx",
+        Some("application/msword") => "doc",
+        Some("application/vnd.ms-excel") => "xls",
+        Some("application/vnd.ms-powerpoint") => "ppt",
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        Some("image/tiff") => "tiff",
+        Some("text/plain") => "txt",
+        Some("text/csv") => "csv",
+        Some("text/html") => "html",
+        _ => "bin",
+    }
+}
+
+struct PrivateOriginalDirectory(PathBuf);
+
+impl Drop for PrivateOriginalDirectory {
+    fn drop(&mut self) {
+        for attempt in 0..3 {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) if attempt < 2 => std::thread::sleep(Duration::from_millis(100)),
+                Err(error) => {
+                    eprintln!(
+                        "failed to remove plaintext original directory {}: {error}",
+                        self.0.display()
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn create_private_original_directory() -> Result<PrivateOriginalDirectory, OriginalViewerError> {
+    let path = std::env::temp_dir().join(format!("hacienda-original-{}", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(&path)
+            .map_err(|_| OriginalViewerError::OpenFailed)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&path).map_err(|_| OriginalViewerError::OpenFailed)?;
+    Ok(PrivateOriginalDirectory(path))
+}
+
+fn schedule_original_directory_cleanup(
+    directory: PrivateOriginalDirectory,
+) -> Result<(), OriginalViewerError> {
+    std::thread::Builder::new()
+        .name("hacienda-original-cleanup".to_owned())
+        .spawn(move || {
+            std::thread::sleep(ORIGINAL_VIEWER_FILE_RETENTION);
+            drop(directory);
+        })
+        .map(|_| ())
+        .map_err(|_| OriginalViewerError::OpenFailed)
+}
+
 struct NativeOriginalViewer {
     bindings: Mutex<HashMap<OriginalBinding, OriginalBindingEntry>>,
     opener: Arc<dyn DesktopOpener>,
@@ -2997,18 +3183,37 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
         // Read the original from the vault and write to a temporary file
         let original_bytes = (self.original_content)(&request.version_ref)?;
 
-        // Write to a temporary file and open it
-        let temp_path =
-            std::env::temp_dir().join(format!("hacienda-original-{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&temp_path, original_bytes.as_slice())
+        // Keep the original in a private directory long enough for an external
+        // viewer to acquire it after the launcher returns. The extension comes
+        // from the decrypted bytes, never renderer input or a display filename.
+        let temp_dir = create_private_original_directory()?;
+        let temp_path = temp_dir.0.join(format!(
+            "original.{}",
+            original_file_extension(&original_bytes)
+        ));
+        let mut temp_options = std::fs::OpenOptions::new();
+        temp_options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            temp_options.mode(0o600);
+        }
+        let temp_file = temp_options
+            .open(&temp_path)
             .map_err(|_| OriginalViewerError::OpenFailed)?;
+        let write_result = {
+            use std::io::Write as _;
+            let mut temp_file = temp_file;
+            temp_file.write_all(original_bytes.as_slice())
+        };
+        if write_result.is_err() {
+            return Err(OriginalViewerError::OpenFailed);
+        }
 
-        let open_result = self.opener.open(&temp_path);
-
-        // Clean up the temporary file
-        let _ = std::fs::remove_file(&temp_path);
-
-        open_result.map_err(|_| OriginalViewerError::OpenFailed)?;
+        if self.opener.open(&temp_path).is_err() {
+            return Err(OriginalViewerError::OpenFailed);
+        }
+        schedule_original_directory_cleanup(temp_dir)?;
         Ok(())
     }
 
@@ -3579,10 +3784,15 @@ async fn pick_local_dossier(
     documents: tauri::State<'_, LocalFullDocumentState>,
 ) -> Result<LocalDossierInventory, String> {
     require_main_window(&window)?;
+    let _operation = state.lock_operations().await;
     let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await else {
         return Err("Dossier selection was cancelled".to_owned());
     };
-    let (inventory, indexed) = scan_local_dossier(folder.path())?;
+    let folder_path = folder.path().to_path_buf();
+    let (inventory, indexed) =
+        tokio::task::spawn_blocking(move || scan_local_dossier(&folder_path))
+            .await
+            .map_err(|_| "Dossier scan worker failed".to_owned())??;
     persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
     state.replace(indexed)?;
     Ok(inventory)
@@ -3595,21 +3805,40 @@ async fn restore_local_dossier_command(
     documents: tauri::State<'_, LocalFullDocumentState>,
 ) -> Result<Option<LocalDossierInventory>, String> {
     require_main_window(&window)?;
+    let _operation = state.lock_operations().await;
     let vault = documents
         .vault
         .as_ref()
         .ok_or_else(|| "Durable local vault is unavailable".to_owned())?;
-    let snapshot_bytes = vault
-        .lock()
+    let vault = Arc::clone(vault);
+    let snapshot_bytes = tokio::task::spawn_blocking(move || vault.blocking_lock().dossier_state())
         .await
-        .dossier_state()
-        .map_err(|_| "Saved dossier state cannot be opened".to_owned())?;
+        .map_err(|error| {
+            tracing::error!(%error, "Dossier restore read worker failed");
+            "Saved dossier state cannot be opened".to_owned()
+        })?
+        .map_err(|error| {
+            tracing::error!(%error, "Could not authenticate or read encrypted dossier state");
+            "Saved dossier state cannot be opened".to_owned()
+        })?;
     let Some(snapshot_bytes) = snapshot_bytes else {
         return Ok(None);
     };
-    let snapshot: LocalDossierSnapshot = serde_json::from_slice(&snapshot_bytes)
-        .map_err(|_| "Saved dossier state is invalid".to_owned())?;
-    let (inventory, indexed) = restore_local_dossier(snapshot)?;
+    let snapshot: LocalDossierSnapshot =
+        serde_json::from_slice(&snapshot_bytes).map_err(|error| {
+            tracing::error!(%error, "Saved dossier state could not be decoded");
+            "Saved dossier state is invalid".to_owned()
+        })?;
+    let (inventory, indexed) = tokio::task::spawn_blocking(move || restore_local_dossier(snapshot))
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Dossier restore worker failed");
+            "Saved dossier source cannot be restored".to_owned()
+        })?
+        .map_err(|error| {
+            tracing::error!(%error, "Saved dossier source cannot be restored");
+            error
+        })?;
     persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
     state.replace(indexed)?;
     Ok(Some(inventory))
@@ -3619,19 +3848,36 @@ async fn persist_local_dossier_snapshot(
     documents: &LocalFullDocumentState,
     snapshot: &LocalDossierSnapshot,
 ) -> Result<(), String> {
-    let bytes = Zeroizing::new(
-        serde_json::to_vec(snapshot)
-            .map_err(|_| "Dossier state cannot be serialized".to_owned())?,
-    );
     let vault = documents
         .vault
         .as_ref()
         .ok_or_else(|| "Durable local vault is unavailable".to_owned())?;
-    vault
-        .lock()
+    let vault = Arc::clone(vault);
+    let snapshot = snapshot.clone();
+    tokio::task::spawn_blocking(move || {
+        let bytes = Zeroizing::new(serde_json::to_vec(&snapshot).map_err(|error| {
+            tracing::error!(%error, "Dossier state serialization failed");
+            "Dossier state cannot be serialized".to_owned()
+        })?);
+        if bytes.len() > MAX_LOCAL_DOSSIER_STATE_BYTES {
+            return Err(
+                "Dossier inventory exceeds the supported encrypted size; narrow the folder and scan again"
+                    .to_owned(),
+            );
+        }
+        vault
+            .blocking_lock()
+            .save_dossier_state(&bytes)
+            .map_err(|error| {
+                tracing::error!(%error, "Dossier state encryption or persistence failed");
+                "Dossier state cannot be saved".to_owned()
+            })
+    })
         .await
-        .save_dossier_state(&bytes)
-        .map_err(|_| "Dossier state cannot be encrypted and saved".to_owned())
+        .map_err(|error| {
+            tracing::error!(%error, "Dossier snapshot worker failed");
+            "Dossier state cannot be saved".to_owned()
+        })?
 }
 
 #[tauri::command(rename = "ingest-dossier-entry")]
@@ -3643,18 +3889,49 @@ async fn ingest_dossier_entry(
     request: IngestDossierEntryRequest,
 ) -> Result<DocumentProjectionResponse, String> {
     require_main_window(&window)?;
-    let path = dossiers.path_for(&request.dossier_ref, &request.entry_ref)?;
+    let _operation = dossiers.lock_operations().await;
+    let (filename, file) = dossiers
+        .open_entry(&request.dossier_ref, &request.entry_ref)
+        .await?;
+    let previous = dossiers
+        .snapshot()?
+        .inventory
+        .entries
+        .into_iter()
+        .find(|entry| entry.reference == request.entry_ref)
+        .ok_or_else(|| "Dossier entry is unavailable".to_owned())?;
     dossiers.update_status(&request.dossier_ref, &request.entry_ref, "processing", None)?;
-    persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await?;
-    let result = {
+    if let Err(error) = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await {
+        let _ = dossiers.update_status(
+            &request.dossier_ref,
+            &request.entry_ref,
+            &previous.status,
+            previous.reason.as_deref(),
+        );
+        tracing::error!(%error, "Could not persist dossier processing state");
+        return Err(error);
+    }
+    let result = async {
         let mut service_guard = state.service().await?;
         let service = service_guard
             .as_mut()
             .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
-        service.ingest_path(path).await
-    };
+        service.ingest_open_file(filename, file).await
+    }
+    .await;
     match result {
         Ok((projection, binding)) => {
+            let unchanged = dossiers.entry_unchanged(&request.dossier_ref, &request.entry_ref)?;
+            if !unchanged {
+                dossiers.update_status(
+                    &request.dossier_ref,
+                    &request.entry_ref,
+                    "failed",
+                    Some("source_changed"),
+                )?;
+                persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await?;
+                return Err("Dossier source changed while it was processed; scan the folder again before retrying".to_owned());
+            }
             dossiers.update_status(
                 &request.dossier_ref,
                 &request.entry_ref,
@@ -3665,7 +3942,18 @@ async fn ingest_dossier_entry(
                 },
                 None,
             )?;
-            persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await?;
+            if let Err(error) = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
+            {
+                tracing::error!(%error, "Ingestion committed but terminal dossier state could not be saved; automatic retry is disabled");
+                dossiers.update_status(
+                    &request.dossier_ref,
+                    &request.entry_ref,
+                    "failed",
+                    Some("outcome_uncertain"),
+                )?;
+                let _ = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await;
+                return Err("Dossier outcome is uncertain; check saved documents before rescanning or retrying".to_owned());
+            }
             originals.register_original(binding);
             Ok(projection)
         }
@@ -3676,7 +3964,11 @@ async fn ingest_dossier_entry(
                 "failed",
                 Some("processing_failed"),
             )?;
-            persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await?;
+            if let Err(persist_error) =
+                persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
+            {
+                tracing::error!(%error, %persist_error, "Ingestion failed and failure state could not be saved");
+            }
             Err(error)
         }
     }
@@ -4059,18 +4351,32 @@ async fn team_viewer_audit(
         )
     )
 ))]
-fn configure_bundled_onnxruntime(app: &tauri::App) {
-    let library = app.path().resource_dir().ok().map(|resource_dir| {
-        resource_dir
-            .join("resources/onnxruntime")
-            .join(ONNXRUNTIME_RESOURCE_TARGET)
-            .join("lib")
-            .join(ONNXRUNTIME_LIBRARY_FILE)
-    });
-    if let Some(library) = library.filter(|path| path.is_file()) {
-        // This runs during Tauri setup, before any local model is initialized.
-        env::set_var("ORT_DYLIB_PATH", library);
+fn configure_bundled_onnxruntime(app: &tauri::App) -> Result<(), String> {
+    let resource_dir = app.path().resource_dir().map_err(|error| {
+        format!(
+            "Could not resolve the application resource directory for bundled ONNX Runtime: {error}. Reinstall the desktop application or run it from a supported Tauri bundle."
+        )
+    })?;
+    let library = resource_dir
+        .join("resources/onnxruntime")
+        .join(ONNXRUNTIME_RESOURCE_TARGET)
+        .join("lib")
+        .join(ONNXRUNTIME_LIBRARY_FILE);
+    let metadata = std::fs::metadata(&library).map_err(|error| {
+        format!(
+            "Could not inspect the bundled ONNX Runtime library at {}: {error}. Reinstall the application with its platform ONNX Runtime resource, or rebuild the bundle for this platform.",
+            library.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "Bundled ONNX Runtime library is missing or unreadable at {}. Reinstall the application with its platform ONNX Runtime resource, or rebuild the bundle for this platform.",
+            library.display()
+        ));
     }
+    // This runs during Tauri setup, before any local model is initialized.
+    env::set_var("ORT_DYLIB_PATH", library);
+    Ok(())
 }
 
 #[cfg(all(
@@ -4090,13 +4396,19 @@ fn configure_bundled_onnxruntime(app: &tauri::App) {
         )
     ))
 ))]
-fn configure_bundled_onnxruntime(_app: &tauri::App) {}
+fn configure_bundled_onnxruntime(_app: &tauri::App) -> Result<(), String> {
+    Err(format!(
+        "Bundled ONNX Runtime is unsupported on {}-{}. Install a build targeting a supported desktop platform (macOS, Linux, or Windows on x86_64 or aarch64).",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ))
+}
 
 #[cfg(not(test))]
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            configure_bundled_onnxruntime(app);
+            configure_bundled_onnxruntime(app)?;
             configure_bundled_tessdata(app)?;
             let app_data_dir = app
                 .path()
@@ -4107,11 +4419,9 @@ fn main() {
             let vault_key = VaultKeyResolver::load_or_create(&app_data_dir)
                 .map_err(|e| format!("Failed to load or create vault key: {e}"))?;
             let vault = Arc::new(tokio::sync::Mutex::new(
-                VaultIntegration::open(
+                VaultIntegration::open_local(
                     &app_data_dir,
                     vault_key,
-                    "local-full-installation".to_string(),
-                    "local-full-vault".to_string(),
                     "local-full".to_string(),
                     LOCAL_AUDIT_CONFIG_HASH.to_string(),
                     VaultLimits::default(),
@@ -4862,11 +5172,7 @@ mod tests {
         let opener = Arc::new(RecordingOpener(Mutex::new(None)));
         let viewer = NativeOriginalViewer::with_reader(
             opener.clone(),
-            Arc::new(|_| {
-                Ok(Zeroizing::new(
-                    b"synthetic PII must stay outside renderer".to_vec(),
-                ))
-            }),
+            Arc::new(|_| Ok(Zeroizing::new(b"%PDF-1.7\nsynthetic PII".to_vec()))),
         );
         viewer.register(OriginalBinding::from(&request()));
 
@@ -4888,11 +5194,50 @@ mod tests {
             opened_path,
             std::env::temp_dir().join("hacienda-original-viewer-test.txt")
         );
-        assert!(!opened_path.exists(), "temporary original must be removed");
+        assert_eq!(
+            opened_path.extension().and_then(|ext| ext.to_str()),
+            Some("pdf")
+        );
+        assert!(
+            opened_path.exists(),
+            "viewer gets time to acquire the original"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(opened_path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&opened_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         let response = serde_json::to_string(&OpenOriginalResponse { opened: true })
             .expect("response serializes");
         assert_eq!(response, "{\"opened\":true}");
         assert!(!response.contains(opened_path.to_string_lossy().as_ref()));
+        std::fs::remove_dir_all(opened_path.parent().unwrap()).expect("cleanup test original");
+    }
+
+    #[test]
+    fn private_original_directory_removes_partial_files_when_owner_drops() {
+        let directory = create_private_original_directory().expect("private directory");
+        let partial = directory.0.join("partial-original");
+        std::fs::write(&partial, b"partial plaintext").expect("partial original");
+
+        drop(directory);
+
+        assert!(!partial.exists());
     }
 
     #[test]

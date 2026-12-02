@@ -1,7 +1,7 @@
 //! Shared, safe capability contract used by Hacienda's public surfaces.
 
 use crate::pii::ner::NerRuntimeState;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 #[cfg(all(
@@ -12,19 +12,19 @@ use std::sync::OnceLock;
 use std::path::Path;
 
 /// Build- and runtime-readiness of one safe Hacienda capability.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityStatus {
-    pub name: &'static str,
+    pub name: String,
     pub compiled: bool,
     pub runtime_ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<&'static str>,
+    pub reason: Option<String>,
 }
 
 /// Stable capability report shared by REST, CLI, and MCP.
 #[derive(Debug, Clone, Serialize)]
 pub struct CapabilityReport {
-    pub version: &'static str,
+    pub version: String,
     pub capabilities: Vec<CapabilityStatus>,
     pub embedding_mode: &'static str,
     pub onnx_runtime: CapabilityStatus,
@@ -41,22 +41,22 @@ pub struct CapabilityReport {
 /// facade; reading a process-global model id here would let one surface's model
 /// leak into another surface's report.
 pub fn report(
-    version: &'static str,
+    version: String,
     embedding_compiled: bool,
     onnx_runtime: CapabilityStatus,
     service_ready: bool,
     ner: NerRuntimeState,
 ) -> CapabilityReport {
     let embedding_migration = CapabilityStatus {
-        name: "embedding_migration",
+        name: "embedding_migration".into(),
         compiled: embedding_compiled,
         runtime_ready: embedding_compiled && onnx_runtime.runtime_ready && service_ready,
         reason: if !embedding_compiled {
-            Some("rebuild with the rag-embeddings feature to enable real re-embedding")
+            Some("rebuild with the rag-embeddings feature to enable real re-embedding".into())
         } else if !onnx_runtime.runtime_ready {
-            onnx_runtime.reason
+            onnx_runtime.reason.clone()
         } else if !service_ready {
-            Some("configure a RAG store before starting embedding migration jobs")
+            Some("configure a RAG store before starting embedding migration jobs".into())
         } else {
             None
         },
@@ -68,7 +68,7 @@ pub fn report(
         all(feature = "ner-candle-wasm", target_arch = "wasm32"),
     ));
     let ner_model = CapabilityStatus {
-        name: "ner_model",
+        name: "ner_model".into(),
         compiled: ner_model_compiled,
         // A privately fine-tuned/unpinned model has no id but is genuinely loaded,
         // so readiness follows the detector state, not `model_id.is_some()`.
@@ -76,9 +76,9 @@ pub fn report(
         reason: if ner.model_loaded {
             None
         } else if ner_model_compiled {
-            Some("regex-only: configure [pii.model] model_dir to load GLiNER2")
+            Some("regex-only: configure [pii.model] model_dir to load GLiNER2".into())
         } else {
-            Some("rebuild with ner-candle (or ner-candle-wasm) to enable model-backed NER")
+            Some("rebuild with ner-candle (or ner-candle-wasm) to enable model-backed NER".into())
         },
     };
 
@@ -86,19 +86,19 @@ pub fn report(
         version,
         capabilities: vec![
             CapabilityStatus {
-                name: "redaction",
+                name: "redaction".into(),
                 compiled: true,
                 runtime_ready: true,
                 reason: None,
             },
             CapabilityStatus {
-                name: "document_extraction",
+                name: "document_extraction".into(),
                 compiled: true,
                 runtime_ready: true,
                 reason: None,
             },
             CapabilityStatus {
-                name: "embedding_presets",
+                name: "embedding_presets".into(),
                 compiled: true,
                 runtime_ready: true,
                 reason: None,
@@ -128,19 +128,19 @@ pub fn onnx_runtime_status() -> CapabilityStatus {
                 .unwrap_or_else(|| Path::new("libonnxruntime.dylib"));
             let ready = can_load_onnx_runtime(path);
             return CapabilityStatus {
-                name: "onnx_runtime",
+                name: "onnx_runtime".into(),
                 compiled: true,
                 runtime_ready: ready,
                 reason: if ready {
                     None
                 } else {
-                    Some("set ORT_DYLIB_PATH to a loadable libonnxruntime.dylib")
+                    Some("set ORT_DYLIB_PATH to a loadable libonnxruntime.dylib".into())
                 },
             };
         }
 
         return CapabilityStatus {
-            name: "onnx_runtime",
+            name: "onnx_runtime".into(),
             compiled: true,
             runtime_ready: true,
             reason: None,
@@ -149,10 +149,12 @@ pub fn onnx_runtime_status() -> CapabilityStatus {
 
     #[allow(unreachable_code)]
     CapabilityStatus {
-        name: "onnx_runtime",
+        name: "onnx_runtime".into(),
         compiled: false,
         runtime_ready: false,
-        reason: Some("not compiled; enable the rag-embeddings feature for ONNX re-embedding"),
+        reason: Some(
+            "not compiled; enable the rag-embeddings feature for ONNX re-embedding".into(),
+        ),
     }
 }
 
@@ -205,10 +207,10 @@ mod tests {
     #[test]
     fn report_keeps_embedding_migration_unavailable_without_service() {
         let report = report(
-            "test",
+            "test".into(),
             true,
             CapabilityStatus {
-                name: "onnx_runtime",
+                name: "onnx_runtime".into(),
                 compiled: true,
                 runtime_ready: true,
                 reason: None,
@@ -220,7 +222,7 @@ mod tests {
         assert_eq!(report.embedding_mode, "real");
         assert!(!report.capabilities[3].runtime_ready);
         assert_eq!(
-            report.capabilities[3].reason,
+            report.capabilities[3].reason.as_deref(),
             Some("configure a RAG store before starting embedding migration jobs")
         );
     }
@@ -228,10 +230,10 @@ mod tests {
     #[test]
     fn report_advertises_ner_model_readiness_from_loaded_state() {
         let report = report(
-            "test",
+            "test".into(),
             false,
             CapabilityStatus {
-                name: "onnx_runtime",
+                name: "onnx_runtime".into(),
                 compiled: false,
                 runtime_ready: false,
                 reason: None,
@@ -254,10 +256,10 @@ mod tests {
     #[test]
     fn report_marks_an_unpinned_loaded_detector_ready_without_an_id() {
         let report = report(
-            "test",
+            "test".into(),
             false,
             CapabilityStatus {
-                name: "onnx_runtime",
+                name: "onnx_runtime".into(),
                 compiled: false,
                 runtime_ready: false,
                 reason: None,
@@ -274,10 +276,10 @@ mod tests {
     #[test]
     fn report_uses_each_surfaces_own_loaded_model_identity() {
         let first = report(
-            "test",
+            "test".into(),
             false,
             CapabilityStatus {
-                name: "onnx_runtime",
+                name: "onnx_runtime".into(),
                 compiled: false,
                 runtime_ready: false,
                 reason: None,
@@ -288,10 +290,10 @@ mod tests {
         // A second surface loading a different verified model must be reported
         // with that model's identity, not the first one's.
         let second = report(
-            "test",
+            "test".into(),
             false,
             CapabilityStatus {
-                name: "onnx_runtime",
+                name: "onnx_runtime".into(),
                 compiled: false,
                 runtime_ready: false,
                 reason: None,

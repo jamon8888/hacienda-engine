@@ -678,7 +678,7 @@ impl RagStore for LanceDbStore {
         // written before deterministic IDs existed (finding 650). The lookup is
         // a targeted SQL filter, not a full-table scan. New documents still get
         // a deterministic ID so repeated upserts are idempotent.
-        let id = match document.external_id.as_ref() {
+        let id = match document.external_id.as_ref().filter(|id| !id.is_empty()) {
             Some(external) => {
                 if let Some(existing) = self.lookup_existing_doc_id(&docs, external).await? {
                     existing
@@ -1992,6 +1992,60 @@ mod tests {
         assert_eq!(store.delete_documents("docs", &[first]).await.unwrap(), 1);
         assert_eq!(store.collection_stats("docs").await.unwrap().documents, 0);
         assert_eq!(store.collection_stats("docs").await.unwrap().chunks, 0);
+    }
+
+    #[tokio::test]
+    async fn empty_external_id_does_not_collapse_anonymous_documents() {
+        let dir = tempdir().unwrap();
+        let store = LanceDbStore::connect(dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+        store
+            .ensure_collection(&CollectionSpec::new("anonymous", 2))
+            .await
+            .unwrap();
+
+        let first_doc = DocumentRecord {
+            external_id: Some(String::new()),
+            full_text: "first".into(),
+            ..Default::default()
+        };
+        let second_doc = DocumentRecord {
+            full_text: "second".into(),
+            ..first_doc.clone()
+        };
+        let first = store
+            .upsert_document(
+                "anonymous",
+                &first_doc,
+                &[chunk("first", 0, vec![1.0, 0.0])],
+            )
+            .await
+            .unwrap();
+        let second = store
+            .upsert_document(
+                "anonymous",
+                &second_doc,
+                &[chunk("second", 0, vec![0.0, 1.0])],
+            )
+            .await
+            .unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(
+            store.collection_stats("anonymous").await.unwrap().documents,
+            2
+        );
+        assert_eq!(
+            store
+                .get_document_chunks("anonymous", &first)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .full_text,
+            "first"
+        );
     }
 
     #[tokio::test]

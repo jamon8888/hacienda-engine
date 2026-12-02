@@ -36,6 +36,20 @@ exclude = [
   "**/*.patch",
   "**/frb_generated.rs",
   "charts/**",
+  "/crates/hacienda-ffi/**",
+  "/crates/hacienda-jni/**",
+  "/crates/hacienda-node/**",
+  "/crates/hacienda-php/**",
+  "/crates/hacienda-py/**",
+  "/crates/hacienda-wasm/README.md",
+  "/docs-site/src/content/docs/reference/**",
+  "/hacienda-ffi/**",
+  "/hacienda-jni/**",
+  "/hacienda-node/**",
+  "/hacienda-php/**",
+  "/hacienda-python/**",
+  "/hacienda-wasm/**",
+  "/packages/**",
   "**/scripts/**",
   "superpowers/**",
 ]
@@ -396,7 +410,9 @@ preserve_patterns = ["SAFETY", "SPDX", "Copyright", "License", "licensed under"]
 "tools/perf/*.py" = ["D103", "T201"]
 
 [hooks]
-stages = ["pre-commit"]
+# Run the same local gates at both boundaries. This catches errors from commits
+# created through tools that do not execute the commit hook before they reach CI.
+stages = ["pre-commit", "pre-push"]
 
 [hooks.builtin]
 lint = { exclude = [
@@ -436,6 +452,20 @@ lint = { exclude = [
   "**/*.patch",
   "**/frb_generated.rs",
   "charts/**",
+  "/crates/hacienda-ffi/**",
+  "/crates/hacienda-jni/**",
+  "/crates/hacienda-node/**",
+  "/crates/hacienda-php/**",
+  "/crates/hacienda-py/**",
+  "/crates/hacienda-wasm/README.md",
+  "/docs-site/src/content/docs/reference/**",
+  "/hacienda-ffi/**",
+  "/hacienda-jni/**",
+  "/hacienda-node/**",
+  "/hacienda-php/**",
+  "/hacienda-python/**",
+  "/hacienda-wasm/**",
+  "/packages/**",
 ] }
 fmt = { exclude = [
   "**/*.freezed.dart",
@@ -474,6 +504,20 @@ fmt = { exclude = [
   "**/*.patch",
   "**/frb_generated.rs",
   "charts/**",
+  "/crates/hacienda-ffi/**",
+  "/crates/hacienda-jni/**",
+  "/crates/hacienda-node/**",
+  "/crates/hacienda-php/**",
+  "/crates/hacienda-py/**",
+  "/crates/hacienda-wasm/README.md",
+  "/docs-site/src/content/docs/reference/**",
+  "/hacienda-ffi/**",
+  "/hacienda-jni/**",
+  "/hacienda-node/**",
+  "/hacienda-php/**",
+  "/hacienda-python/**",
+  "/hacienda-wasm/**",
+  "/packages/**",
 ] }
 file_safety = { exclude = [
   "**/*.freezed.dart",
@@ -512,8 +556,22 @@ file_safety = { exclude = [
   "**/*.patch",
   "**/frb_generated.rs",
   "charts/**",
+  "/crates/hacienda-ffi/**",
+  "/crates/hacienda-jni/**",
+  "/crates/hacienda-node/**",
+  "/crates/hacienda-php/**",
+  "/crates/hacienda-py/**",
+  "/crates/hacienda-wasm/README.md",
+  "/docs-site/src/content/docs/reference/**",
+  "/hacienda-ffi/**",
+  "/hacienda-jni/**",
+  "/hacienda-node/**",
+  "/hacienda-php/**",
+  "/hacienda-python/**",
+  "/hacienda-wasm/**",
+  "/packages/**",
 ] }
-cargo = true
+cargo = { sort = false }
 commit = { stages = ["commit-msg"] }
 
 [hooks.pre-commit.commands.pyrefly]

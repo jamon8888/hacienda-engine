@@ -38,7 +38,7 @@ jobs:
           echo "tag=$TAG" >> $GITHUB_OUTPUT
 
           # Determine which targets to release based on changed files
-          targets="python,node,ffi,go,java,csharp,elixir,dart,kotlin_android,swift,zig,ruby,php,cli"
+          targets="python,node,ffi,go,java,csharp,elixir,kotlin_android,swift,zig,ruby,php,cli"
           echo "release_targets=$targets" >> $GITHUB_OUTPUT
 
   validate-versions:
@@ -87,9 +87,6 @@ jobs:
           # Elixir
           - { lang: elixir, runner: ubuntu-24.04-arm }
 
-          # Dart
-          - { lang: dart, runner: ubuntu-24.04-arm }
-
           # Kotlin/Android
           - { lang: kotlin_android, runner: ubuntu-24.04-arm }
 
@@ -130,7 +127,7 @@ jobs:
           pattern: hacienda-*-artifacts
           path: dist/
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           draft: true

@@ -74,7 +74,7 @@ impl ComplianceGenerator {
     ///
     /// A DORA report is only produced when an `incident` is supplied; DORA reports
     /// describe a specific event, so there is nothing meaningful to emit without one.
-    pub fn report(&self, incident: Option<&PiiIncident>) -> ComplianceReport {
+    pub fn report(&self, incident: Option<PiiIncident>) -> ComplianceReport {
         let enabled = |r: ReportType| self.config.enabled_reports.contains(&r);
 
         ComplianceReport {
@@ -82,7 +82,7 @@ impl ComplianceGenerator {
             model_card: enabled(ReportType::ModelCard)
                 .then(|| generate_model_card(&self.config.model_name)),
             dora: match (enabled(ReportType::Dora), incident) {
-                (true, Some(incident)) => Some(generate_report(incident)),
+                (true, Some(incident)) => Some(generate_report(&incident)),
                 _ => None,
             },
             checklist: enabled(ReportType::Checklist).then(generate_checklist),
@@ -159,7 +159,7 @@ mod tests {
             model_name: "m".into(),
             enabled_reports: vec![ReportType::Dora],
         });
-        let report = generator.report(Some(&incident()));
+        let report = generator.report(Some(incident()));
         assert!(report.dora.unwrap().reference.starts_with("PII-INC-"));
     }
 

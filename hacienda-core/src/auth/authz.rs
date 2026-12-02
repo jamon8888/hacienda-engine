@@ -313,6 +313,7 @@ macro_rules! require_capability {
 }
 
 /// Builder for adding auth requirements to a router.
+#[derive(Clone)]
 pub struct AuthRouterBuilder {
     state: AuthState,
 }

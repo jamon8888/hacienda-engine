@@ -39,6 +39,14 @@ redact = []
 mock = []
 
 [dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+# Native (LocalFull) session service: opaque refs, content-free digests and
+# zeroizing the plaintext handed to the native viewer.
+blake3 = { workspace = true }
+chrono = { version = "0.4", features = ["clock", "serde"] }
+futures = { workspace = true, features = ["std"] }
+gethostname = { workspace = true }
 # Hacienda core
 hacienda-core = { path = "../../hacienda-core" }
 hacienda-rag = { path = "../../crates/hacienda-rag" }
@@ -47,35 +55,27 @@ hacienda-rag = { path = "../../crates/hacienda-rag" }
 # the matching 0.1 `io-imap`/`io-maildir` and 0.0.1 `pimalaya-stream` crates, so
 # `Sasl`, `Tls` and `MaildirClient` all come from its own dependency graph.
 io-email = { version = "0.1", default-features = false, optional = true }
+mail-parser = "0.11"
+mime_guess = { workspace = true }
 # `connect_imap` takes `pimalaya_stream::sasl::Sasl` / `tls::Tls` from the 0.0.1
 # line (what io-email 0.1 depends on). Needed to build the credentials.
 pimalaya-stream = { version = "0.0.1", default-features = false }
-# xberg is used for real attachment/text extraction and (under the `rag`
-# feature) for the chunking config type. Optional so the default IMAP/Maildir
-# build stays lean.
-xberg = { workspace = true, optional = true }
+regex = { workspace = true }
+secrecy = { workspace = true }
 
 # Core
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-futures = { workspace = true, features = ["std"] }
-anyhow = { workspace = true }
-# Native (LocalFull) session service: opaque refs, content-free digests and
-# zeroizing the plaintext handed to the native viewer.
-blake3 = { workspace = true }
-uuid = { workspace = true }
-zeroize = { workspace = true }
-chrono = { version = "0.4", features = ["clock", "serde"] }
-url = { version = "2", features = ["serde"] }
-secrecy = { workspace = true }
-async-trait = { workspace = true }
-regex = { workspace = true }
 toml = { workspace = true }
-mail-parser = "0.11"
-gethostname = { workspace = true }
-mime_guess = { workspace = true }
+url = { version = "2", features = ["serde"] }
+uuid = { workspace = true }
+# xberg is used for real attachment/text extraction and (under the `rag`
+# feature) for the chunking config type. Optional so the default IMAP/Maildir
+# build stays lean.
+xberg = { workspace = true, optional = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
