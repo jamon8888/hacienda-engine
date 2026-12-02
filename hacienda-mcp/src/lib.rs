@@ -450,7 +450,7 @@ impl HaciendaMcp {
         Parameters(_): Parameters<EmptyParams>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let report = hacienda_core::capabilities::report(
-            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_VERSION").into(),
             false,
             hacienda_core::capabilities::cached_onnx_runtime_status(),
             false,

@@ -20,6 +20,7 @@ use argon2::{
     Argon2,
 };
 use rand::{rngs::OsRng, RngCore};
+use serde::Serialize;
 use std::fmt;
 use thiserror::Error;
 
@@ -40,7 +41,7 @@ pub enum ApiKeyError {
 }
 
 /// A generated API key pair: the raw key (shown once) and its stored hashes.
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
 pub struct ApiKeyPair {
     /// The raw key, shown to the user exactly once. Format: `hcd_live_<base62>`.
     pub raw_key: String,

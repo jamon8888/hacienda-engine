@@ -60,11 +60,17 @@ extend-exclude = [
 [default.extend-words]
 hacienda = "hacienda"
 xberg = "xberg"
+# French-language material in the VPS harness install guide and agent instructions.
+fonction = "fonction"
+pointeur = "pointeur"
+Garanties = "Garanties"
 pii = "pii"
 cli = "cli"
 mcp = "mcp"
 fpe = "fpe"
 drl = "drl"
+# Jackson's `ser` package is intentionally used by the generated Java/Kotlin serializers.
+ser = "ser"
 # Prefix on Parallel Task API run IDs (`trun_<id>`), not the English word "trun".
 trun = "trun"
 # US Employer Identification Number, not a typo for "IN".
@@ -145,6 +151,29 @@ authentification = "authentification"
 Distincte = "Distincte"
 objet = "objet"
 remplacement = "remplacement"
+# French identifiers and prose added with the PII regex hardening suite
+# (hacienda-core/tests/pii_francais.rs and pii/**). The English-only
+# dictionary suggests incorrect "corrections" for all of these.
+Formes = "Formes"
+IIN = "IIN"
+accepte = "accepte"
+algorithme = "algorithme"
+algorithmes = "algorithmes"
+candidat = "candidat"
+commun = "commun"
+controle = "controle"
+correspondance = "correspondance"
+corse = "corse"
+entite = "entite"
+entites = "entites"
+entreprise = "entreprise"
+exemple = "exemple"
+groupe = "groupe"
+groupes = "groupes"
+somme = "somme"
+structurels = "structurels"
+termine = "termine"
+variantes = "variantes"
 
 [default.extend-identifiers]
 # "EIN" (Employer Identification Number, US tax ID) is a real identifier used verbatim in
