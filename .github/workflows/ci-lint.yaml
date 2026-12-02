@@ -16,6 +16,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Read pinned Alef version
+        id: alef-pin
+        run: |
+          version="$(sed -n 's/^alef_version[[:space:]]*=[[:space:]]*"\([^\"]*\)".*/\1/p' alef.toml | head -1)"
+          [[ -n "$version" ]] || { echo "::error::alef_version not found in alef.toml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Alef
+        uses: xberg-io/actions/install-alef@v1
+        with:
+          version: ${{ steps.alef-pin.outputs.version }}
+
+      - name: Verify generated Alef outputs
+        run: alef verify --exit-code
+
       - name: Install Tauri Linux dependencies
         run: |
           sudo apt-get update
