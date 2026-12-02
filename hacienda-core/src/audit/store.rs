@@ -137,10 +137,10 @@ pub trait AuditStore: Send + Sync {
 
     /// Every seal `tenant` can see, oldest first.
     ///
-    /// The seals form a hash chain. Pass the slice to [`verify_seal_chain`] to confirm
-    /// that no seal was altered and that no leading seal was removed. Removal of the
-    /// newest seal is not detected; compare the last seal's `seal_hash` with an
-    /// independently retained expected tip.
+    /// The seals form an unkeyed hash chain. Pass the slice to [`verify_seal_chain`] to
+    /// check its internal integrity and links; this alone cannot detect truncation because
+    /// an actor able to rewrite stored seals can recompute their hashes. Detecting removal
+    /// of either end requires an independently retained trusted anchor, such as an expected tip.
     async fn seals(&self, tenant: &TenantId) -> Result<Vec<SegmentSeal>, AuditError>;
 
     /// Verify `tenant`'s open segment, every sealed segment, and the links between them.

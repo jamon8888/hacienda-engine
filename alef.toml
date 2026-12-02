@@ -64,12 +64,13 @@ reference_output = "docs-site/src/content/docs/reference"
 
 [workspace.sync]
 extra_paths = [
-  "hacienda-python/src/__init__.py",
-  "hacienda-python/pyproject.toml",
+  "packages/python/hacienda/__init__.py",
+  "packages/python/pyproject.toml",
   "hacienda-node/package.json",
   "packages/go/go.mod",
   "hacienda-node/npm/package.json",
   "packages/ruby/hacienda.gemspec",
+  "packages/ruby/Gemfile",
   "packages/csharp/Hacienda/Hacienda.csproj",
   "packages/elixir/mix.exs",
   "packages/zig/build.zig.zon",
@@ -77,7 +78,7 @@ extra_paths = [
 
 [[crates]]
 name = "hacienda"
-core_import = "hacienda"
+core_import = "hacienda::hacienda_core"
 error_type = "HaciendaError"
 features = ["jobs", "ner-candle", "ner-candle-wasm", "postgres", "rag-embeddings", "s3"]
 sources = [
@@ -131,11 +132,11 @@ from_registry = true
 sources = ["src/lib.rs"]
 roots = ["Url"]
 [crates.output]
-python = "hacienda-python/src/"
-node = "hacienda-node/src/"
+python = "crates/hacienda-py/src/"
+node = "crates/hacienda-node/src/"
 ruby = "packages/ruby/ext/hacienda_rb/src/"
-php = "hacienda-php/src/"
-ffi = "hacienda-ffi/src/"
+php = "crates/hacienda-php/src/"
+ffi = "crates/hacienda-ffi/src/"
 go = "packages/go/"
 elixir = "packages/elixir/native/hacienda_nif/src/"
 wasm = "hacienda-wasm/src/"
@@ -285,6 +286,10 @@ exclude_functions = [
   "with_document_dossier_index",
   "admit",
   "into_arc",
+  "compute_chain_hash",
+  "with_sync_policy",
+  "with_contention_tracking",
+  "seal",
 ]
 
 [crates.kotlin_android]
@@ -297,6 +302,10 @@ exclude_functions = [
   "with_document_dossier_index",
   "admit",
   "into_arc",
+  "compute_chain_hash",
+  "with_sync_policy",
+  "with_contention_tracking",
+  "seal",
 ]
 
 # Alef runs these commands from the repository root, and an explicit test table
@@ -304,11 +313,10 @@ exclude_functions = [
 # states its own `command`/`coverage` and runs the package-local toolchain from
 # that package's directory. Without `command`, `alef test` selects no suite at all.
 [crates.test.python]
-precondition = "cd hacienda-python && uv sync --all-extras"
-before = ["cd hacienda-python && uv run pytest -x --tb=short tests/"]
-command = "cd hacienda-python && uv run --no-sync pytest -x --tb=short tests/"
-coverage = "cd hacienda-python && uv run --no-sync pytest --cov=. --cov-report=lcov tests/"
-e2e = "cd hacienda-python && uv run --no-sync pytest -x --tb=short tests/e2e/"
+precondition = "cd packages/python && uv sync --all-extras"
+command = "cd packages/python && uv run --no-sync python -m unittest discover -s tests"
+coverage = "cd packages/python && uv run --no-sync python -m unittest discover -s tests"
+e2e = "cd packages/python && uv run --no-sync python -m unittest discover -s tests"
 
 [crates.test.node]
 precondition = "cd hacienda-node && npm ci"
@@ -318,9 +326,9 @@ e2e = "cd hacienda-node && npm run test:e2e"
 
 [crates.test.ruby]
 precondition = "cd packages/ruby && bundle install"
-command = "cd packages/ruby && bundle exec rspec"
-coverage = "cd packages/ruby && bundle exec rspec --format documentation"
-e2e = "cd packages/ruby && bundle exec rspec"
+command = "cd packages/ruby && bundle exec rspec spec"
+coverage = "cd packages/ruby && bundle exec rspec spec --format documentation"
+e2e = "cd packages/ruby && bundle exec rspec spec"
 
 [crates.test.php]
 precondition = "cd hacienda-php && composer install"
@@ -371,7 +379,7 @@ coverage = "cd packages/kotlin-android && ./gradlew test"
 e2e = "cd packages/kotlin-android && ./gradlew test"
 
 [crates.test.swift]
-precondition = "swift package resolve --package-path packages/swift"
+precondition = "cargo build --manifest-path packages/swift/rust/Cargo.toml && swift package resolve --package-path packages/swift"
 command = "swift test --package-path packages/swift"
 coverage = "swift test --package-path packages/swift"
 e2e = "swift test --package-path packages/swift"

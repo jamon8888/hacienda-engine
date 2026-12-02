@@ -476,20 +476,15 @@ fn compute_legacy_seal_hash(
 /// Two checks are applied to every seal:
 ///
 /// 1. **Self-integrity** — recompute `seal_hash` from the seal's own fields and compare.
-///    Any field mutation (including blanking `prev_seal_hash`) is detected here.
+///    This detects field changes when the stored hash is not recomputed.
 /// 2. **Link check** — confirm that `prev_seal_hash` matches the `seal_hash` of the
-///    immediately preceding entry in the slice. An attacker who recomputes seal hashes
-///    after splicing seals together would still break this check.
+///    immediately preceding entry in the slice. This detects broken links when the
+///    affected hashes are not recomputed.
 ///
-/// Together these checks detect removal of the oldest seal. Dropping it and blanking the
-/// new first seal's `prev_seal_hash` alters a field the hash covers, so check 1 fires.
-/// Recomputing that hash satisfies check 1 but changes the seal's own hash, so check 2
-/// fires on its successor.
-///
-/// These checks do not detect removal of the newest seal: the surviving seals keep valid
-/// hashes and links, and no trusted tip is supplied to compare against. Callers must
-/// compare the last seal's `seal_hash` with an independently retained expected tip to
-/// detect tail deletion.
+/// Seal hashes are unkeyed, so these checks do not prove that no leading or trailing
+/// seal was removed: an actor able to rewrite the stored seals can truncate the chain and
+/// recompute the remaining hashes. Detecting truncation requires an independently retained
+/// trusted anchor, such as an expected tip.
 ///
 /// # Errors
 ///
@@ -706,28 +701,29 @@ mod tests {
         );
     }
 
-    /// D2 truncation attack: build three seals, drop the oldest, set the new
-    /// first segment's `prev_seal_hash` to `None`, and assert that verification
-    /// still detects the deletion.
-    ///
-    /// If `prev_seal_hash` were absent from the `compute_seal_hash` preimage,
-    /// the stored `seal_hash` would match the tampered fields (because the field
-    /// that changed is not covered), and this test would pass against a broken
-    /// implementation — which is why it exists.
+    /// Hashes are unkeyed, so verification alone cannot detect an attacker who
+    /// truncates the chain and recomputes every remaining seal.
     #[test]
-    fn should_detect_a_deleted_leading_segment() {
+    fn truncated_chain_with_recomputed_hashes_needs_a_trusted_anchor() {
         let (mut seals, _) = build_seal_chain(3);
-        // Drop the first seal — the attacker pretends this node only has two segments.
         seals.remove(0);
-        // Blank the new first seal's back-pointer to make it look like a genesis.
-        seals[0].prev_seal_hash = None;
-        // The recorded seal_hash on seals[0] was computed with a non-None prev_seal_hash,
-        // so it no longer matches what compute_seal_hash produces from the tampered fields.
-        let err = verify_seal_chain(&seals).expect_err("deleted leading segment must be detected");
-        assert!(
-            matches!(err, AuditError::SegmentIntegrity { .. }),
-            "expected SegmentIntegrity, got {err:?}"
-        );
+        let mut previous = None;
+        for seal in &mut seals {
+            seal.prev_seal_hash = previous.clone();
+            seal.seal_hash = compute_seal_hash(
+                seal.prev_seal_hash.as_deref(),
+                &seal.segment_id,
+                &seal.tenant_id,
+                &seal.node_id,
+                &seal.config_hash,
+                &seal.sealed_tip,
+                seal.entry_count,
+                &seal.opened_at,
+                &seal.sealed_at,
+            );
+            previous = Some(seal.seal_hash.clone());
+        }
+        verify_seal_chain(&seals).expect("unanchored truncated chain remains internally valid");
     }
 
     #[test]

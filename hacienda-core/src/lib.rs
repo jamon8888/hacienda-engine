@@ -67,6 +67,21 @@ pub mod store;
 // call site (`crates/hacienda-wasm/src/lib.rs`) uncompilable.
 pub mod tenancy;
 
+pub use audit::*;
+pub use auth::*;
+pub use capabilities::*;
+pub use compliance::*;
+pub use editor_projection::*;
+pub use glossary::*;
+pub use jobs::*;
+pub use pii::*;
+pub use redaction::pseudonym::TenantPseudonymiserRegistry;
+pub use redaction::*;
+pub use reveal_ticket::*;
+pub use review::*;
+pub use tenancy::*;
+pub use xberg_surface::*;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub use auth::{AuthContext, AuthzError, Caller, Capability, CapabilitySet};
 #[cfg(not(target_arch = "wasm32"))]

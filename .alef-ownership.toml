@@ -17,6 +17,8 @@ owned_paths = [
   "config.m4",
   "crates/hacienda-ffi/cmake/hacienda-ffi-config.cmake",
   "crates/hacienda-node/README.md",
+  "crates/hacienda-node/binding.cjs",
+  "crates/hacienda-node/index.mjs",
   "crates/hacienda-wasm/README.md",
   "docs-site/src/content/docs/reference/api-c.md",
   "docs-site/src/content/docs/reference/api-csharp.md",

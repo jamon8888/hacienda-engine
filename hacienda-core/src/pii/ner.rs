@@ -6,6 +6,7 @@
 
 use crate::pii::types::{ModelEntity, PiiCategory};
 use crate::pii::PiiError;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use xberg::text::ner::NerBackend;
 use xberg::types::entity::{Entity, EntityCategory};
@@ -30,7 +31,7 @@ pub(crate) const DEFAULT_CATEGORIES: &[EntityCategory] = &[
 /// silently report whichever loaded first. It also separates "a model is loaded"
 /// from "that model has a pinned registry id" — an unpinned/private model from
 /// `from_candle_local` is still model-backed even though it has no id to report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NerRuntimeState {
     /// A real model backend is loaded (native Candle or wasm Candle), whether or
     /// not it carries a pinned registry id.

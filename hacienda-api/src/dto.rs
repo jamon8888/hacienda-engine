@@ -1056,20 +1056,20 @@ pub struct InfoResponse {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CapabilityStatusDto {
     /// Stable capability identifier used by API, CLI, and MCP clients.
-    pub name: &'static str,
+    pub name: String,
     /// Whether the capability is present in this binary.
     pub compiled: bool,
     /// Whether its known runtime prerequisites are currently available.
     pub runtime_ready: bool,
     /// Client-safe explanation when the capability is unavailable or needs setup.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<&'static str>,
+    pub reason: Option<String>,
 }
 
 /// Response from `GET /capabilities`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CapabilitiesResponse {
-    pub version: &'static str,
+    pub version: String,
     pub capabilities: Vec<CapabilityStatusDto>,
     /// `presets_only` means requests can validate preset metadata but cannot run ONNX
     /// re-embedding jobs; `real` means the embedding feature is compiled in.

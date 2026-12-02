@@ -115,3 +115,18 @@ impl Job {
         crate::tenancy::DEFAULT_TENANT.to_owned()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Job;
+
+    #[test]
+    fn legacy_job_without_tenant_id_defaults_to_default_tenant() {
+        let job: Job = serde_json::from_str(
+            r#"{"id":"job-1","status":"queued","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .expect("legacy job should deserialize");
+
+        assert_eq!(job.tenant_id, crate::tenancy::DEFAULT_TENANT);
+    }
+}
