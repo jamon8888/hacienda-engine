@@ -26,6 +26,10 @@ build/
 # Rust
 rust-toolchain.toml
 .cargo/
+!/.cargo/
+/.cargo/*
+!/.cargo/config.toml
+!/rust-toolchain.toml
 
 # Python
 __pycache__/
