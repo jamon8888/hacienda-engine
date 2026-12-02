@@ -70,7 +70,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "10.15"
-      # libz-sys needs zlibstatic.lib; the hosted vcpkg port does not provide it.
+      # Build libz-sys's bundled zlib; xberg-libwpd links a target-matched vcpkg archive.
       VCPKGRS_DISABLE: "1"
     steps:
       - uses: actions/checkout@v4
@@ -93,6 +93,28 @@ jobs:
       - name: Install protoc (Windows)
         if: runner.os == 'Windows'
         run: choco install protoc -y --no-progress
+
+      - name: Install zlib (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+          $sourceTriplet = if ('${{ matrix.name }}' -eq 'windows-arm64') { 'arm64-windows-static-md' } else { 'x64-windows-static-md' }
+          & (Join-Path $vcpkgRoot 'vcpkg.exe') install "zlib:$sourceTriplet"
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg failed to install zlib:$sourceTriplet" }
+
+          $sourceDir = Join-Path $vcpkgRoot "installed\$sourceTriplet\lib"
+          $zlib = Get-ChildItem $sourceDir -Filter '*.lib' |
+            Where-Object { $_.BaseName -in @('zlibstatic', 'zlib', 'zs', 'z', 'libzlibstatic', 'libzlib', 'libzs', 'libz') } |
+            Select-Object -First 1
+          if (-not $zlib) { throw "No static zlib library found in $sourceDir" }
+
+          # xberg-libwpd currently probes this x64-named location for every MSVC target.
+          $expectedDir = Join-Path $vcpkgRoot 'installed\x64-windows-static-md\lib'
+          New-Item -ItemType Directory -Path $expectedDir -Force | Out-Null
+          $expectedLib = Join-Path $expectedDir 'zlibstatic.lib'
+          if ($zlib.FullName -ne $expectedLib) { Copy-Item $zlib.FullName $expectedLib -Force }
+          Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_ROOT=$vcpkgRoot"
 
       # CMake's inherited MACOSX_DEPLOYMENT_TARGET is overridden by the
       # Rust target flags in native build dependencies; force it in CMake's
