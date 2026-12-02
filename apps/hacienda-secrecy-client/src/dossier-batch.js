@@ -33,7 +33,8 @@ export async function runDossierBatch(entries, { isCancelled, onStart, ingest, o
       onSuccess(entry, result);
     } catch (error) {
       failed += 1;
-      if (onFailure(entry, error) === "outcome_uncertain") uncertain += 1;
+      const reason = onFailure(entry, error);
+      if (reason === "outcome_uncertain" || reason === "ingestion_timeout") uncertain += 1;
     }
     completed += 1;
   }

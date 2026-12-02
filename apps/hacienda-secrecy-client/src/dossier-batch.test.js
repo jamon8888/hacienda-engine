@@ -69,3 +69,16 @@ test("uncertain outcomes are counted separately", async () => {
   assert.equal(result.failed, 1);
   assert.equal(result.uncertain, 1);
 });
+
+test("ingestion timeouts are counted as uncertain outcomes", async () => {
+  const result = await runDossierBatch([{ reference: "timed-out" }], {
+    isCancelled: () => false,
+    onStart: () => {},
+    ingest: async () => { throw new Error("timeout"); },
+    onSuccess: () => {},
+    onFailure: () => "ingestion_timeout",
+  });
+
+  assert.equal(result.failed, 1);
+  assert.equal(result.uncertain, 1);
+});
