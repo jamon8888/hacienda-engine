@@ -13,6 +13,7 @@ use std::str::FromStr;
 
 use crate::audit::entry::AuditEntry;
 use crate::audit::error::AuditError;
+use serde::{Deserialize, Serialize};
 
 // ── AuditCursor ───────────────────────────────────────────────────────────────
 
@@ -36,7 +37,7 @@ use crate::audit::error::AuditError;
 /// it back with [`FromStr`], never construct one. It is not a stable public encoding, and
 /// a hand-built cursor whose index has been nudged forwards would skip entries without
 /// anything noticing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditCursor {
     /// The segment holding the entry this cursor names.
     pub segment_id: String,
@@ -87,7 +88,7 @@ impl FromStr for AuditCursor {
 // ── AuditPage ─────────────────────────────────────────────────────────────────
 
 /// One page of audit history, oldest entry first.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditPage {
     /// The entries on this page, in chain order.
     pub entries: Vec<AuditEntry>,

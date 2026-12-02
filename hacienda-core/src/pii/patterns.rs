@@ -39,7 +39,7 @@ pub fn builtin_patterns() -> Vec<PatternMeta> {
             "[NIR:****]",
         )
         .with_validator(validators::validate_fr_nir)
-        .with_context(&["numéro", "sécurité", "sociale", "carte", "vitale", "nir", "insee"]),
+        .with_static_context(&["numéro", "sécurité", "sociale", "carte", "vitale", "nir", "insee"]),
         // French SIRET (14 digits) — Luhn plus a label or the canonical
         // 3-3-3-5 grouping. Registered before SIREN, though the word boundary
         // already stops SIREN from claiming the first nine digits of a SIRET.
@@ -51,7 +51,7 @@ pub fn builtin_patterns() -> Vec<PatternMeta> {
         )
         .with_validator(validators::validate_fr_siret)
         .with_anchor(validators::anchor_fr_siret)
-        .with_context(&["siret", "siren", "rcs", "euid", "établissement"]),
+        .with_static_context(&["siret", "siren", "rcs", "euid", "établissement"]),
         // French SIREN (9 digits) — Luhn plus a *label*, never grouping alone.
         PatternMeta::new(
             PiiCategory::FrSiren,
@@ -61,7 +61,7 @@ pub fn builtin_patterns() -> Vec<PatternMeta> {
         )
         .with_validator(validators::validate_fr_siren)
         .with_anchor(validators::anchor_fr_siren)
-        .with_context(&["siren", "siret", "rcs", "euid", "société"]),
+        .with_static_context(&["siren", "siret", "rcs", "euid", "société"]),
         // IBAN (general) — at least 15 characters after the country code. Track: precision
         // upgrade ported from presidio-rs (MIT) — a shape-only match here used to redact
         // any IBAN-looking string at full confidence; `validate_iban`'s ISO 13616 mod-97
@@ -76,7 +76,7 @@ pub fn builtin_patterns() -> Vec<PatternMeta> {
         )
         .with_base_confidence(0.3)
         .with_validator(validators::validate_iban)
-        .with_context(&["iban", "bank", "account", "transfer", "swift"]),
+        .with_static_context(&["iban", "bank", "account", "transfer", "swift"]),
         // SSN (US). `validate_us_ssn` only rejects structurally-impossible numbers (area
         // 000/666/9xx, group 00, serial 0000) — an SSN has no checksum that can positively
         // confirm it, so a plausible-but-unverified number keeps `base_confidence` (0.85,
@@ -109,7 +109,7 @@ pub fn builtin_patterns() -> Vec<PatternMeta> {
         .with_base_confidence(0.3)
         .with_validator(validators::validate_credit_card)
         .with_retry_shorter()
-        .with_context(&[
+        .with_static_context(&[
             "credit",
             "card",
             "visa",
@@ -145,7 +145,7 @@ pub fn builtin_patterns() -> Vec<PatternMeta> {
             "[IP]",
         )
         .with_anchor(validators::anchor_ipv4)
-        .with_context(&["ip", "address", "ipv4", "ipv6"]),
+        .with_static_context(&["ip", "address", "ipv4", "ipv6"]),
         // IPv6 address (full form)
         PatternMeta::new(
             PiiCategory::IpAddress,
@@ -153,7 +153,7 @@ pub fn builtin_patterns() -> Vec<PatternMeta> {
             false,
             "[IP]",
         )
-        .with_context(&["ip", "address", "ipv4", "ipv6"]),
+        .with_static_context(&["ip", "address", "ipv4", "ipv6"]),
         // MAC address
         PatternMeta::new(
             PiiCategory::MacAddress,
@@ -161,7 +161,7 @@ pub fn builtin_patterns() -> Vec<PatternMeta> {
             false,
             "[MAC]",
         )
-        .with_context(&["mac", "address"]),
+        .with_static_context(&["mac", "address"]),
         // URL
         PatternMeta::new(
             PiiCategory::Url,
@@ -169,7 +169,7 @@ pub fn builtin_patterns() -> Vec<PatternMeta> {
             false,
             "[URL]",
         )
-        .with_context(&["url", "link", "website", "site"]),
+        .with_static_context(&["url", "link", "website", "site"]),
         // US passport number (letter followed by 8 digits)
         PatternMeta::new(
             PiiCategory::PassportNumber,
@@ -196,7 +196,7 @@ pub fn builtin_patterns() -> Vec<PatternMeta> {
         )
         .with_base_confidence(0.5)
         .with_validator(validators::validate_crypto_wallet)
-        .with_context(&["wallet", "btc", "bitcoin", "crypto", "address"]),
+        .with_static_context(&["wallet", "btc", "bitcoin", "crypto", "address"]),
         // Medical record number
         PatternMeta::new(
             PiiCategory::MedicalRecordNumber,
@@ -218,7 +218,7 @@ pub fn builtin_patterns() -> Vec<PatternMeta> {
         )
         .with_base_confidence(0.5)
         .with_validator(validators::validate_vin)
-        .with_context(&[
+        .with_static_context(&[
             "vin",
             "vehicle identification",
             "vehicle identification number",

@@ -92,8 +92,7 @@ fn has_issuer_prefix(digits: &[u32]) -> bool {
     false
 }
 
-/// Credit card: strip separators, require 13-19 digits, a real issuer prefix
-/// at a length that network issues, then Luhn.
+/// Validates card numbers against issued lengths, network prefixes, and Luhn.
 pub fn validate_credit_card(text: &str) -> Option<bool> {
     let digits: Vec<u32> = text.chars().filter_map(|c| c.to_digit(10)).collect();
     if !(13..=19).contains(&digits.len()) || !has_issuer_prefix(&digits) {
