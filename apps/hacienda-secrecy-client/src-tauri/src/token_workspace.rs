@@ -165,6 +165,9 @@ impl TokenWorkspaceState {
             release_active(&mut active, app_data_dir, &workspace_id);
             return Ok(true);
         }
+        if active.is_some() {
+            return Ok(false);
+        }
         drop(active);
 
         let _root_lease = lock_workspace_root(app_data_dir)?;
@@ -174,22 +177,18 @@ impl TokenWorkspaceState {
             return Ok(false);
         };
         revoke_locked(app_data_dir, &workspace_id)?;
-        match fs::remove_file(active_lease_path(app_data_dir, &workspace_id)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "Token workspace was removed but its active lease cannot be released; reload the owning client: {error}"
-                ));
-            }
-        }
+        remove_file_if_exists(&active_metadata_path(app_data_dir, &workspace_id)).map_err(|error| {
+            format!(
+                "Token workspace was removed but its lease metadata cannot be released; reload the owning client: {error}"
+            )
+        })?;
         Ok(true)
     }
 }
 
 fn release_active(active: &mut Option<ActivePublication>, app_data_dir: &Path, workspace_id: &str) {
     active.take();
-    let _ = fs::remove_file(active_lease_path(app_data_dir, workspace_id));
+    let _ = remove_active_files(app_data_dir, workspace_id);
 }
 
 /// Writes token-only editor text as opaque files in a new directory.
@@ -234,7 +233,7 @@ fn publish_partial_with_lease(
     lock_options.read(true).write(true).create_new(true);
     set_private_file_options(&mut lock_options);
     let lease_path = active_lease_path(app_data_dir, &publication_ref);
-    let mut lease = lock_options.open(&lease_path).map_err(|error| {
+    let lease = lock_options.open(&lease_path).map_err(|error| {
         format!(
             "Could not lock token workspace {}: {error}",
             lease_path.display()
@@ -251,9 +250,16 @@ fn publish_partial_with_lease(
         version_ref: version_ref.to_owned(),
     })
     .map_err(|error| format!("Could not encode token workspace lease metadata: {error}"))?;
-    lease
+    // Windows cannot read the lease file while another process holds its OS lock.
+    let mut metadata_options = OpenOptions::new();
+    metadata_options.write(true).create_new(true);
+    set_private_file_options(&mut metadata_options);
+    let mut metadata_file = metadata_options
+        .open(active_metadata_path(app_data_dir, &publication_ref))
+        .map_err(|error| format!("Could not create token workspace lease metadata: {error}"))?;
+    metadata_file
         .write_all(&metadata)
-        .and_then(|()| lease.sync_all())
+        .and_then(|()| metadata_file.sync_all())
         .map_err(|error| format!("Could not persist token workspace lease metadata: {error}"))?;
     let staging = workspace_root.join(format!(".staging-{publication_ref}"));
     let destination = workspace_root.join(format!("partial-{publication_ref}"));
@@ -441,14 +447,14 @@ fn find_saved_version_workspace(
         if !is_workspace_id(&id) {
             continue;
         }
-        let path = active_lease_path(app_data_dir, &id);
+        let path = active_metadata_path(app_data_dir, &id);
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| format!("Token workspace lease cannot be inspected: {error}"))?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err("Token workspace lease is unsafe".to_owned());
         }
         let bytes = fs::read(&path)
-            .map_err(|error| format!("Token workspace lease cannot be read: {error}"))?;
+            .map_err(|error| format!("Token workspace lease metadata cannot be read: {error}"))?;
         let lease: LeaseMetadata = serde_json::from_slice(&bytes).map_err(|_| {
             "An active token workspace cannot be matched to the saved version; revoke it manually".to_owned()
         })?;
@@ -562,6 +568,7 @@ fn cleanup_previous_locked(app_data_dir: &Path) -> Result<bool, String> {
             }
             drop(lease);
             let _ = fs::remove_file(lease_path);
+            let _ = fs::remove_file(active_metadata_path(app_data_dir, id));
         }
     }
     for entry in fs::read_dir(&root).map_err(|error| {
@@ -606,7 +613,9 @@ fn cleanup_previous_locked(app_data_dir: &Path) -> Result<bool, String> {
         )?;
         if let Err(error) = lease.try_lock() {
             if matches!(error, std::fs::TryLockError::WouldBlock) {
-                active_workspace_exists = true;
+                let has_workspace = root.join(format!("partial-{id}")).exists()
+                    || root.join(format!(".staging-{id}")).exists();
+                active_workspace_exists |= has_workspace;
                 continue;
             }
             return Err(format!(
@@ -624,7 +633,42 @@ fn cleanup_previous_locked(app_data_dir: &Path) -> Result<bool, String> {
                     path.display()
                 )
             })?;
+            remove_file_if_exists(&active_metadata_path(app_data_dir, &id)).map_err(|error| {
+                format!("Token workspace lease metadata cannot be removed: {error}")
+            })?;
         }
+    }
+    for entry in fs::read_dir(&root)
+        .map_err(|error| format!("Token workspace directory cannot be read: {error}"))?
+    {
+        let entry =
+            entry.map_err(|error| format!("Token workspace entry cannot be read: {error}"))?;
+        let Some(id) = entry
+            .file_name()
+            .to_string_lossy()
+            .strip_prefix(".metadata-")
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !is_workspace_id(&id) {
+            continue;
+        }
+        let has_workspace = root.join(format!("partial-{id}")).exists()
+            || root.join(format!(".staging-{id}")).exists();
+        if has_workspace && active_lease_path(app_data_dir, &id).exists() {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            format!("Token workspace lease metadata cannot be inspected: {error}")
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("Token workspace lease metadata is unsafe".to_owned());
+        }
+        fs::remove_file(path).map_err(|error| {
+            format!("Token workspace lease metadata cannot be removed: {error}")
+        })?;
     }
     Ok(active_workspace_exists)
 }
@@ -633,6 +677,25 @@ fn active_lease_path(app_data_dir: &Path, workspace_id: &str) -> std::path::Path
     app_data_dir
         .join("token-workspaces")
         .join(format!(".active-{workspace_id}"))
+}
+
+fn active_metadata_path(app_data_dir: &Path, workspace_id: &str) -> std::path::PathBuf {
+    app_data_dir
+        .join("token-workspaces")
+        .join(format!(".metadata-{workspace_id}"))
+}
+
+fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_active_files(app_data_dir: &Path, workspace_id: &str) -> std::io::Result<()> {
+    remove_file_if_exists(&active_lease_path(app_data_dir, workspace_id))?;
+    remove_file_if_exists(&active_metadata_path(app_data_dir, workspace_id))
 }
 
 fn lock_workspace_root(app_data_dir: &Path) -> Result<std::fs::File, String> {
