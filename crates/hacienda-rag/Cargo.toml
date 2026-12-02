@@ -47,46 +47,43 @@ lancedb = [
 ]
 
 [dependencies]
+# Keep Arrow on LanceDB's 58.x API line while allowing DataFusion's compatible
+# patch release to resolve one shared Arrow version.
+arrow-array = { version = "58.0.0", optional = true }
+arrow-schema = { version = "58.0.0", optional = true }
 async-trait = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
-xberg = { workspace = true }
-
-# Postgres backend (Phase 12). Gated behind the `postgres` feature.
-sqlx = { workspace = true, optional = true }
-# pgvector's `sqlx` feature registers `pgvector::Vector` as a sqlx-encodable
-# Postgres `vector` column type. Not a workspace dependency yet (this is its
-# first consumer in the workspace).
-pgvector = { version = "=0.4.2", features = ["sqlx"], optional = true }
-uuid = { workspace = true, optional = true, features = ["v5"] }
-chrono = { workspace = true, optional = true }
-# Streaming answer synthesis (Phase 12 Track 3). Gated behind the `streaming` feature.
-liter-llm = { workspace = true, optional = true }
-futures = { workspace = true, optional = true }
 # blake3 digests the redacted payload handed to the LLM transport, for the deferred
 # P6 "content sent to an LLM" audit (issue #148) — the audit stores hash + reference,
 # never raw content. Gated behind `streaming` with the rest of `stream.rs`.
 blake3 = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true, features = ["rt", "sync"] }
+chrono = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+# 0.37 is selected because upstream xberg requires half 2.7.x; older LanceDB
+# releases pin half 2.4.x and cannot resolve beside it.
+lancedb = { version = "=0.37.1", optional = true, default-features = false }
+# Streaming answer synthesis (Phase 12 Track 3). Gated behind the `streaming` feature.
+liter-llm = { workspace = true, optional = true }
+# pgvector's `sqlx` feature registers `pgvector::Vector` as a sqlx-encodable
+# Postgres `vector` column type. Not a workspace dependency yet (this is its
+# first consumer in the workspace).
+pgvector = { version = "=0.4.2", features = ["sqlx"], optional = true }
 # Embedded SQLite graph backend (`sqlite-graph` feature). rusqlite 0.41 uses
 # libsqlite3-sys 0.39.x, whose bundled SQLite 3.54.1 is patched for
 # RUSTSEC-2026-0459; sqlx 0.9 is required so sqlx-sqlite accepts that sys version.
 # `bundled` keeps CI independent of the host SQLite and guarantees JSON1.
 rusqlite = { version = "0.41", optional = true, features = ["bundled"] }
-# 0.37 is selected because upstream xberg requires half 2.7.x; older LanceDB
-# releases pin half 2.4.x and cannot resolve beside it.
-lancedb = { version = "=0.37.1", optional = true, default-features = false }
-# Keep Arrow on LanceDB's 58.x API line while allowing DataFusion's compatible
-# patch release to resolve one shared Arrow version.
-arrow-array = { version = "58.0.0", optional = true }
-arrow-schema = { version = "58.0.0", optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+# Postgres backend (Phase 12). Gated behind the `postgres` feature.
+sqlx = { workspace = true, optional = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, optional = true, features = ["rt", "sync"] }
+tracing = { workspace = true }
+uuid = { workspace = true, optional = true, features = ["v5"] }
+xberg = { workspace = true }
 
 [dev-dependencies]
-# "time" backs `tokio::time::timeout` in the egress-audit non-blocking regression test
-# (stream.rs, issue #148).
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 # Proof, in the live-Postgres test suite, that this crate's 0100+ migrations
 # and hacienda-core's own 0001-0099 migrations can run against one shared
 # database without a `_sqlx_migrations` version collision (see
@@ -94,3 +91,6 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time
 # depend on hacienda-rag, so this is a one-way, test-only edge.
 hacienda-core = { path = "../../hacienda-core", features = ["postgres"] }
 tempfile = { workspace = true }
+# "time" backs `tokio::time::timeout` in the egress-audit non-blocking regression test
+# (stream.rs, issue #148).
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }

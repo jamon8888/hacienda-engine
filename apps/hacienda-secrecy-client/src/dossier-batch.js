@@ -15,3 +15,35 @@ export function shouldStopDossierBatch(cancelled, completed, total) {
 export function shouldStartDossierBatchEntry(cancelled) {
   return !cancelled;
 }
+
+export async function runDossierBatch(entries, { isCancelled, onStart, ingest, onSuccess, onFailure }) {
+  let ready = 0;
+  let needsReview = 0;
+  let failed = 0;
+  let uncertain = 0;
+  let completed = 0;
+
+  for (const [index, entry] of entries.entries()) {
+    if (!shouldStartDossierBatchEntry(isCancelled())) break;
+    onStart(entry, index, entries.length);
+    try {
+      const result = await ingest(entry, index);
+      if (result.review_required) needsReview += 1;
+      else ready += 1;
+      onSuccess(entry, result);
+    } catch (error) {
+      failed += 1;
+      if (onFailure(entry, error) === "outcome_uncertain") uncertain += 1;
+    }
+    completed += 1;
+  }
+
+  return {
+    ready,
+    needsReview,
+    failed,
+    uncertain,
+    completed,
+    stopped: shouldStopDossierBatch(isCancelled(), completed, entries.length),
+  };
+}

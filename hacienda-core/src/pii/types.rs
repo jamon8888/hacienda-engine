@@ -14,9 +14,21 @@ pub enum PiiCategory {
     PassportNumber,
     DriversLicense,
     /// EU intra-community VAT number: a 2-letter member-state code (`EL` for Greece,
-    /// not `GR`) followed by up to 12 digits. Added for Track C2 — the French client
-    /// base's most common gap between the browser's 9 regexes and the Rust set.
+    /// not `GR`) followed by a country-specific body — digits for most states,
+    /// alphanumeric for FR, IE, CY and ES. The body is checksummed where the
+    /// state publishes an algorithm (FR/BE/NL/LU) and format-checked elsewhere.
+    /// Added for Track C2 — the French client base's most common gap between
+    /// the browser's 9 regexes and the Rust set.
     EuVat,
+    /// French NIR (numéro de sécurité sociale / carte vitale), INSEE mod-97
+    /// checksum-validated. Distinct from the generic `NationalId` so an
+    /// allowlist can select it without also enabling every national scheme.
+    FrNir,
+    /// French SIREN (9-digit company identifier), Luhn + label-anchored.
+    FrSiren,
+    /// French SIRET (14-digit establishment identifier), Luhn + label or
+    /// canonical 3-3-3-5 grouping anchored.
+    FrSiret,
     NationalId,
     TaxId,
     CreditCard,
@@ -80,11 +92,10 @@ pub struct RegexEntity {
     pub redact_template: String,
     /// Copied from the originating [`PatternMeta::context_words`] at match time, so
     /// [`crate::pii::context::enhance`] can look up this span's context words without
-    /// needing the pattern set that produced it back in scope. `#[serde(skip)]`: a
-    /// `&'static` slice cannot round-trip through serde, and (as with
+    /// needing the pattern set that produced it back in scope. `#[serde(skip)]`: (as with
     /// [`PatternMeta::validator`]) nothing actually (de)serializes `RegexEntity` today.
     #[serde(skip)]
-    pub context_words: &'static [&'static str],
+    pub context_words: Vec<String>,
 }
 
 impl RegexEntity {
@@ -97,7 +108,7 @@ impl RegexEntity {
             confidence: 1.0,
             format_preserving: false,
             redact_template,
-            context_words: &[],
+            context_words: Vec::new(),
         }
     }
 }
@@ -124,10 +135,23 @@ pub struct PatternMeta {
     /// this only guards against a future config-file/API surface silently losing it.
     #[serde(skip)]
     pub validator: Option<fn(&str) -> Option<bool>>,
+    /// Optional check over the *surrounding* text, for identifiers whose
+    /// matched span alone is not enough evidence. The French SIREN/SIRET
+    /// recognizers need a nearby label (`SIRET`, `RCS`, `EUID`) or — for a
+    /// SIRET only — the canonical 3-3-3-5 grouping: Luhn passes roughly one
+    /// arbitrary string in ten, so an unanchored 9-digit run would redact
+    /// French money amounts. Signature: (full text, match start, matched span).
+    #[serde(skip)]
+    pub anchor: Option<fn(&str, u32, &str) -> bool>,
+    /// When the validator rejects the whole regex match, retry progressively
+    /// shorter prefixes ending on an ASCII digit. Needed by variable-length
+    /// identifiers (cards) whose greedy regex can absorb an adjacent amount.
+    #[serde(default)]
+    pub retry_shorter: bool,
     /// Words that, found near a match, boost its confidence toward `1.0`
     /// ([`crate::pii::context`]). Empty for patterns with no calibrated context word list.
     #[serde(skip)]
-    pub context_words: &'static [&'static str],
+    pub context_words: Vec<String>,
 }
 
 fn default_base_confidence() -> f32 {
@@ -153,7 +177,9 @@ impl PatternMeta {
             redact_template: redact_template.into(),
             base_confidence: 1.0,
             validator: None,
-            context_words: &[],
+            anchor: None,
+            retry_shorter: false,
+            context_words: Vec::new(),
         }
     }
 
@@ -172,10 +198,29 @@ impl PatternMeta {
         self
     }
 
+    /// Attach a check that sees the full text and the match's byte offset — see
+    /// [`PatternMeta::anchor`]. Runs only after `validator` accepts the match.
+    pub fn with_anchor(mut self, anchor: fn(&str, u32, &str) -> bool) -> Self {
+        self.anchor = Some(anchor);
+        self
+    }
+
+    /// Retry shorter digit-ending prefixes when the validator rejects the
+    /// full regex match — see [`PatternMeta::retry_shorter`].
+    pub fn with_retry_shorter(mut self) -> Self {
+        self.retry_shorter = true;
+        self
+    }
+
     /// Attach the context words that boost this category's confidence when found near a
     /// match — see [`crate::pii::context`].
-    pub fn with_context(mut self, context_words: &'static [&'static str]) -> Self {
+    pub fn with_context(mut self, context_words: Vec<String>) -> Self {
         self.context_words = context_words;
+        self
+    }
+
+    pub(crate) fn with_static_context(mut self, context_words: &[&str]) -> Self {
+        self.context_words = context_words.iter().map(|word| (*word).into()).collect();
         self
     }
 }
