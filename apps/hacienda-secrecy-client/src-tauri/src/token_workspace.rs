@@ -1,32 +1,49 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
     sync::{Arc, Mutex},
+    thread,
+    time::Duration,
 };
 
 #[cfg(unix)]
 use std::fs::File;
 
 #[derive(Clone, Debug, Serialize)]
+/// Metadata for the active, partial token-only handoff.
 pub struct TokenWorkspacePublication {
+    /// Opaque identifier used to revoke this publication.
     pub workspace_id: String,
+    /// Local path shown to the user for manual selection in a client.
     pub path: String,
+    /// Number of tokenized documents included.
     pub document_count: usize,
+    /// Number of selected documents excluded from this partial copy.
     pub excluded_count: usize,
+    /// Always true for this explicitly partial handoff.
     pub partial: bool,
+    /// Opaque vault document reference associated with this copy.
     pub document_ref: String,
+    /// Opaque saved version reference associated with this copy.
     pub version_ref: String,
 }
 
+/// Owns one active publication and its cross-process lease.
 #[derive(Clone, Default)]
 pub struct TokenWorkspaceState(Arc<Mutex<Option<ActivePublication>>>);
 
 struct ActivePublication {
     publication: TokenWorkspacePublication,
     _lease: std::fs::File,
+}
+
+#[derive(Deserialize, Serialize)]
+struct LeaseMetadata {
+    document_ref: String,
+    version_ref: String,
 }
 
 impl TokenWorkspaceState {
@@ -38,23 +55,44 @@ impl TokenWorkspaceState {
             .map_err(|_| "Token workspace state is unavailable".to_owned())
     }
 
+    /// Restores the active publication, clearing it if its directory was deleted.
+    ///
+    /// If no publication is active in this process, removes interrupted snapshots;
+    /// returns an error while another process holds an active publication lease.
     pub fn current_or_cleanup(
         &self,
         app_data_dir: &Path,
     ) -> Result<Option<TokenWorkspacePublication>, String> {
-        let active = self
+        let mut active_state = self
             .0
             .lock()
             .map_err(|_| "Token workspace state is unavailable".to_owned())?;
-        if let Some(active) = active.as_ref() {
-            return Ok(Some(active.publication.clone()));
+        if let Some(publication) = active_state.as_ref() {
+            match fs::symlink_metadata(&publication.publication.path) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    return Ok(Some(publication.publication.clone()));
+                }
+                Ok(_) => return Err("Token workspace path is unsafe".to_owned()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let workspace_id = publication.publication.workspace_id.clone();
+                    release_active(&mut active_state, app_data_dir, &workspace_id);
+                }
+                Err(error) => {
+                    return Err(format!("Token workspace cannot be inspected: {error}"));
+                }
+            }
         }
+        drop(active_state);
         if cleanup_previous(app_data_dir)? {
             return Err("Another process has an active token workspace".to_owned());
         }
         Ok(None)
     }
 
+    /// Publishes one partial copy and retains its lease until that copy is revoked.
+    ///
+    /// A second publication is refused while this process or another process owns
+    /// an active handoff.
     pub fn publish_once(
         &self,
         app_data_dir: &Path,
@@ -84,6 +122,9 @@ impl TokenWorkspaceState {
         Ok(publication)
     }
 
+    /// Revokes the active publication with this ID and releases its lease.
+    ///
+    /// Returns an error when the ID does not identify this process's active copy.
     pub fn revoke(&self, app_data_dir: &Path, workspace_id: &str) -> Result<(), String> {
         let mut active = self
             .0
@@ -101,6 +142,10 @@ impl TokenWorkspaceState {
         Ok(())
     }
 
+    /// Revokes the publication matching a saved document and version.
+    ///
+    /// Searches the shared lease metadata when another process owns the copy.
+    /// Returns `Ok(false)` when no publication matches; filesystem failures are errors.
     pub fn revoke_saved_version(
         &self,
         app_data_dir: &Path,
@@ -111,15 +156,33 @@ impl TokenWorkspaceState {
             .0
             .lock()
             .map_err(|_| "Token workspace state is unavailable".to_owned())?;
-        let Some(publication) = active.as_ref().filter(|active| {
+        if let Some(publication) = active.as_ref().filter(|active| {
             active.publication.document_ref == document_ref
                 && active.publication.version_ref == version_ref
-        }) else {
+        }) {
+            let workspace_id = publication.publication.workspace_id.clone();
+            revoke(app_data_dir, &workspace_id)?;
+            release_active(&mut active, app_data_dir, &workspace_id);
+            return Ok(true);
+        }
+        drop(active);
+
+        let _root_lease = lock_workspace_root(app_data_dir)?;
+        let Some(workspace_id) =
+            find_saved_version_workspace(app_data_dir, document_ref, version_ref)?
+        else {
             return Ok(false);
         };
-        let workspace_id = publication.publication.workspace_id.clone();
-        revoke(app_data_dir, &workspace_id)?;
-        release_active(&mut active, app_data_dir, &workspace_id);
+        revoke_locked(app_data_dir, &workspace_id)?;
+        match fs::remove_file(active_lease_path(app_data_dir, &workspace_id)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "Token workspace was removed but its active lease cannot be released; reload the owning client: {error}"
+                ));
+            }
+        }
         Ok(true)
     }
 }
@@ -171,7 +234,7 @@ fn publish_partial_with_lease(
     lock_options.read(true).write(true).create_new(true);
     set_private_file_options(&mut lock_options);
     let lease_path = active_lease_path(app_data_dir, &publication_ref);
-    let lease = lock_options.open(&lease_path).map_err(|error| {
+    let mut lease = lock_options.open(&lease_path).map_err(|error| {
         format!(
             "Could not lock token workspace {}: {error}",
             lease_path.display()
@@ -183,6 +246,15 @@ fn publish_partial_with_lease(
             lease_path.display()
         )
     })?;
+    let metadata = serde_json::to_vec(&LeaseMetadata {
+        document_ref: document_ref.to_owned(),
+        version_ref: version_ref.to_owned(),
+    })
+    .map_err(|error| format!("Could not encode token workspace lease metadata: {error}"))?;
+    lease
+        .write_all(&metadata)
+        .and_then(|()| lease.sync_all())
+        .map_err(|error| format!("Could not persist token workspace lease metadata: {error}"))?;
     let staging = workspace_root.join(format!(".staging-{publication_ref}"));
     let destination = workspace_root.join(format!("partial-{publication_ref}"));
     fs::create_dir(&staging).map_err(|error| {
@@ -305,6 +377,10 @@ pub fn revoke(app_data_dir: &Path, workspace_id: &str) -> Result<(), String> {
         return Err("Invalid token workspace reference".to_owned());
     }
     let _root_lease = lock_workspace_root(app_data_dir)?;
+    revoke_locked(app_data_dir, workspace_id)
+}
+
+fn revoke_locked(app_data_dir: &Path, workspace_id: &str) -> Result<(), String> {
     let root = app_data_dir.join("token-workspaces");
     reject_symlink(&root)?;
     let workspace = root.join(format!("partial-{workspace_id}"));
@@ -329,6 +405,58 @@ pub fn revoke(app_data_dir: &Path, workspace_id: &str) -> Result<(), String> {
             workspace.display()
         )),
     }
+}
+
+fn find_saved_version_workspace(
+    app_data_dir: &Path,
+    document_ref: &str,
+    version_ref: &str,
+) -> Result<Option<String>, String> {
+    let root = app_data_dir.join("token-workspaces");
+    match fs::symlink_metadata(&root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "Token workspace directory cannot be inspected: {error}"
+            ))
+        }
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err("Token workspace directory is unsafe".to_owned());
+        }
+        Ok(_) => {}
+    }
+    for entry in fs::read_dir(&root)
+        .map_err(|error| format!("Token workspace directory cannot be read: {error}"))?
+    {
+        let entry =
+            entry.map_err(|error| format!("Token workspace entry cannot be read: {error}"))?;
+        let Some(id) = entry
+            .file_name()
+            .to_string_lossy()
+            .strip_prefix(".active-")
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !is_workspace_id(&id) {
+            continue;
+        }
+        let path = active_lease_path(app_data_dir, &id);
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| format!("Token workspace lease cannot be inspected: {error}"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("Token workspace lease is unsafe".to_owned());
+        }
+        let bytes = fs::read(&path)
+            .map_err(|error| format!("Token workspace lease cannot be read: {error}"))?;
+        let lease: LeaseMetadata = serde_json::from_slice(&bytes).map_err(|_| {
+            "An active token workspace cannot be matched to the saved version; revoke it manually".to_owned()
+        })?;
+        if lease.document_ref == document_ref && lease.version_ref == version_ref {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// Removes interrupted staging folders and previously published snapshots at startup.
@@ -534,13 +662,21 @@ fn lock_workspace_root(app_data_dir: &Path) -> Result<std::fs::File, String> {
             path.display()
         )
     })?;
-    lock.try_lock().map_err(|error| {
-        format!(
-            "Token workspace cleanup lock cannot be acquired: {}: {error}",
-            path.display()
-        )
-    })?;
-    Ok(lock)
+    for attempt in 0..10 {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(error) if matches!(error, std::fs::TryLockError::WouldBlock) && attempt < 9 => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Token workspace cleanup lock cannot be acquired: {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    unreachable!("all lock attempts return or exit the loop")
 }
 
 fn open_file_no_follow(options: &mut OpenOptions, path: &Path) -> std::io::Result<std::fs::File> {
@@ -696,8 +832,8 @@ mod tests {
         let contents = std::fs::read_to_string(entries[0].path()).expect("tokenized text");
         assert_eq!(contents, "[PERSON:k1:ABC]");
         assert!(!contents.contains("Client.pdf"));
-        assert!(!std::fs::read_dir(directory)
-            .expect("published files")
+        assert!(!std::fs::read_dir(root.path().join("token-workspaces"))
+            .expect("workspace root")
             .any(|entry| entry
                 .expect("entry")
                 .file_name()
@@ -817,6 +953,31 @@ mod tests {
     }
 
     #[test]
+    fn another_process_save_revokes_the_matching_published_version() {
+        let root = tempfile::tempdir().expect("temporary app data");
+        let first_process = TokenWorkspaceState::default();
+        let second_process = TokenWorkspaceState::default();
+        let projection = [
+            json!({"type":"doc", "content":[{"type":"paragraph", "content":[{"type":"text", "text":"[PERSON:k1:ABC]"}]}]}),
+        ];
+        let publication = first_process
+            .publish_once(root.path(), &projection, 0, "doc_opaque", "ver_opaque")
+            .expect("publication");
+
+        assert!(second_process
+            .revoke_saved_version(root.path(), "doc_opaque", "ver_opaque")
+            .expect("matching save revokes cross-process publication"));
+        assert!(!std::path::Path::new(&publication.path).exists());
+        assert!(first_process
+            .current_or_cleanup(root.path())
+            .expect("refresh state after other-process revocation")
+            .is_none());
+        assert!(second_process
+            .publish_once(root.path(), &projection, 0, "doc_opaque", "new_ver")
+            .is_ok());
+    }
+
+    #[test]
     fn a_second_process_cannot_create_a_copy_while_one_is_active() {
         let root = tempfile::tempdir().expect("temporary app data");
         let first_process = TokenWorkspaceState::default();
@@ -871,5 +1032,26 @@ mod tests {
             .revoke(root.path(), &publication.workspace_id)
             .expect("revoke after reload");
         assert!(workspaces.current().expect("empty state").is_none());
+    }
+
+    #[test]
+    fn restoring_a_deleted_publication_releases_its_active_lease() {
+        let root = tempfile::tempdir().expect("temporary app data");
+        let workspaces = TokenWorkspaceState::default();
+        let projection = [
+            json!({"type":"doc", "content":[{"type":"paragraph", "content":[{"type":"text", "text":"[PERSON:k1:ABC]"}]}]}),
+        ];
+        let publication = workspaces
+            .publish_once(root.path(), &projection, 0, "doc_opaque", "ver_opaque")
+            .expect("publication");
+        std::fs::remove_dir_all(&publication.path).expect("manual deletion");
+
+        assert!(workspaces
+            .current_or_cleanup(root.path())
+            .expect("missing publication is cleared")
+            .is_none());
+        assert!(workspaces
+            .publish_once(root.path(), &projection, 0, "doc_opaque", "ver_opaque")
+            .is_ok());
     }
 }

@@ -3892,7 +3892,15 @@ async fn publish_tokenized_workspace(
         )
     })
     .await
-    .map_err(|_| "Token workspace publication task failed".to_owned())?;
+    .map_err(|error| {
+        eprintln!(
+            "[token-workspace] publication worker failed (task={}, cancelled={}, panicked={})",
+            error.id(),
+            error.is_cancelled(),
+            error.is_panic()
+        );
+        "Token workspace publication task failed; retry the operation".to_owned()
+    })?;
     drop(service_guard);
     publication
 }
@@ -3907,7 +3915,15 @@ async fn get_tokenized_workspace(
     let workspace = state.token_workspace.clone();
     tokio::task::spawn_blocking(move || workspace.current_or_cleanup(&root))
         .await
-        .map_err(|_| "Token workspace restoration task failed".to_owned())?
+        .map_err(|error| {
+            eprintln!(
+                "[token-workspace] restoration worker failed (task={}, cancelled={}, panicked={})",
+                error.id(),
+                error.is_cancelled(),
+                error.is_panic()
+            );
+            "Token workspace restoration task failed; reload and retry".to_owned()
+        })?
 }
 
 #[tauri::command(rename = "revoke-tokenized-workspace")]
@@ -4015,19 +4031,29 @@ async fn save_document(
     drop(service_guard);
     let root = state.root.clone();
     let workspace = state.token_workspace.clone();
-    let (workspace_revoked, workspace_revocation_error) =
-        match tokio::task::spawn_blocking(move || {
-            workspace.revoke_saved_version(&root, &document_ref, &version_ref)
-        })
-        .await
-        {
-            Ok(Ok(revoked)) => (revoked, None),
-            Ok(Err(error)) => (false, Some(error)),
-            Err(_) => (
+    let (workspace_revoked, workspace_revocation_error) = match tokio::task::spawn_blocking(
+        move || workspace.revoke_saved_version(&root, &document_ref, &version_ref),
+    )
+    .await
+    {
+        Ok(Ok(revoked)) => (revoked, None),
+        Ok(Err(error)) => (false, Some(error)),
+        Err(error) => {
+            eprintln!(
+                "[token-workspace] save-time revocation worker failed (task={}, cancelled={}, panicked={})",
+                error.id(),
+                error.is_cancelled(),
+                error.is_panic()
+            );
+            (
                 false,
-                Some("Token workspace revocation task failed".to_owned()),
-            ),
-        };
+                Some(
+                    "Token workspace revocation task failed; retry or remove the copy manually"
+                        .to_owned(),
+                ),
+            )
+        }
+    };
     originals.register_original(binding?);
     Ok(SaveDocumentCommandResponse {
         saved,

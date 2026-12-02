@@ -541,9 +541,21 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         `Copie partielle publiée : ${publication.document_count} document(s), ${publication.excluded_count} exclu(s).`,
       );
     } catch {
-      setStatus(
-        "Publication refusée : aucun document approuvé disponible ou coffre local indisponible.",
-      );
+      try {
+        const publication = await bridge.getTokenizedWorkspace();
+        setWorkspacePublication(publication);
+        setWorkspaceStateReady(true);
+        setStatus(
+          publication
+            ? "Copie active restaurée après le refus de publication; révocation disponible."
+            : "Publication refusée : aucun document approuvé disponible ou coffre local indisponible.",
+        );
+      } catch {
+        setWorkspaceStateReady(false);
+        setStatus(
+          "Publication refusée et état de la copie impossible à restaurer; actualisez avant de réessayer.",
+        );
+      }
     } finally {
       setBusy(false);
     }

@@ -3,7 +3,7 @@
 - Date de validation documentaire : 2026-11-27
 - Statut : **spécification finalisée; implémentation et preuves plateforme en cours**.
 - Issue parente : [#118](https://github.com/jamon8888/hacienda-engine/issues/118)
-- Suit les contrats de confiance [#125](125-topologie-confiance.md), viewer/édition [#129](../superpowers/specs/2026-11-14-wayfinder-129-editor-viewer-lancedb-contract.md), preuve client [#133](133-preuve-protection.md) et la faisabilité VM facultative [#187](187-faisabilite-vm.md).
+- Suit les contrats de confiance [#125](125-topologie-confiance.md), viewer/édition [#129](../superpowers/specs/2026-11-14-wayfinder-129-editor-viewer-lancedb-contract.md), preuve client [#133](133-preuve-protection.md) et la faisabilité VM facultative [#187](https://github.com/jamon8888/hacienda-engine/issues/187).
 - État client documenté séparément : [188-client-surfaces-research.md](188-client-surfaces-research.md).
 
 ## Décision produit
