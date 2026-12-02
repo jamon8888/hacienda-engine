@@ -169,8 +169,9 @@ use std::{
 ///
 /// A change to the DDL below must bump this value; `open_existing` refuses a
 /// database whose schema version it does not know, instead of guessing.
-pub const SCHEMA_VERSION: i64 = 2;
-const PREVIOUS_SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 3;
+pub const ENCRYPTED_CATALOGUE_SCHEMA_VERSION: i64 = 2;
+const PREVIOUS_SCHEMA_VERSION: i64 = ENCRYPTED_CATALOGUE_SCHEMA_VERSION;
 const MAX_DOSSIER_STATE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum length, in bytes, of an opaque reference (document, version, key id).
@@ -895,7 +896,7 @@ impl SqliteVault {
         }
 
         if schema_version == PREVIOUS_SCHEMA_VERSION {
-            migrate_v1_to_v2(&mut conn)?;
+            migrate_v2_to_v3(&mut conn)?;
         }
 
         let limits = VaultLimits {
@@ -1591,7 +1592,7 @@ CREATE TABLE dossier_state (
     )
 }
 
-fn migrate_v1_to_v2(conn: &mut Connection) -> Result<(), VaultError> {
+fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), VaultError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let schema_version: i64 = tx.query_row(
         "SELECT schema_version FROM vault_meta WHERE id = 1",
@@ -1835,7 +1836,7 @@ mod dossier_state_tests {
     }
 
     #[test]
-    fn opening_schema_v1_adds_the_dossier_table_transactionally() {
+    fn opening_schema_v2_adds_the_dossier_table_transactionally() {
         let directory = tempdir().expect("temporary vault directory");
         let path = directory.path().join("vault.sqlite");
         let old = identity();
@@ -1857,7 +1858,7 @@ mod dossier_state_tests {
             .expect("create legacy metadata table");
         connection
             .execute(
-                "INSERT INTO vault_meta VALUES (1, 1, ?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                "INSERT INTO vault_meta VALUES (1, 2, ?1, ?2, ?3, ?4, ?5, ?6, 0)",
                 rusqlite::params![
                     old.installation_id,
                     old.vault_id,
@@ -1867,11 +1868,11 @@ mod dossier_state_tests {
                     VaultLimits::default().max_projection_bytes as i64,
                 ],
             )
-            .expect("write v1 metadata");
+            .expect("write v2 metadata");
         drop(connection);
 
         let vault = SqliteVault::open_existing(&path, Some(&old), VaultLimits::default())
-            .expect("migrate v1 vault");
+            .expect("migrate v2 vault");
         let version: i64 = vault
             .conn
             .query_row(
