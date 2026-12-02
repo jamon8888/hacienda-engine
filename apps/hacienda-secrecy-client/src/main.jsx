@@ -262,8 +262,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           const detail = typeof error === "string" ? error : error?.message;
           setStatus(
             detail
-              ? `${detail}. Publication bloquée jusqu’au nettoyage de la copie précédente.`
-              : "Impossible de restaurer l’état de la copie tokenisée; publication bloquée.",
+              ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
+              : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
           );
         }
       })
@@ -759,7 +759,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             type="button"
             onClick={() => void save()}
             disabled={
-              busy || !projection || projection.review_required || !editor
+              busy ||
+              !workspaceStateReady ||
+              !projection ||
+              projection.review_required ||
+              !editor
             }
           >
             Enregistrer une version
@@ -990,8 +994,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                   typeof error === "string" ? error : error?.message;
                 setStatus(
                   detail
-                    ? `${detail}. Publication bloquée jusqu’au nettoyage de la copie précédente.`
-                    : "Impossible de restaurer l’état de la copie tokenisée; publication bloquée.",
+                    ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
+                    : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
                 );
               })
               .finally(() => setWorkspaceRestoreBusy(false));

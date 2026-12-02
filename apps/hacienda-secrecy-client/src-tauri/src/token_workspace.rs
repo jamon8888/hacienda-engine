@@ -303,6 +303,7 @@ pub fn revoke(app_data_dir: &Path, workspace_id: &str) -> Result<(), String> {
     if !is_workspace_id(workspace_id) {
         return Err("Invalid token workspace reference".to_owned());
     }
+    let _root_lease = lock_workspace_root(app_data_dir)?;
     let root = app_data_dir.join("token-workspaces");
     reject_symlink(&root)?;
     let workspace = root.join(format!("partial-{workspace_id}"));
@@ -768,6 +769,28 @@ mod tests {
             .revoke(root.path(), &publication.workspace_id)
             .expect("already-deleted workspace is revoked");
         assert!(workspaces.current().expect("state").is_none());
+    }
+
+    #[test]
+    fn revocation_serializes_with_startup_cleanup() {
+        let root = tempfile::tempdir().expect("temporary app data");
+        let publication = publish_partial(
+            root.path(),
+            &[json!({"type":"doc", "content":[{"type":"paragraph", "content":[{"type":"text", "text":"[PERSON:k1:ABC]"}]}]})],
+            0,
+            "doc_opaque",
+            "ver_opaque",
+        )
+        .expect("publication");
+        let root_lease = super::lock_workspace_root(root.path()).expect("root lock");
+
+        assert!(revoke(root.path(), &publication.workspace_id).is_err());
+        assert!(std::path::Path::new(&publication.path).is_dir());
+        drop(root_lease);
+
+        revoke(root.path(), &publication.workspace_id).expect("revocation");
+        assert!(!std::path::Path::new(&publication.path).exists());
+        cleanup_previous(root.path()).expect("cleanup after revocation");
     }
 
     #[test]
