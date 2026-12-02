@@ -37,6 +37,23 @@ impl TokenWorkspaceState {
             .map_err(|_| "Token workspace state is unavailable".to_owned())
     }
 
+    pub fn current_or_cleanup(
+        &self,
+        app_data_dir: &Path,
+    ) -> Result<Option<TokenWorkspacePublication>, String> {
+        let active = self
+            .0
+            .lock()
+            .map_err(|_| "Token workspace state is unavailable".to_owned())?;
+        if let Some(active) = active.as_ref() {
+            return Ok(Some(active.publication.clone()));
+        }
+        if cleanup_previous(app_data_dir)? {
+            return Err("Another process has an active token workspace".to_owned());
+        }
+        Ok(None)
+    }
+
     pub fn publish_once(
         &self,
         app_data_dir: &Path,
@@ -113,6 +130,7 @@ fn release_active(active: &mut Option<ActivePublication>, app_data_dir: &Path, w
 
 /// Writes token-only editor text as opaque files in a new directory.
 /// This is an explicit manual handoff; it does not isolate the client process.
+#[cfg(test)]
 pub fn publish_partial(
     app_data_dir: &Path,
     projections: &[Value],
@@ -809,7 +827,7 @@ mod tests {
         // A webview reload drops renderer state but keeps the managed Tauri state.
         assert_eq!(
             workspaces
-                .current()
+                .current_or_cleanup(root.path())
                 .expect("active publication")
                 .unwrap()
                 .workspace_id,

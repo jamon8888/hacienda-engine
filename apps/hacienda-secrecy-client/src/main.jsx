@@ -211,6 +211,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [searchResults, setSearchResults] = useState([]);
   const [workspacePublication, setWorkspacePublication] = useState(null);
   const [workspaceStateReady, setWorkspaceStateReady] = useState(false);
+  const [workspaceRestoreBusy, setWorkspaceRestoreBusy] = useState(true);
   const [status, setStatus] = useState("");
   const [editorRevision, setEditorRevision] = useState(0);
   const editor = useEditor({
@@ -265,6 +266,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
               : "Impossible de restaurer l’état de la copie tokenisée; publication bloquée.",
           );
         }
+      })
+      .finally(() => {
+        if (!cancelled) setWorkspaceRestoreBusy(false);
       });
     return () => {
       cancelled = true;
@@ -971,8 +975,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       {!workspaceStateReady && (
         <button
           type="button"
-          disabled={busy}
+          disabled={busy || workspaceRestoreBusy}
           onClick={() => {
+            setWorkspaceRestoreBusy(true);
             void bridge
               .getTokenizedWorkspace()
               .then((publication) => {
@@ -988,7 +993,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                     ? `${detail}. Publication bloquée jusqu’au nettoyage de la copie précédente.`
                     : "Impossible de restaurer l’état de la copie tokenisée; publication bloquée.",
                 );
-              });
+              })
+              .finally(() => setWorkspaceRestoreBusy(false));
           }}
         >
           Réessayer la restauration de la copie

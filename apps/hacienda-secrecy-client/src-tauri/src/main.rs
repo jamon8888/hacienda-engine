@@ -3882,8 +3882,7 @@ async fn publish_tokenized_workspace(
     let root = state.root.clone();
     let workspace = state.token_workspace.clone();
     drop(vault);
-    drop(service_guard);
-    tokio::task::spawn_blocking(move || {
+    let publication = tokio::task::spawn_blocking(move || {
         workspace.publish_once(
             &root,
             &[projection],
@@ -3893,34 +3892,36 @@ async fn publish_tokenized_workspace(
         )
     })
     .await
-    .map_err(|_| "Token workspace publication task failed".to_owned())?
+    .map_err(|_| "Token workspace publication task failed".to_owned())?;
+    drop(service_guard);
+    publication
 }
 
 #[tauri::command(rename = "get-tokenized-workspace")]
-fn get_tokenized_workspace(
+async fn get_tokenized_workspace(
     window: WebviewWindow,
     state: tauri::State<'_, LocalFullDocumentState>,
 ) -> Result<Option<token_workspace::TokenWorkspacePublication>, String> {
     require_main_window(&window)?;
-    if let Some(publication) = state.token_workspace.current()? {
-        return Ok(Some(publication));
-    }
-    if token_workspace::cleanup_previous(&state.root)? {
-        return Err("Another process has an active token workspace".to_owned());
-    }
-    Ok(None)
+    let root = state.root.clone();
+    let workspace = state.token_workspace.clone();
+    tokio::task::spawn_blocking(move || workspace.current_or_cleanup(&root))
+        .await
+        .map_err(|_| "Token workspace restoration task failed".to_owned())?
 }
 
 #[tauri::command(rename = "revoke-tokenized-workspace")]
-fn revoke_tokenized_workspace(
+async fn revoke_tokenized_workspace(
     window: WebviewWindow,
     state: tauri::State<'_, LocalFullDocumentState>,
     request: RevokeTokenizedWorkspaceRequest,
 ) -> Result<(), String> {
     require_main_window(&window)?;
-    state
-        .token_workspace
-        .revoke(&state.root, &request.workspace_id)
+    let root = state.root.clone();
+    let workspace = state.token_workspace.clone();
+    tokio::task::spawn_blocking(move || workspace.revoke(&root, &request.workspace_id))
+        .await
+        .map_err(|_| "Token workspace revocation task failed".to_owned())?
 }
 
 #[derive(Debug, Serialize)]
