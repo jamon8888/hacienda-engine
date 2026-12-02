@@ -16,6 +16,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test VPS agent harness
+        working-directory: vps-harness
+        run: python3 -m unittest discover -s tests -t .
+
       - name: Install Tauri Linux dependencies
         run: |
           sudo apt-get update

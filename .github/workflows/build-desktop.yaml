@@ -15,6 +15,16 @@ on:
         required: false
         default: true
         type: boolean
+  # Called by ci-build-all.yaml for manual/aggregate runs. The default is
+  # false there because that workflow already uploads its own artifacts;
+  # direct dispatches keep the old default of true.
+  workflow_call:
+    inputs:
+      upload_artifacts:
+        description: "Upload build artifacts"
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - "desktop-v*"
@@ -115,14 +125,7 @@ jobs:
         working-directory: apps/hacienda-secrecy-client
         run: npm run build
 
-      # Focused unit tests for the Tauri host. The client is its own Cargo
-      # workspace, so the root `cargo test --workspace` jobs never cover it, and
-      # the lint gate only clippy-checks it. Run on the two single-arch native
-      # runners only: macos-15 is arm64 and windows-2022 is x86_64, matching
-      # their targets. macos-universal builds two slices (one cross-compiled)
-      # and windows-arm64 is cross-compiled from an x86_64 host, so neither can
-      # execute a host test binary; they stay packaging-only. The suite includes
-      # a synthetic fra+eng OCR test with proxy-based network fallback blocked.
+      # The Tauri host is a separate workspace, so root workspace tests do not cover it.
       - name: Test secrecy client (native runners)
         if: matrix.name == 'macos-arm64' || matrix.name == 'windows-x86_64'
         run: cargo test --locked --manifest-path apps/hacienda-secrecy-client/src-tauri/Cargo.toml --bin hacienda-secrecy-client
@@ -201,7 +204,7 @@ jobs:
           pattern: desktop-*
           path: dist/
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           draft: true

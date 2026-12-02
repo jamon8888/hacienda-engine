@@ -98,6 +98,11 @@ pimalaya-stream = { version = "0.3", default-features = false }
 # Random number generation for API key entropy.
 rand = { version = "0.8", features = ["std"] }
 regex = "1.10"
+# libphonenumber-grade phone validation for PII detection (hacienda-core).
+# `lite` swaps the heavy `regex` engine for `regex-lite` to keep the WASM build
+# small; `builtin_metadata` + `global_static` provide the shared matcher;
+# `protox` keeps metadata compilation pure-Rust (no system `protoc`).
+rlibphonenumber = { version = "2.2", default-features = false, features = ["lite", "builtin_metadata", "global_static", "protox"] }
 # HTTP client for the presigned-upload `confirm` step's server-side HEAD request against
 # the object store (Phase 13 Task 4). Already resolved transitively via `xberg`'s `hf-hub`
 # dependency with a rustls (not native-tls/openssl) backend and no other TLS stack appears
@@ -305,19 +310,9 @@ debug = false
 opt-level = 3
 codegen-units = 1
 
-# `lto` cannot be set per-package via `[profile.*.package.*]` (Cargo only allows
-# opt-level/codegen-units/debug/debug-assertions/overflow-checks/strip there), so
-# hacienda-wasm's speed-over-size tradeoff needs its own profile rather than reusing
-# `[profile.release]` — doing that would silently apply fat LTO to every workspace
-# member's release build, including the hacienda-cli/hacienda-api server binaries.
-# Build with `wasm-pack build --profile wasm-release` (see `build:wasm` script).
-[profile.wasm-release]
-inherits = "release"
-lto = "fat"
-
-[profile.wasm-release.package.hacienda-wasm]
-opt-level = 3
-codegen-units = 1
+# wasm-pack always builds the `release` profile. The CI build sets fat LTO only
+# for its wasm-pack command via CARGO_PROFILE_RELEASE_LTO, keeping server builds
+# on the regular release profile.
 
 # Tier 1.3 (SIMD128) and Tier 3.1 prep (atomics/bulk-memory) both require
 # `[target.wasm32-unknown-unknown] rustflags` in `.cargo/config.toml` — Cargo does

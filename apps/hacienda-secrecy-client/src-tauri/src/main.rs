@@ -4,6 +4,9 @@
 // Those items are live in the shipped app; only the test-harness build sees them as dead.
 #![cfg_attr(test, allow(dead_code))]
 
+use crate::sqlite_vault::VaultLimits;
+#[cfg(not(test))]
+use crate::vault_key::VaultKeyResolver;
 use futures::executor::block_on;
 use hacienda_backend::{
     Backend, BackendDocument, RedactedXbergDocument, TrustedEditorRevisionIssuer,
@@ -42,8 +45,6 @@ mod sqlite_vault;
 mod team_email;
 mod vault_integration;
 mod vault_key;
-#[cfg(not(test))]
-use crate::{sqlite_vault::VaultLimits, vault_key::VaultKeyResolver};
 use local_dossier::{
     is_supported_document, scan as scan_local_dossier, LocalDossierInventory, LocalDossierState,
 };
@@ -3019,7 +3020,28 @@ fn original_file_extension(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn create_private_original_directory() -> Result<PathBuf, OriginalViewerError> {
+struct PrivateOriginalDirectory(PathBuf);
+
+impl Drop for PrivateOriginalDirectory {
+    fn drop(&mut self) {
+        for attempt in 0..3 {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) if attempt < 2 => std::thread::sleep(Duration::from_millis(100)),
+                Err(error) => {
+                    eprintln!(
+                        "failed to remove plaintext original directory {}: {error}",
+                        self.0.display()
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn create_private_original_directory() -> Result<PrivateOriginalDirectory, OriginalViewerError> {
     let path = std::env::temp_dir().join(format!("hacienda-original-{}", uuid::Uuid::new_v4()));
     #[cfg(unix)]
     {
@@ -3032,15 +3054,17 @@ fn create_private_original_directory() -> Result<PathBuf, OriginalViewerError> {
     }
     #[cfg(not(unix))]
     std::fs::create_dir(&path).map_err(|_| OriginalViewerError::OpenFailed)?;
-    Ok(path)
+    Ok(PrivateOriginalDirectory(path))
 }
 
-fn schedule_original_directory_cleanup(path: PathBuf) -> Result<(), OriginalViewerError> {
+fn schedule_original_directory_cleanup(
+    directory: PrivateOriginalDirectory,
+) -> Result<(), OriginalViewerError> {
     std::thread::Builder::new()
         .name("hacienda-original-cleanup".to_owned())
         .spawn(move || {
             std::thread::sleep(ORIGINAL_VIEWER_FILE_RETENTION);
-            let _ = std::fs::remove_dir_all(path);
+            drop(directory);
         })
         .map(|_| ())
         .map_err(|_| OriginalViewerError::OpenFailed)
@@ -3162,7 +3186,7 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
         // viewer to acquire it after the launcher returns. The extension comes
         // from the decrypted bytes, never renderer input or a display filename.
         let temp_dir = create_private_original_directory()?;
-        let temp_path = temp_dir.join(format!(
+        let temp_path = temp_dir.0.join(format!(
             "original.{}",
             original_file_extension(&original_bytes)
         ));
@@ -3173,29 +3197,22 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
             use std::os::unix::fs::OpenOptionsExt;
             temp_options.mode(0o600);
         }
-        let temp_file = temp_options.open(&temp_path).map_err(|_| {
-            let _ = std::fs::remove_dir_all(&temp_dir);
-            OriginalViewerError::OpenFailed
-        })?;
+        let temp_file = temp_options
+            .open(&temp_path)
+            .map_err(|_| OriginalViewerError::OpenFailed)?;
         let write_result = {
             use std::io::Write as _;
             let mut temp_file = temp_file;
             temp_file.write_all(original_bytes.as_slice())
         };
         if write_result.is_err() {
-            let _ = std::fs::remove_dir_all(&temp_dir);
-            return Err(OriginalViewerError::OpenFailed);
-        }
-
-        if schedule_original_directory_cleanup(temp_dir.clone()).is_err() {
-            let _ = std::fs::remove_dir_all(&temp_dir);
             return Err(OriginalViewerError::OpenFailed);
         }
 
         if self.opener.open(&temp_path).is_err() {
-            let _ = std::fs::remove_dir_all(&temp_dir);
             return Err(OriginalViewerError::OpenFailed);
         }
+        schedule_original_directory_cleanup(temp_dir)?;
         Ok(())
     }
 
@@ -5046,6 +5063,17 @@ mod tests {
         assert_eq!(response, "{\"opened\":true}");
         assert!(!response.contains(opened_path.to_string_lossy().as_ref()));
         std::fs::remove_dir_all(opened_path.parent().unwrap()).expect("cleanup test original");
+    }
+
+    #[test]
+    fn private_original_directory_removes_partial_files_when_owner_drops() {
+        let directory = create_private_original_directory().expect("private directory");
+        let partial = directory.0.join("partial-original");
+        std::fs::write(&partial, b"partial plaintext").expect("partial original");
+
+        drop(directory);
+
+        assert!(!partial.exists());
     }
 
     #[test]
