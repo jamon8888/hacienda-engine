@@ -37,6 +37,7 @@
 //! silence this error — that would be a design change, not a fix.
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -60,7 +61,7 @@ use crate::tenancy::TenantId;
 /// [`OnSeal`](Self::OnSeal) risks losing the last batch before a crash in exchange
 /// for reduced write amplification on high-throughput workloads. Phase 2's benchmarks
 /// will quantify the trade-off on the production corpus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SyncPolicy {
     /// Call `sync_data()` after writing every append batch and after every seal write.
     ///

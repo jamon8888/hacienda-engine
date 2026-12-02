@@ -391,7 +391,7 @@ pub async fn run_config_show(
 /// Run the capability preflight without constructing a facade or reading documents.
 pub fn run_capabilities(args: CapabilitiesArgs) -> Result<()> {
     let report = hacienda_core::capabilities::report(
-        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_VERSION").into(),
         cfg!(feature = "rag-embeddings"),
         hacienda_core::capabilities::cached_onnx_runtime_status(),
         false,
@@ -1616,7 +1616,7 @@ pub async fn run_compliance_report(
 ) -> Result<()> {
     let generator = compliance_generator(config_path, config_json)?;
     let incident = args.incident.as_deref().map(read_incident).transpose()?;
-    let report = generator.report(incident.as_ref());
+    let report = generator.report(incident);
     match args.format {
         Format::Json => println!("{}", serde_json::to_string_pretty(&report)?),
         Format::Text => print_compliance_report_text(&report),

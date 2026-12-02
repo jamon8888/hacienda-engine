@@ -104,7 +104,7 @@ impl RegexEngine {
                     confidence,
                     format_preserving: meta.format_preserving,
                     redact_template: meta.redact_template.clone(),
-                    context_words: meta.context_words,
+                    context_words: meta.context_words.clone(),
                 });
             }
         }

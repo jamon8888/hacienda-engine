@@ -5,6 +5,7 @@ members = [
     "crates/hacienda-client-core",
     "crates/hacienda-email",
     "crates/hacienda-installation",
+    "crates/hacienda-jni",
     "crates/hacienda-legal",
     "crates/hacienda-model-assets",
     "crates/hacienda-rag",
@@ -15,7 +16,7 @@ members = [
     "hacienda-core",
     "hacienda-mcp",
 ]
-exclude = ["packages/*"]
+exclude = ["packages/*", "packages/swift/rust"]
 
 [workspace.package]
 version = "0.1.0"
@@ -117,7 +118,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 # which keeps this dependency-light on a RAM-constrained build host.
 rusty-s3 = "0.10"
 secrecy = "0.10"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 # Only needed for the double-SHA256 Base58Check checksum in `pii::validators::validate_crypto_wallet`
 # (hacienda-core) -- not used for anything security-sensitive (audit hashing is blake3).
