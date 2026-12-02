@@ -82,7 +82,7 @@ pub fn enhance(entities: &mut [RegexEntity], text: &str) {
         if entity.confidence >= 1.0 || entity.context_words.is_empty() {
             continue;
         }
-        if has_supportive_word(&tokens, entity.start, entity.end, entity.context_words) {
+        if has_supportive_word(&tokens, entity.start, entity.end, &entity.context_words) {
             let mut new_score = (entity.confidence + CONTEXT_SIMILARITY_FACTOR).min(1.0);
             if new_score < MIN_SCORE_WITH_CONTEXT {
                 new_score = MIN_SCORE_WITH_CONTEXT;
@@ -92,7 +92,7 @@ pub fn enhance(entities: &mut [RegexEntity], text: &str) {
     }
 }
 
-fn has_supportive_word(tokens: &[Token<'_>], start: u32, end: u32, words: &[&str]) -> bool {
+fn has_supportive_word(tokens: &[Token<'_>], start: u32, end: u32, words: &[String]) -> bool {
     let before_end = tokens.iter().filter(|t| t.end <= start).count();
     let after_idx = tokens
         .iter()
@@ -118,11 +118,11 @@ mod tests {
         start: u32,
         end: u32,
         confidence: f32,
-        words: &'static [&'static str],
+        words: &[&str],
     ) -> RegexEntity {
         RegexEntity {
             confidence,
-            context_words: words,
+            context_words: words.iter().map(|word| (*word).to_owned()).collect(),
             ..RegexEntity::new(category, start, end)
         }
     }
@@ -145,6 +145,26 @@ mod tests {
             "expected a boost, got {}",
             entities[0].confidence
         );
+    }
+
+    #[test]
+    fn should_boost_confidence_from_owned_pattern_context_words() {
+        let text = "my ssn is 123-45-6789 on file";
+        let start = text.find("123-45-6789").unwrap() as u32;
+        let end = start + "123-45-6789".len() as u32;
+        let pattern = crate::pii::types::PatternMeta::new(
+            PiiCategory::Ssn,
+            r"\d{3}-\d{2}-\d{4}",
+            false,
+            "[SSN]",
+        )
+        .with_context(vec!["ssn".to_owned()]);
+        let mut entities = vec![entity(PiiCategory::Ssn, start, end, 0.2, &[])];
+        entities[0].context_words = pattern.context_words;
+
+        enhance(&mut entities, text);
+
+        assert!(entities[0].confidence > 0.2);
     }
 
     #[test]

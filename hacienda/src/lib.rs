@@ -17,8 +17,15 @@
 pub use hacienda_core;
 pub use xberg;
 
-pub use hacienda_core::{audit, compliance, glossary, pii, redaction, review};
-pub use hacienda_core::{HaciendaConfig, HaciendaError, HaciendaFacade, HaciendaResult};
+pub use hacienda_core::*;
+pub use xberg::{EntityCategory, ExtractInput, ExtractedDocument};
+
+/// Native job-store traits used by bindings that expose `JobStore` implementations.
+pub mod store {
+    pub use hacienda_core::jobs::store::*;
+    #[cfg(feature = "s3")]
+    pub use hacienda_core::store::object;
+}
 
 /// Everything needed to run the default pipeline.
 pub mod prelude {

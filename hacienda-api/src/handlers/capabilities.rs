@@ -21,7 +21,7 @@ use crate::{
 pub async fn capabilities(State(state): State<ApiState>) -> Json<CapabilitiesResponse> {
     let onnx_runtime = probe_onnx_runtime_status(&state).await;
     let report = hacienda_core::capabilities::report(
-        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_VERSION").into(),
         cfg!(feature = "rag-embeddings"),
         onnx_runtime,
         state.rag_store.is_some(),
@@ -98,9 +98,9 @@ async fn probe_onnx_runtime_status(
 
 fn unavailable_status(reason: &'static str) -> hacienda_core::capabilities::CapabilityStatus {
     hacienda_core::capabilities::CapabilityStatus {
-        name: "onnx_runtime",
+        name: "onnx_runtime".into(),
         compiled: cfg!(feature = "rag-embeddings"),
         runtime_ready: false,
-        reason: Some(reason),
+        reason: Some(reason.into()),
     }
 }

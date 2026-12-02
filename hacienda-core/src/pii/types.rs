@@ -92,11 +92,10 @@ pub struct RegexEntity {
     pub redact_template: String,
     /// Copied from the originating [`PatternMeta::context_words`] at match time, so
     /// [`crate::pii::context::enhance`] can look up this span's context words without
-    /// needing the pattern set that produced it back in scope. `#[serde(skip)]`: a
-    /// `&'static` slice cannot round-trip through serde, and (as with
+    /// needing the pattern set that produced it back in scope. `#[serde(skip)]`: (as with
     /// [`PatternMeta::validator`]) nothing actually (de)serializes `RegexEntity` today.
     #[serde(skip)]
-    pub context_words: &'static [&'static str],
+    pub context_words: Vec<String>,
 }
 
 impl RegexEntity {
@@ -109,7 +108,7 @@ impl RegexEntity {
             confidence: 1.0,
             format_preserving: false,
             redact_template,
-            context_words: &[],
+            context_words: Vec::new(),
         }
     }
 }
@@ -152,7 +151,7 @@ pub struct PatternMeta {
     /// Words that, found near a match, boost its confidence toward `1.0`
     /// ([`crate::pii::context`]). Empty for patterns with no calibrated context word list.
     #[serde(skip)]
-    pub context_words: &'static [&'static str],
+    pub context_words: Vec<String>,
 }
 
 fn default_base_confidence() -> f32 {
@@ -180,7 +179,7 @@ impl PatternMeta {
             validator: None,
             anchor: None,
             retry_shorter: false,
-            context_words: &[],
+            context_words: Vec::new(),
         }
     }
 
@@ -215,8 +214,13 @@ impl PatternMeta {
 
     /// Attach the context words that boost this category's confidence when found near a
     /// match — see [`crate::pii::context`].
-    pub fn with_context(mut self, context_words: &'static [&'static str]) -> Self {
+    pub fn with_context(mut self, context_words: Vec<String>) -> Self {
         self.context_words = context_words;
+        self
+    }
+
+    pub(crate) fn with_static_context(mut self, context_words: &[&str]) -> Self {
+        self.context_words = context_words.iter().map(|word| (*word).into()).collect();
         self
     }
 }
