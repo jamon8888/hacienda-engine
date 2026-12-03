@@ -957,6 +957,12 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         d’environ 8 Mio. Une limite atteinte bloque le traitement complet;
         choisissez un sous-dossier si nécessaire.
       </p>
+      {dossierRecoveryRequired && (
+        <p className="status" role="alert">
+          Délai dépassé pendant un traitement. Redémarrez le client puis vérifiez
+          Documents enregistrés avant de traiter un dossier.
+        </p>
+      )}
       {workspacePublication && (
         <aside className="status" aria-live="polite">
           <strong>Copie tokenisée partielle</strong>
