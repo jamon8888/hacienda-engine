@@ -14,6 +14,7 @@ export async function runDossierBatch(entries, {
   ingest,
   onSuccess,
   onFailure,
+  isRecoveryRequiredError = () => false,
   isCapacityError = () => false,
   onCapacityBlocked = () => {},
   isVaultBusyError = () => false,
@@ -26,6 +27,7 @@ export async function runDossierBatch(entries, {
   let timedOut = 0;
   let capacityBlocked = 0;
   let storageBlocked = false;
+  let recoveryBlocked = false;
   let completed = 0;
   let stopped = false;
 
@@ -38,6 +40,16 @@ export async function runDossierBatch(entries, {
       else ready += 1;
       onSuccess(entry, result);
     } catch (error) {
+      if (isRecoveryRequiredError(error)) {
+        const reason = onFailure(entry, error);
+        if (reason === "outcome_uncertain") {
+          failed += 1;
+          uncertain += 1;
+        }
+        recoveryBlocked = true;
+        stopped = true;
+        break;
+      }
       if (isVaultBusyError(error)) {
         storageBlocked = true;
         onVaultBusy(entry, error);
@@ -68,6 +80,7 @@ export async function runDossierBatch(entries, {
     timedOut,
     capacityBlocked,
     storageBlocked,
+    recoveryBlocked,
     completed,
     stopped:
       stopped ||

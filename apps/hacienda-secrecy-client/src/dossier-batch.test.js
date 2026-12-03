@@ -130,6 +130,49 @@ test("ingestion timeouts count as uncertain outcomes", async () => {
   assert.deepEqual(started, ["timed-out"]);
 });
 
+test("recovery-required snapshot failures leave the active entry unadvanced", async () => {
+  const started = [];
+  const result = await runDossierBatch(
+    [{ reference: "not-started" }, { reference: "must-not-start" }],
+    {
+      isCancelled: () => false,
+      onStart: (entry) => started.push(entry.reference),
+      ingest: async () => { throw new Error("recovery required"); },
+      onSuccess: () => {},
+      onFailure: () => "recovery_required",
+      isRecoveryRequiredError: () => true,
+    },
+  );
+
+  assert.deepEqual(started, ["not-started"]);
+  assert.equal(result.failed, 0);
+  assert.equal(result.completed, 0);
+  assert.equal(result.recoveryBlocked, true);
+  assert.equal(result.stopped, true);
+});
+
+test("recovery-required uncertain commits are counted and stop the batch", async () => {
+  const started = [];
+  const result = await runDossierBatch(
+    [{ reference: "uncertain" }, { reference: "must-not-start" }],
+    {
+      isCancelled: () => false,
+      onStart: (entry) => started.push(entry.reference),
+      ingest: async () => { throw new Error("recovery required"); },
+      onSuccess: () => {},
+      onFailure: () => "outcome_uncertain",
+      isRecoveryRequiredError: () => true,
+    },
+  );
+
+  assert.deepEqual(started, ["uncertain"]);
+  assert.equal(result.failed, 1);
+  assert.equal(result.uncertain, 1);
+  assert.equal(result.completed, 0);
+  assert.equal(result.recoveryBlocked, true);
+  assert.equal(result.stopped, true);
+});
+
 test("vault-busy entries stay unadvanced and stop the batch", async () => {
   const entries = [
     { reference: "busy", status: "discovered" },

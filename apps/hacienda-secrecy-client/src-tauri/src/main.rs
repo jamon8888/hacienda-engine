@@ -211,6 +211,8 @@ const LOCAL_DOSSIER_INGESTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const LOCAL_DOSSIER_WORKER_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_DOSSIER_VAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_DOSSIER_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+const DOSSIER_RECOVERY_REQUIRED_ERROR: &str =
+    "Dossier recovery requires an application restart before more vault operations";
 const NER_MODEL_DIR_ENV: &str = "HACIENDA_NER_MODEL_DIR";
 const NER_MODEL_APP_DATA_RELATIVE_DIR: &str = "models/gliner2-pii";
 const PINNED_NER_MODEL_ID: &str = "fastino/gliner2-privacy-filter-PII-multi";
@@ -1546,6 +1548,7 @@ impl LocalFullDocumentService {
         &mut self,
         filename: String,
         file: std::fs::File,
+        expected_content_hash: String,
         validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
         ingestion_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
@@ -1555,6 +1558,9 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_file(file).await?;
+        if blake3::hash(&bytes).to_hex().as_str() != expected_content_hash {
+            return Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned());
+        }
         self.ingest_bytes(
             filename,
             expected_mime,
@@ -1642,7 +1648,24 @@ impl LocalFullDocumentService {
             validate_before_commit()?;
         }
 
+        let binding = OriginalBinding {
+            document_ref: document_ref.clone(),
+            version_ref: version_ref.clone(),
+            original_ref: opaque_reference("orig"),
+            viewer_ref: opaque_reference("viewer"),
+            capability_ref: opaque_reference("cap"),
+        };
+        self.documents.insert(
+            document_ref.clone(),
+            StoredLocalDocument {
+                backend_document: document.clone(),
+                binding: binding.clone(),
+                review_required,
+            },
+        );
+
         if self.embedding_ready && !review_required {
+            self.embedding_ready = false;
             let indexed = self
                 .backend
                 .persist_to_with_embedder(
@@ -1654,6 +1677,7 @@ impl LocalFullDocumentService {
                 .await
                 .is_ok();
             if indexed {
+                self.embedding_ready = true;
                 if let Some(vault) = &self.vault {
                     if Self::mark_vault_indexed(Arc::clone(vault), version_ref.clone())
                         .await
@@ -1666,27 +1690,12 @@ impl LocalFullDocumentService {
                 self.embedding_ready = false;
             }
         }
-        let binding = OriginalBinding {
-            document_ref: document_ref.clone(),
-            version_ref: version_ref.clone(),
-            original_ref: opaque_reference("orig"),
-            viewer_ref: opaque_reference("viewer"),
-            capability_ref: opaque_reference("cap"),
-        };
         let projection = document_projection(
             document.editor(),
             &binding,
             review_required,
             self.embedding_ready,
         )?;
-        self.documents.insert(
-            document_ref,
-            StoredLocalDocument {
-                backend_document: document,
-                binding: binding.clone(),
-                review_required,
-            },
-        );
         Ok((projection, binding))
     }
 
@@ -3819,12 +3828,20 @@ fn local_pii_status(
 async fn pick_document(
     window: WebviewWindow,
     state: tauri::State<'_, LocalFullDocumentState>,
+    dossiers: tauri::State<'_, LocalDossierState>,
     originals: tauri::State<'_, OriginalViewerCommandState>,
 ) -> Result<DocumentProjectionResponse, String> {
     require_main_window(&window)?;
+    if dossiers.recovery_required() {
+        return Err(DOSSIER_RECOVERY_REQUIRED_ERROR.to_owned());
+    }
     let Some(file) = rfd::AsyncFileDialog::new().pick_file().await else {
         return Err("Document selection was cancelled".to_owned());
     };
+    let _operation = dossiers.lock_operations().await;
+    if dossiers.recovery_required() {
+        return Err(DOSSIER_RECOVERY_REQUIRED_ERROR.to_owned());
+    }
     let path = file.path().to_path_buf();
     let mut service = state.service().await?;
     let service = service
@@ -3842,10 +3859,16 @@ async fn pick_local_dossier(
     documents: tauri::State<'_, LocalFullDocumentState>,
 ) -> Result<LocalDossierInventory, String> {
     require_main_window(&window)?;
-    let _operation = state.lock_operations().await;
+    if state.recovery_required() {
+        return Err(DOSSIER_RECOVERY_REQUIRED_ERROR.to_owned());
+    }
     let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await else {
         return Err("Dossier selection was cancelled".to_owned());
     };
+    let _operation = state.lock_operations().await;
+    if state.recovery_required() {
+        return Err(DOSSIER_RECOVERY_REQUIRED_ERROR.to_owned());
+    }
     let folder_path = folder.path().to_path_buf();
     let previous = usable_local_dossier_snapshot(load_local_dossier_snapshot(&documents).await)?;
     let canonical_root = folder_path
@@ -3863,7 +3886,7 @@ async fn pick_local_dossier(
     .await
     .map_err(|_| "Dossier scan worker failed".to_owned())??;
     if inventory.complete || !same_root {
-        persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+        persist_local_dossier_snapshot(&documents, &state, indexed.snapshot()).await?;
     } else {
         tracing::warn!("Incomplete dossier rescan was not persisted over the previous snapshot");
     }
@@ -3879,6 +3902,9 @@ async fn restore_local_dossier_command(
 ) -> Result<Option<LocalDossierInventory>, String> {
     require_main_window(&window)?;
     let _operation = state.lock_operations().await;
+    if state.recovery_required() {
+        return Err(DOSSIER_RECOVERY_REQUIRED_ERROR.to_owned());
+    }
     if let Some(inventory) = state.current_inventory()? {
         return Ok(Some(inventory));
     }
@@ -3898,7 +3924,7 @@ async fn restore_local_dossier_command(
             error
         })?;
     if inventory.complete {
-        persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+        persist_local_dossier_snapshot(&documents, &state, indexed.snapshot()).await?;
     } else {
         tracing::warn!(
             "Incomplete restored dossier was not persisted over the last complete snapshot"
@@ -3999,13 +4025,26 @@ async fn lock_local_dossier_vault(
 
 async fn persist_local_dossier_snapshot(
     documents: &LocalFullDocumentState,
-    snapshot: &LocalDossierSnapshot,
+    dossiers: &LocalDossierState,
+    snapshot: LocalDossierSnapshot,
 ) -> Result<(), String> {
+    if dossiers.recovery_required() {
+        return Err(DOSSIER_RECOVERY_REQUIRED_ERROR.to_owned());
+    }
     // shortcut: each entry transition rewrites the bounded snapshot; move to encrypted per-entry state if large real dossiers make batch time excessive.
-    let bytes = Zeroizing::new(serde_json::to_vec(snapshot).map_err(|error| {
-        tracing::error!(%error, "Dossier state serialization failed");
-        "Dossier state cannot be serialized".to_owned()
-    })?);
+    let bytes = Zeroizing::new(
+        tokio::task::spawn_blocking(move || serde_json::to_vec(&snapshot))
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "Dossier state serialization worker failed");
+                "Dossier snapshot serialization worker failed; retry the dossier operation"
+                    .to_owned()
+            })?
+            .map_err(|error| {
+                tracing::error!(%error, "Dossier state serialization failed");
+                format!("Could not serialize the local dossier snapshot: {error}; retry the dossier operation")
+            })?,
+    );
     if bytes.len() > MAX_LOCAL_DOSSIER_STATE_BYTES {
         return Err(
             "Dossier inventory exceeds the supported encrypted size; narrow the folder and scan again"
@@ -4013,23 +4052,24 @@ async fn persist_local_dossier_snapshot(
         );
     }
     let mut vault = lock_local_dossier_vault(documents).await?;
-    tokio::time::timeout(
-        LOCAL_DOSSIER_SNAPSHOT_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            vault.save_dossier_state(&bytes).map_err(|error| {
+    let write = tokio::task::spawn_blocking(move || vault.save_dossier_state(&bytes));
+    match tokio::time::timeout(LOCAL_DOSSIER_SNAPSHOT_TIMEOUT, write).await {
+        Ok(result) => result
+            .map_err(|error| {
+                tracing::error!(%error, "Dossier snapshot persistence worker failed");
+                "Dossier snapshot persistence worker failed; retry the dossier operation".to_owned()
+            })?
+            .map_err(|error| {
                 tracing::error!(%error, "Dossier state encryption or persistence failed");
-                "Dossier state cannot be saved".to_owned()
-            })
-        }),
-    )
-    .await
-    .map_err(|_| {
-        "Dossier vault is busy; the dossier snapshot save may still be finishing".to_owned()
-    })?
-    .map_err(|error| {
-        tracing::error!(%error, "Dossier snapshot worker failed");
-        "Dossier state cannot be saved".to_owned()
-    })?
+                format!(
+                    "Could not save the local dossier snapshot: {error}; retry the dossier operation"
+                )
+            }),
+        Err(_) => {
+            dossiers.mark_recovery_required();
+            Err("Dossier recovery requires an application restart because snapshot persistence timed out".to_owned())
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -4055,7 +4095,11 @@ async fn acquire_dossier_ingestion_permit(
 ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
     match tokio::time::timeout(timeout, ingestion.acquire_owned()).await {
         Ok(Ok(permit)) => Ok(permit),
-        _ => Err(
+        Ok(Err(error)) => {
+            tracing::error!(%error, "Dossier ingestion semaphore was closed");
+            Err("Dossier processing is unavailable; restart the client before retrying".to_owned())
+        }
+        Err(_) => Err(
             "Dossier vault is busy; wait for the previous operation to finish before continuing"
                 .to_owned(),
         ),
@@ -4107,16 +4151,21 @@ async fn ingest_dossier_entry(
 ) -> Result<DocumentProjectionResponse, String> {
     require_main_window(&window)?;
     let _operation = dossiers.lock_operations().await;
+    if dossiers.recovery_required() {
+        return Err(DOSSIER_RECOVERY_REQUIRED_ERROR.to_owned());
+    }
     let ingestion_permit = acquire_dossier_ingestion_permit(
         Arc::clone(&state.dossier_ingestion),
         LOCAL_DOSSIER_WORKER_WAIT_TIMEOUT,
     )
     .await?;
-    let (filename, file) = dossiers
+    let (filename, file, expected_content_hash) = dossiers
         .open_entry(&request.dossier_ref, &request.entry_ref)
         .await?;
     let previous = dossiers.begin_processing(&request.dossier_ref, &request.entry_ref)?;
-    if let Err(error) = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await {
+    if let Err(error) =
+        persist_local_dossier_snapshot(&state, &dossiers, dossiers.snapshot()?).await
+    {
         let _ = dossiers.update_status(
             &request.dossier_ref,
             &request.entry_ref,
@@ -4138,6 +4187,7 @@ async fn ingest_dossier_entry(
             .ingest_open_file(
                 filename,
                 file,
+                expected_content_hash,
                 move || {
                     if source_state.entry_unchanged(&dossier_ref, &entry_ref)? {
                         Ok(())
@@ -4162,7 +4212,8 @@ async fn ingest_dossier_entry(
                 },
                 None,
             )?;
-            if let Err(error) = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
+            if let Err(error) =
+                persist_local_dossier_snapshot(&state, &dossiers, dossiers.snapshot()?).await
             {
                 tracing::error!(%error, "Ingestion committed but terminal dossier state could not be saved; automatic retry is disabled");
                 dossiers.update_status(
@@ -4171,8 +4222,9 @@ async fn ingest_dossier_entry(
                     "failed",
                     Some("outcome_uncertain"),
                 )?;
-                let _ = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await;
-                return Err("Dossier outcome is uncertain; check saved documents before rescanning or retrying".to_owned());
+                let _ =
+                    persist_local_dossier_snapshot(&state, &dossiers, dossiers.snapshot()?).await;
+                return Err("Dossier recovery requires an application restart: ingestion outcome is uncertain; check saved documents before rescanning or retrying".to_owned());
             }
             originals.register_original(binding);
             Ok(projection)
@@ -4187,7 +4239,7 @@ async fn ingest_dossier_entry(
                 DossierIngestFailure::Processing(error) => ("processing_failed", error, false),
                 DossierIngestFailure::TimedOut => (
                     "ingestion_timeout",
-                    "Dossier ingestion timed out after 30 minutes; its outcome is uncertain. Restart the client, then check Local documents before rescanning or retrying".to_owned(),
+                    "Dossier ingestion timed out after 30 minutes; its outcome is uncertain. Restart Hacienda to reconcile the vault, then verify saved documents before retrying".to_owned(),
                     true,
                 ),
             };
@@ -4198,9 +4250,10 @@ async fn ingest_dossier_entry(
                 Some(reason),
             )?;
             if timed_out {
+                dossiers.mark_recovery_required();
                 tracing::warn!(%error, "Dossier ingestion timed out; recovery will keep the entry non-retryable");
             } else if let Err(persist_error) =
-                persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
+                persist_local_dossier_snapshot(&state, &dossiers, dossiers.snapshot()?).await
             {
                 tracing::error!(%error, %persist_error, "Ingestion failed and failure state could not be saved");
             }
@@ -4213,9 +4266,14 @@ async fn ingest_dossier_entry(
 async fn publish_tokenized_workspace(
     window: WebviewWindow,
     state: tauri::State<'_, LocalFullDocumentState>,
+    dossiers: tauri::State<'_, LocalDossierState>,
     request: PublishTokenizedWorkspaceRequest,
 ) -> Result<token_workspace::TokenWorkspacePublication, String> {
     require_main_window(&window)?;
+    let _operation = dossiers.lock_operations().await;
+    if dossiers.recovery_required() {
+        return Err(DOSSIER_RECOVERY_REQUIRED_ERROR.to_owned());
+    }
     let service_guard = state.service().await?;
     let service = service_guard
         .as_ref()
@@ -4390,10 +4448,15 @@ async fn list_local_documents(
 async fn save_document(
     window: WebviewWindow,
     state: tauri::State<'_, LocalFullDocumentState>,
+    dossiers: tauri::State<'_, LocalDossierState>,
     originals: tauri::State<'_, OriginalViewerCommandState>,
     request: SaveDocumentRequest,
 ) -> Result<SaveDocumentCommandResponse, String> {
     require_main_window(&window)?;
+    let _operation = dossiers.lock_operations().await;
+    if dossiers.recovery_required() {
+        return Err(DOSSIER_RECOVERY_REQUIRED_ERROR.to_owned());
+    }
     let mut service_guard = state.service().await?;
     let service = service_guard
         .as_mut()

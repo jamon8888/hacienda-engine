@@ -274,10 +274,14 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             : "Dernier dossier restauré, mais son inventaire est incomplet; le traitement reste bloqué.",
         );
       })
-      .catch(() => {
+      .catch((error) => {
+        if (!cancelled && isDossierRecoveryRequiredError(error))
+          setDossierRecoveryRequired(true);
         if (!cancelled)
           setStatus(
-            "Le dernier dossier ne peut pas être rouvert. Sélectionnez à nouveau sa source.",
+            isDossierRecoveryRequiredError(error)
+              ? "La sauvegarde du dossier a expiré. Redémarrez le client puis vérifiez Documents enregistrés avant toute nouvelle ingestion."
+              : "Le dernier dossier ne peut pas être rouvert. Sélectionnez à nouveau sa source.",
           );
       });
     bridge
@@ -348,7 +352,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function pick() {
-    if (busy) return;
+    if (busy || dossierRecoveryRequired) return;
     if (!confirmProjectionReplacement()) return;
     setBusy(true);
     setStatus("");
@@ -370,7 +374,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function pickDossier() {
-    if (busy) return;
+    if (busy || dossierRecoveryRequired) return;
     setBusy(true);
     setStatus("");
     try {
@@ -384,6 +388,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       );
     } catch (error) {
       const reason = typeof error === "string" ? error : error?.message;
+      if (isDossierRecoveryRequiredError(error))
+        setDossierRecoveryRequired(true);
       const messages = {
         "Dossier selection was cancelled":
           "Sélection annulée ou sélecteur système indisponible.",
@@ -391,6 +397,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           "Impossible d’ouvrir le dossier sélectionné.",
         "Selected path is not a directory":
           "La sélection n’est pas un dossier.",
+        "Dossier root path must use UTF-8 characters":
+          "Le chemin du dossier doit utiliser uniquement des caractères UTF-8.",
         "Dossier inventory is unavailable":
           "L’inventaire local est indisponible.",
         "Invalid local dossier inventory": "L’inventaire reçu est invalide.",
@@ -398,7 +406,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           "Une entrée de l’inventaire est invalide.",
       };
       setStatus(
-        messages[reason] ||
+        isDossierRecoveryRequiredError(error)
+          ? "La sauvegarde du dossier a expiré. Redémarrez le client puis vérifiez Documents enregistrés avant toute nouvelle ingestion."
+          : messages[reason] ||
           (isDossierCapacityError(reason) ||
           reason?.startsWith("Dossier inventory exceeds the supported encrypted size")
             ? "Ce dossier dépasse la taille maximale prise en charge. Sélectionnez un sous-dossier plus petit."
@@ -463,6 +473,28 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           : `Projection tokenisée chargée : ${entry.relative_path}${next.rag_ready ? "" : " (recherche RAG indisponible)"}.`,
       );
     } catch (error) {
+      if (isDossierRecoveryRequiredError(error)) {
+        setDossierRecoveryRequired(true);
+        const uncertain = isDossierIngestOutcomeUncertainError(error);
+        setInventory((current) =>
+          current && {
+            ...current,
+            entries: current.entries.map((item) =>
+              item.reference === entry.reference
+                ? uncertain
+                  ? { ...item, status: "failed", reason: "outcome_uncertain" }
+                  : { ...item, status: entry.status, reason: entry.reason }
+                : item,
+            ),
+          },
+        );
+        setStatus(
+          uncertain
+            ? "La sauvegarde du résultat du fichier a expiré; son enregistrement est incertain. Redémarrez le client puis vérifiez Documents enregistrés avant toute relance."
+            : "La sauvegarde de l’état du dossier a expiré avant le lancement du fichier; l’entrée reste à traiter. Redémarrez le client puis vérifiez Documents enregistrés.",
+        );
+        return;
+      }
       if (isDossierCapacityError(error)) {
         setInventory(
           (current) =>
@@ -566,6 +598,19 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         }));
       },
       onFailure: (entry, error) => {
+        if (isDossierRecoveryRequiredError(error)) {
+          setDossierRecoveryRequired(true);
+          const uncertain = isDossierIngestOutcomeUncertainError(error);
+          setInventory((current) => current && ({
+            ...current,
+            entries: current.entries.map((item) => item.reference === entry.reference
+              ? uncertain
+                ? { ...item, status: "failed", reason: "outcome_uncertain" }
+                : { ...item, status: entry.status, reason: entry.reason }
+              : item),
+          }));
+          return uncertain ? "outcome_uncertain" : "recovery_required";
+        }
         const reason = dossierFailureReason(error);
         if (reason === "ingestion_timeout") setDossierRecoveryRequired(true);
         setInventory((current) => current && ({
@@ -575,6 +620,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         }));
         return reason;
       },
+      isRecoveryRequiredError: isDossierRecoveryRequiredError,
       isCapacityError: isDossierCapacityError,
       onCapacityBlocked: (entry) => setInventory((current) => current && ({
         ...current,
@@ -596,6 +642,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       timedOut,
       capacityBlocked,
       storageBlocked,
+      recoveryBlocked,
       stopped,
     } = result;
     const uncertainSummary = uncertain
@@ -608,9 +655,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       ? " Redémarrez le client puis vérifiez Documents enregistrés avant de rescanner ou relancer."
       : "";
     setStatus(
-      storageBlocked
-        ? `Traitement suspendu : le coffre termine une opération précédente; aucun nouveau fichier n’a été lancé et l’entrée reste à traiter. Attendez puis reprenez. ${ready} prêt(s), ${needsReview} en attente de revue.`
-        : stopped
+      recoveryBlocked
+        ? uncertain
+          ? `Traitement suspendu : le document actif a peut-être été enregistré. Redémarrez le client puis vérifiez Documents enregistrés avant de continuer. ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s).`
+          : `Traitement suspendu : l’état local a expiré avant le lancement du fichier. Redémarrez le client puis vérifiez Documents enregistrés; l’entrée reste à traiter. ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s).`
+        : storageBlocked
+          ? `Traitement suspendu : le coffre termine une opération précédente; aucun nouveau fichier n’a été lancé et l’entrée reste à traiter. Attendez puis reprenez. ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}.`
+          : stopped
           ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}. Le fichier actif est terminé ou marqué incertain; les autres restent à traiter.${timeoutRecovery}`
           : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}${capacityBlocked ? `. ${capacityBlocked} fichier(s) non traité(s) : dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.` : ". Recherche RAG facultative."}`,
     );
@@ -622,6 +673,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   async function publishTokenizedWorkspace() {
     if (
       busy ||
+      dossierRecoveryRequired ||
       !projection ||
       projection.review_required ||
       !savedProjectionIsCurrent
@@ -849,18 +901,22 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           <button
             type="button"
             onClick={() => void pickDossier()}
-            disabled={busy}
+            disabled={busy || dossierRecoveryRequired}
           >
             Choisir un dossier
           </button>
-          <button type="button" onClick={() => void pick()} disabled={busy}>
+          <button
+            type="button"
+            onClick={() => void pick()}
+            disabled={busy || dossierRecoveryRequired}
+          >
             {busy ? "Traitement…" : "Choisir un fichier"}
           </button>
           {projection?.review_required && (
             <button
               type="button"
               onClick={() => void approveCurrentDocument()}
-              disabled={busy || !editor}
+              disabled={busy || dossierRecoveryRequired || !editor}
             >
               Approuver la version
             </button>
@@ -870,6 +926,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             onClick={() => void save()}
             disabled={
               busy ||
+              dossierRecoveryRequired ||
               !workspaceStateReady ||
               !projection ||
               projection.review_required ||
@@ -890,6 +947,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             onClick={() => void publishTokenizedWorkspace()}
             disabled={
               busy ||
+              dossierRecoveryRequired ||
               !workspaceStateReady ||
               !!workspacePublication ||
               !savedProjectionIsCurrent ||
@@ -905,6 +963,12 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         d’environ 8 Mio. Une limite atteinte bloque le traitement complet;
         choisissez un sous-dossier si nécessaire.
       </p>
+      {dossierRecoveryRequired && (
+        <p className="status" role="alert">
+          Une opération du dossier a expiré. Redémarrez le client puis vérifiez
+          Documents enregistrés avant toute nouvelle ingestion.
+        </p>
+      )}
       {workspacePublication && (
         <aside className="status" aria-live="polite">
           <strong>Copie tokenisée partielle</strong>
@@ -1178,6 +1242,16 @@ function dossierFailureReason(error) {
   if (detail?.startsWith("Dossier ingestion timed out")) return "ingestion_timeout";
   if (detail?.startsWith("Dossier outcome is uncertain")) return "outcome_uncertain";
   return "processing_failed";
+}
+
+function isDossierRecoveryRequiredError(error) {
+  const detail = typeof error === "string" ? error : error?.message;
+  return detail?.startsWith("Dossier recovery requires an application restart");
+}
+
+function isDossierIngestOutcomeUncertainError(error) {
+  const detail = typeof error === "string" ? error : error?.message;
+  return detail?.includes("ingestion outcome is uncertain");
 }
 
 const VIEWER_TTL_MS = 59_000;
