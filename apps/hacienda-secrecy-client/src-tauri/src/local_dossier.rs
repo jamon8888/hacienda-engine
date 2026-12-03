@@ -52,9 +52,9 @@ pub struct IndexedDossier {
     fingerprints: HashMap<String, FileFingerprint>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LocalDossierState {
-    dossier: Mutex<Option<IndexedDossier>>,
+    dossier: std::sync::Arc<Mutex<Option<IndexedDossier>>>,
     operations: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -884,6 +884,29 @@ mod tests {
         assert_eq!(active.status, "failed");
         assert_eq!(active.reason.as_deref(), Some("outcome_uncertain"));
         assert_eq!(unprocessed.status, "discovered");
+
+        fs::remove_dir_all(root).expect("remove synthetic dossier");
+    }
+
+    #[test]
+    fn entry_unchanged_rejects_a_source_modified_during_processing() {
+        let root = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create synthetic dossier");
+        let source = root.join("brief.txt");
+        fs::write(&source, b"first version").expect("create synthetic file");
+
+        let (inventory, indexed) = scan(&root).expect("scan synthetic dossier");
+        let entry_ref = inventory.entries[0].reference.clone();
+        let state = LocalDossierState::default();
+        state.replace(indexed).expect("store inventory");
+        assert!(state
+            .entry_unchanged(&inventory.dossier_ref, &entry_ref)
+            .expect("check original source"));
+
+        fs::write(&source, b"changed while processing").expect("change source file");
+        assert!(!state
+            .entry_unchanged(&inventory.dossier_ref, &entry_ref)
+            .expect("check changed source"));
 
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
