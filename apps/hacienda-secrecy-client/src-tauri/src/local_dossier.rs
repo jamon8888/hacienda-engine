@@ -373,20 +373,8 @@ pub fn restore(
         "Saved dossier source is unavailable".to_owned()
     })?;
     let result = scan_canonical(root, root_capability, Some(snapshot))?;
-    ensure_snapshot_fits(&result.1)?;
+    ensure_terminal_status_reserve(&result.1)?;
     Ok(result)
-}
-
-fn ensure_snapshot_fits(dossier: &IndexedDossier) -> Result<(), String> {
-    let bytes = serde_json::to_vec(&dossier.snapshot())
-        .map_err(|_| "Dossier inventory cannot be sized".to_owned())?;
-    if bytes.len() > MAX_LOCAL_DOSSIER_STATE_BYTES {
-        return Err(
-            "Dossier inventory exceeds the supported encrypted size; narrow the folder and scan again"
-                .to_owned(),
-        );
-    }
-    Ok(())
 }
 
 fn ensure_terminal_status_reserve(dossier: &IndexedDossier) -> Result<(), String> {
@@ -759,8 +747,8 @@ pub fn is_supported_document(file_name: &std::ffi::OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_snapshot_fits, entry, is_supported_document, restore, same_file_version, scan,
-        signed_ns_since_epoch, snapshot_size_limit, FileFingerprint, IndexedDossier,
+        ensure_terminal_status_reserve, entry, is_supported_document, restore, same_file_version,
+        scan, signed_ns_since_epoch, snapshot_size_limit, FileFingerprint, IndexedDossier,
         LocalDossierInventory, LocalDossierState, MAX_LOCAL_DOSSIER_STATE_BYTES,
         TERMINAL_STATUS_RESERVE_BYTES,
     };
@@ -1265,7 +1253,7 @@ mod tests {
             },
             HashMap::new(),
         );
-        assert!(ensure_snapshot_fits(&oversized)
+        assert!(ensure_terminal_status_reserve(&oversized)
             .expect_err("oversized snapshot must fail closed")
             .contains("supported encrypted size"));
         drop(oversized);
