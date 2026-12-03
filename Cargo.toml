@@ -241,19 +241,16 @@ web-time = "1"
 # xberg's `mcp`/`api` features would pull `rmcp`/`axum` server code hacienda never
 # calls, for a surface this repo intentionally does not re-expose.
 #
-# Pinned to an official xberg-io/xberg commit rather than a sibling working tree. The
-# current upstream main commit carries a valid test_documents submodule pointer; older
-# release tags still point at orphaned fixture history and cannot be fetched by Cargo.
-# Keep this as an exact upstream SHA for reproducible builds, and re-check the official
+# Pinned to an official xberg-io/xberg commit rather than a sibling working tree. Keep
+# this as an exact upstream SHA for reproducible builds, and re-check the official
 # submodule pointer before moving it.
 #
 # To develop xberg and hacienda together, override locally without editing this file:
 #   cargo add --path ../xberg/crates/xberg   # or a [patch."https://github.com/xberg-io/xberg"] in .cargo/config.toml
 #
-# Upstream Xberg only. Pin the upstream main commit for reproducibility while the
-# upstream release/submodule history is being stabilized; do not route through a fork.
-# The upstream repository is reachable and its current main HEAD is 507fca3.
-xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "507fca3d3cc5b8e71f0e416af4a8aec15e18d2cd", features = [
+# Upstream Xberg only. This commit includes calamine 0.39's fixes for malformed
+# legacy spreadsheet files; keep the pin on the official repository.
+xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "ec1c70caa2b62c463406947b4511d9a73a5d6e16", features = [
     "redaction",
     "ner",
     "tokio-runtime",
