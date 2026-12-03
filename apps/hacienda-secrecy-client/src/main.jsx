@@ -484,7 +484,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       );
       setStatus({
         source_changed: `Source modifiée pendant le traitement : ${entry.relative_path}. Scannez à nouveau le dossier.`,
-        outcome_uncertain: `Résultat incertain pour ${entry.relative_path}. Vérifiez les documents enregistrés avant toute nouvelle ingestion.`,
+        outcome_uncertain: `Résultat incertain pour ${entry.relative_path}. Vérifiez les documents enregistrés. Cette version ne peut pas être relancée; modifiez le fichier puis rescanez le dossier.`,
         processing_failed: `Échec fermé pour ${entry.relative_path}.`,
       }[reason]);
     } finally {
@@ -986,7 +986,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                     {entry.reason === "processing_failed"
                       ? "Extraction, pseudonymisation ou stockage en échec. Le texte du document n’est pas affiché ici."
                       : entry.reason === "outcome_uncertain"
-                        ? "Le document a peut-être été enregistré. Vérifiez les documents enregistrés avant toute relance."
+                        ? "Le document a peut-être été enregistré. Cette version ne peut pas être relancée; modifiez le fichier puis rescanez le dossier."
                         : entry.reason === "source_changed"
                           ? "La source a changé. Scannez à nouveau le dossier avant de traiter cette version."
                       : entry.reason}
