@@ -4124,6 +4124,8 @@ mod tests {
             sheet_name: None,
             ocr_confidence: None,
             native_content: None,
+            geometry: None,
+            viewports: None,
         };
 
         let annotation = xberg::PdfAnnotation {
@@ -4137,6 +4139,9 @@ mod tests {
             subject: None,
             quad_points: None,
             marked_text: None,
+            vertices: None,
+            ink_list: None,
+            measure: None,
         };
 
         let form_field = xberg::PdfFormField {
