@@ -1,6 +1,6 @@
 # Wayfinder #189 — OCR local `fra+eng`
 
-Statut : **le mécanisme d’empaquetage `eng+fra` est implémenté; le paquet Debian debug et une vraie extraction PNG hors réseau passent localement.** Le client pointe Xberg vers le dossier embarqué au démarrage et échoue explicitement si une langue manque. Les bundles macOS/Windows et l’ingestion complète de dossier restent à valider avant de clore l’issue.
+Statut : **le mécanisme d’empaquetage `eng+fra` est implémenté; le paquet Debian debug et une vraie extraction PNG hors réseau passent localement.** Un corpus OCR synthétique couvre maintenant les formats et les langues annoncés par le ticket, et la CI desktop le rejoue sur macOS et Windows natifs ainsi que depuis les ressources installées. Les résultats natifs restent à obtenir. Le client pointe Xberg vers le dossier embarqué au démarrage et échoue explicitement si une langue manque. Les bundles macOS/Windows et l’ingestion complète de dossier restent à valider avant de clore l’issue.
 
 ## Implémentation
 
@@ -11,6 +11,14 @@ Statut : **le mécanisme d’empaquetage `eng+fra` est implémenté; le paquet D
 - La liste `bundle.resources` utilise le glob `resources/tessdata/**/*`; la [documentation Tauri sur les ressources](https://github.com/tauri-apps/tauri-docs/blob/v2/src/content/docs/develop/resources.mdx) indique que les globs conservent la structure relative sous `$RESOURCE`. Cela justifie le chemin attendu dans le bundle, mais l’extraction et le lancement des installateurs macOS/Windows restent à valider.
 - Le moteur Tesseract reste statiquement lié par les features déjà activées. Aucun changement amont Xberg ni crate supplémentaire n’est requis.
 - Le contrôle de frontière de données confirme que `HaciendaFacade::process` remplace les PII du contenu extrait avant de le retourner lorsque le PII est activé; `ingest_path` exige ce mode puis construit la projection depuis ce résultat. Le backend RAG et l’éditeur reçoivent donc le texte pseudonymisé/tokenisé, tandis que l’original est passé séparément au coffre local. Aucun appel de logging/tracing n’est présent dans `ingest_path`; l’audit des logs des dépendances et de l’exécution installée reste à faire.
+
+## Corpus OCR synthétique
+
+- `apps/hacienda-secrecy-client/scripts/generate_ocr_fixtures.py` génère le corpus et l’écrit dans `apps/hacienda-secrecy-client/src-tauri/tests/fixtures/`. Les fichiers sont commités en binaire parce que les runners natifs n’ont pas Pillow; le script documente la source de chaque fixture et ne contient que du texte synthétique.
+- Le corpus couvre les formats annoncés par le ticket: image française (`ocr-fra.png`), image anglaise (`ocr-eng.png`), image français+anglais (`ocr-fra-eng.png`), PDF avec couche texte (`ocr-native.pdf`), PDF scanné image-only (`ocr-scanned.pdf`) et PDF mixte (`ocr-mixed.pdf`, page texte + page image).
+- Chaque cas est lu avec les langues annoncées: `fra` seul, `eng` seul, puis `fra+eng`. Le test exige un résultat unique, aucune erreur d’extraction, aucune page OCR non récupérée et la présence des mots attendus dans le texte extrait. Le texte OCR brut ne figure dans aucun message d’assertion: le client ne doit pas copier le texte extrait dans les logs.
+- Le test enfant tourne dans un processus séparé, avec `TESSDATA_PREFIX` pointant sur les packs embarqués, un cache Xberg isolé et le réseau fermé par un proxy local. Le test parent vérifie qu'aucun pack de langue n'a été matérialisé dans le cache.
+- `HACIENDA_OCR_TESSDATA_DIR` permet de rejouer le même corpus contre un autre dossier de packs. La CI desktop l'utilise pour rejouer le corpus contre les ressources réellement livrées par le bundle.
 
 ## Vérifications effectuées
 
@@ -26,20 +34,27 @@ cd apps/hacienda-secrecy-client
 npm run prepare:tessdata
 cd src-tauri
 cargo test --locked --bin hacienda-secrecy-client bundled_tessdata_requires_both_configured_languages
-cargo test --locked --bin hacienda-secrecy-client bundled_fra_eng_tessdata_ocr_works_without_runtime_download
+cargo test --locked --bin hacienda-secrecy-client bundled_tessdata_ocr_corpus_reads_without_runtime_download
+cargo test --locked --bin hacienda-secrecy-client rejects_unrecovered_ocr_page_failures
 cargo check --locked --bin hacienda-secrecy-client
 npm run tauri:build -- --debug --bundles deb
 ```
 
 Le contenu généré de `src-tauri/resources/tessdata/` est ignoré par Git; il est récupéré et validé par chaque build. Le paquet ajoute environ 5,2 MB de modèles OCR.
 
+## CI desktop
+
+- La CI desktop exécute la suite du binaire `hacienda-secrecy-client` sur les runners natifs `macos-arm64` et `windows-x86_64`. Cette suite inclut le corpus OCR ci-dessus, lu depuis les packs staged.
+- Deux étapes supplémentaires vérifient le layout livré et rejouent le corpus contre lui: sur macOS, le dossier `resources/tessdata` dans `Hacienda Secrecy Client.app/Contents/Resources`; sur Windows, l'application installée par le MSI (`C:\Program Files\Hacienda Secrecy Client\resources\tessdata`). Dans les deux cas le corpus est relu avec `HACIENDA_OCR_TESSDATA_DIR` pointant sur ces ressources.
+- Les cibles `macos-universal` et `windows-arm64` sont cross-compilées: elles prouvent l'empaquetage, pas l'exécution du binaire. Le job `windows-arm64` échoue actuellement à l'édition de liens sur les symboles NEON de Tesseract (`DotProductNEON` et consorts), défaut préexistant et hors périmètre de ce ticket; voir [#196](https://github.com/jamon8888/hacienda-engine/pull/196).
+
 ## Reste à valider pour #189
 
 L’issue [#189](https://github.com/jamon8888/hacienda-engine/issues/189) reste ouverte. Le smoke test local ne prouve pas encore l’acceptation multiplateforme et dossier complet. Il reste à :
 
-1. exécuter des tests OCR synthétiques sur les bundles installés macOS et Windows (PDF texte, PDF scanné, image et PDF mixte, français et anglais), avec réseau désactivé et cache Xberg vide;
-2. confirmer sur ces installateurs que `resource_dir/resources/tessdata` correspond au layout produit par chaque cible Tauri et que l’extraction réussit depuis ce dossier;
+1. exécuter les tests OCR synthétiques sur les runners natifs macOS et Windows (PDF texte, PDF scanné, image et PDF mixte, français et anglais), avec réseau désactivé et cache Xberg vide, puis rejouer le corpus contre les ressources installées;
+2. confirmer sur l'application installée que `resource_dir/resources/tessdata` correspond au layout produit par chaque cible Tauri et que l’extraction réussit depuis ce dossier;
 3. vérifier en CI l’état visible par fichier (`En cours`, `Échec`) lors d’une indisponibilité modèle/backend/lecture OCR; les erreurs de traitement sont présentées sous un motif générique et ne propagent pas le message backend dans le renderer;
 4. compléter l’audit de fuite en exécution pour les logs, viewer tokenisé et payloads fournisseurs. La revue du code confirme que le renderer reçoit la projection tokenisée et que l’interface n’affiche pas le message d’erreur brut; cela ne remplace pas une vérification runtime.
 
-Le traitement de dossier met à jour le statut de chaque fichier pendant le lot et conserve un motif générique d’échec. Aucun nouveau test n’a été exécuté localement pour ces changements; la CI doit les valider. Le test OCR hors ligne est prouvé localement sur Linux; aucun build ou résultat OCR macOS/Windows n’est revendiqué. Les critères de sécurité et de parcours utilisateur du ticket demeurent à démontrer.
+Le traitement de dossier met à jour le statut de chaque fichier pendant le lot et conserve un motif générique d’échec. Aucun test n’a été exécuté localement pour ces changements; la CI doit les valider. Le test OCR hors ligne est prouvé localement sur Linux; aucun build ni résultat OCR macOS/Windows n’est revendiqué. Les critères de sécurité et de parcours utilisateur du ticket demeurent à démontrer.
