@@ -8,14 +8,6 @@ export function getDossierBatchEntries(entries) {
   ));
 }
 
-export function shouldStopDossierBatch(cancelled, completed, total) {
-  return cancelled && completed < total;
-}
-
-export function shouldStartDossierBatchEntry(cancelled) {
-  return !cancelled;
-}
-
 export async function runDossierBatch(entries, {
   isCancelled,
   onStart,
@@ -38,7 +30,7 @@ export async function runDossierBatch(entries, {
   let stopped = false;
 
   for (const [index, entry] of entries.entries()) {
-    if (!shouldStartDossierBatchEntry(isCancelled())) break;
+    if (isCancelled()) break;
     onStart(entry, index, entries.length);
     try {
       const result = await ingest(entry, index);
@@ -81,6 +73,7 @@ export async function runDossierBatch(entries, {
       stopped ||
       (!capacityBlocked &&
         !storageBlocked &&
-        shouldStopDossierBatch(isCancelled(), completed, entries.length)),
+        isCancelled() &&
+        completed < entries.length),
   };
 }
