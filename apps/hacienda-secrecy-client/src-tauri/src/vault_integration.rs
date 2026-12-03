@@ -179,7 +179,7 @@ impl VaultIntegration {
             VaultIntegrationError::SqliteVault(crate::sqlite_vault::VaultError::Io(error))
         })?;
 
-        let integration = Self {
+        let mut integration = Self {
             vault,
             key_resolver: Arc::new(key_resolver),
             installation_id,
@@ -188,6 +188,7 @@ impl VaultIntegration {
             audit_config_hash,
         };
         integration.verify_vault_key()?;
+        integration.vault.migrate_dossier_state_schema()?;
         Ok(integration)
     }
 
@@ -1038,6 +1039,65 @@ mod tests {
             VaultLimits::default(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn wrong_key_does_not_migrate_a_v2_vault() {
+        let dir = tempdir().unwrap();
+        let open = |resolver| {
+            VaultIntegration::open(
+                dir.path(),
+                resolver,
+                "install-test".to_string(),
+                "vault-test".to_string(),
+                "tenant-test".to_string(),
+                "test-config-hash".to_string(),
+                VaultLimits::default(),
+            )
+        };
+        drop(open(test_key_resolver()).unwrap());
+
+        let db_path = dir.path().join("vault.sqlite");
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE dossier_state;
+             UPDATE vault_meta SET schema_version = 2 WHERE id = 1;",
+            )
+            .unwrap();
+        drop(connection);
+
+        assert!(open(VaultKeyResolver(Zeroizing::new([0x24; VAULT_KEY_BYTES]))).is_err());
+
+        let connection = Connection::open(&db_path).unwrap();
+        let version: i64 = connection
+            .query_row(
+                "SELECT schema_version FROM vault_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let table_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'dossier_state'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(table_count, 0);
+        drop(connection);
+
+        drop(open(test_key_resolver()).unwrap());
+        let connection = Connection::open(&db_path).unwrap();
+        let version: i64 = connection
+            .query_row(
+                "SELECT schema_version FROM vault_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, crate::sqlite_vault::SCHEMA_VERSION);
     }
 
     #[cfg(unix)]
