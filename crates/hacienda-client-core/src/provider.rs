@@ -2554,6 +2554,10 @@ mod tests {
     fn gateway_http_client_does_not_follow_redirects() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind gateway fixture");
         let address = listener.local_addr().expect("fixture address");
+        let redirect_target = TcpListener::bind("127.0.0.1:0")
+            .expect("bind redirect target fixture")
+            .local_addr()
+            .expect("redirect target address");
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().expect("accept gateway request");
             let mut request = BufReader::new(socket.try_clone().expect("clone socket"));
@@ -2564,7 +2568,7 @@ mod tests {
             }
             socket
                 .write_all(
-                    b"HTTP/1.1 302 Found\r\nLocation: https://provider.example/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    format!("HTTP/1.1 302 Found\r\nLocation: http://{redirect_target}/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
                 )
                 .expect("write redirect");
         });
