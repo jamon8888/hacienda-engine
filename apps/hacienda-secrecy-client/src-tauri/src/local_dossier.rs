@@ -1231,6 +1231,14 @@ mod tests {
     }
 
     #[test]
+    fn legacy_fingerprints_without_content_hash_still_deserialize() {
+        let fingerprint: FileFingerprint =
+            serde_json::from_str(r#"{"length":7,"modified_ns":10}"#)
+                .expect("decode pre-hash snapshot fingerprint");
+        assert_eq!(fingerprint.content_hash, None);
+    }
+
+    #[test]
     fn oversized_inventory_is_rejected_before_selection_can_publish_it() {
         let root = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).expect("create synthetic directory");
