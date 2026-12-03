@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { isDossierCapacityError } from "./dossier-errors.js";
 import {
   createRendererBridge,
   createTurnRequest,
@@ -9,6 +10,16 @@ import {
   readTokenizedChunks,
   tokenizedTextToDocument,
 } from "./tauri-bridge.js";
+
+test("dossier capacity failures stay distinct from ingestion failures", () => {
+  assert.equal(
+    isDossierCapacityError(
+      "Dossier inventory has insufficient encrypted space for pending status updates",
+    ),
+    true,
+  );
+  assert.equal(isDossierCapacityError(new Error("Dossier entry is unavailable")), false);
+});
 
 test("local dossier folder navigation returns only direct children", () => {
   const entries = [

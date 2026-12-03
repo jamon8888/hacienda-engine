@@ -111,7 +111,11 @@ def stage_from_nupkg(archive: Path, stage: Path, prefix: str, libraries: list[st
             if relative is None:
                 continue
             parts = relative.parts
-            if len(parts) >= 3 and parts[-2] == "native" and parts[-1] in libraries:
+            if (
+                len(parts) == len(PurePosixPath(prefix).parts) + 1
+                and parts[:-1] == PurePosixPath(prefix).parts
+                and parts[-1] in libraries
+            ):
                 data = bundle.read(name)
                 (stage / "lib" / parts[-1]).parent.mkdir(parents=True, exist_ok=True)
                 (stage / "lib" / parts[-1]).write_bytes(data)
