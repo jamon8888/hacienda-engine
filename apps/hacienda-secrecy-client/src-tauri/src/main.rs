@@ -3963,6 +3963,7 @@ async fn persist_local_dossier_snapshot(
     documents: &LocalFullDocumentState,
     snapshot: &LocalDossierSnapshot,
 ) -> Result<(), String> {
+    // shortcut: each entry transition rewrites the bounded snapshot; move to encrypted per-entry state if large real dossiers make batch time excessive.
     let vault = documents
         .vault
         .as_ref()
