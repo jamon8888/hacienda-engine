@@ -16,11 +16,21 @@ export function shouldStartDossierBatchEntry(cancelled) {
   return !cancelled;
 }
 
-export async function runDossierBatch(entries, { isCancelled, onStart, ingest, onSuccess, onFailure }) {
+export async function runDossierBatch(entries, {
+  isCancelled,
+  onStart,
+  ingest,
+  onSuccess,
+  onFailure,
+  isCapacityError = () => false,
+  onCapacityBlocked = () => {},
+}) {
   let ready = 0;
   let needsReview = 0;
   let failed = 0;
   let uncertain = 0;
+  let timedOut = 0;
+  let capacityBlocked = 0;
   let completed = 0;
 
   for (const [index, entry] of entries.entries()) {
@@ -32,9 +42,15 @@ export async function runDossierBatch(entries, { isCancelled, onStart, ingest, o
       else ready += 1;
       onSuccess(entry, result);
     } catch (error) {
+      if (isCapacityError(error)) {
+        capacityBlocked = entries.length - index;
+        onCapacityBlocked(entry, error);
+        break;
+      }
       failed += 1;
       const reason = onFailure(entry, error);
-      if (reason === "outcome_uncertain") uncertain += 1;
+      if (reason === "outcome_uncertain" || reason === "ingestion_timeout") uncertain += 1;
+      if (reason === "ingestion_timeout") timedOut += 1;
     }
     completed += 1;
   }
@@ -44,7 +60,9 @@ export async function runDossierBatch(entries, { isCancelled, onStart, ingest, o
     needsReview,
     failed,
     uncertain,
+    timedOut,
+    capacityBlocked,
     completed,
-    stopped: shouldStopDossierBatch(isCancelled(), completed, entries.length),
+    stopped: capacityBlocked === 0 && shouldStopDossierBatch(isCancelled(), completed, entries.length),
   };
 }

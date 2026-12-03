@@ -55,7 +55,9 @@ jobs:
             target: aarch64-apple-darwin
             args: ""
           - name: macos-universal
-            runner: macos-15
+            # Build both slices on Intel: Tesseract's ARM-host SIMD detection
+            # leaves NEON references in the cross-compiled x86_64 slice.
+            runner: macos-15-intel
             target: aarch64-apple-darwin
             args: ""
             universal: true
@@ -146,12 +148,20 @@ jobs:
           key: ort-nuget-${{ runner.os }}-1.23.2
 
       - name: Stage ONNX Runtime (checksum-pinned NuGet)
+        if: matrix.universal != true
         working-directory: apps/hacienda-secrecy-client
         run: npm run prepare:onnxruntime
         env:
           # Cross-compiled Windows ARM64 needs the ARM64 native runtime even though
           # the host runner is x86_64.
           HACIENDA_ORT_TARGET: ${{ matrix.name == 'windows-arm64' && 'aarch64-pc-windows-msvc' || '' }}
+
+      - name: Stage ONNX Runtime (arm64 slice)
+        if: matrix.universal == true
+        working-directory: apps/hacienda-secrecy-client
+        run: npm run prepare:onnxruntime
+        env:
+          HACIENDA_ORT_TARGET: aarch64-apple-darwin
 
       # Stage both model packs in the app bundle so runtime OCR never downloads data.
       - name: Stage Tesseract language data (checksum-pinned)
@@ -196,6 +206,13 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Stage ONNX Runtime (x86_64 slice)
+        if: matrix.universal == true
+        working-directory: apps/hacienda-secrecy-client
+        run: npm run prepare:onnxruntime
+        env:
+          HACIENDA_ORT_TARGET: x86_64-apple-darwin
 
       - name: Build Tauri bundle (x86_64 slice)
         if: matrix.universal == true

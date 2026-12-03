@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
+import { isDossierCapacityError } from "./dossier-errors.js";
+import { getDossierBatchEntries, isDossierEntryRetryable, runDossierBatch } from "./dossier-batch.js";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { Mark, mergeAttributes } from "@tiptap/core";
@@ -13,7 +15,6 @@ import {
   readTokenizedChunks,
   tokenizedTextToDocument,
 } from "./tauri-bridge.js";
-import { getDossierBatchEntries, isDossierEntryRetryable, runDossierBatch } from "./dossier-batch.js";
 import "./styles.css";
 
 const SensitiveMark = Mark.create({
@@ -213,11 +214,12 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [workspacePublication, setWorkspacePublication] = useState(null);
   const [workspaceStateReady, setWorkspaceStateReady] = useState(false);
   const [workspaceRestoreBusy, setWorkspaceRestoreBusy] = useState(true);
+  const [workspaceRestoreError, setWorkspaceRestoreError] = useState("");
   const [status, setStatus] = useState("");
-  const cancelDossierBatch = useRef(false);
-  const [dossierProgress, setDossierProgress] = useState(null);
   const dossierSelectionRef = useRef(0);
   const [editorRevision, setEditorRevision] = useState(0);
+  const cancelDossierBatch = useRef(false);
+  const [dossierProgress, setDossierProgress] = useState(null);
   const editor = useEditor({
     extensions: [StarterKit.configure({ history: true }), SensitiveMark],
     content: { type: "doc", content: [{ type: "paragraph" }] },
@@ -276,12 +278,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         if (!cancelled) {
           setWorkspacePublication(publication);
           setWorkspaceStateReady(true);
+          setWorkspaceRestoreError("");
         }
       })
       .catch((error) => {
         if (!cancelled) {
           const detail = typeof error === "string" ? error : error?.message;
-          setStatus(
+          setWorkspaceRestoreError(
             detail
               ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
               : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
@@ -360,11 +363,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function pickDossier() {
     if (busy) return;
-    dossierSelectionRef.current += 1;
     setBusy(true);
     setStatus("");
     try {
       const next = await bridge.pickLocalDossier();
+      dossierSelectionRef.current += 1;
       setInventory(next);
       setStatus(
         next.complete
@@ -388,7 +391,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       };
       setStatus(
         messages[reason] ||
-          (reason?.startsWith("Dossier inventory exceeds the supported encrypted size")
+          (isDossierCapacityError(reason) ||
+          reason?.startsWith("Dossier inventory exceeds the supported encrypted size")
             ? "Ce dossier dépasse la taille maximale prise en charge. Sélectionnez un sous-dossier plus petit."
             : null) ||
           "Impossible d’inventorier ce dossier local. Vérifiez l’accès au dossier et réessayez.",
@@ -450,6 +454,23 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           : `Projection tokenisée chargée : ${entry.relative_path}${next.rag_ready ? "" : " (recherche RAG indisponible)"}.`,
       );
     } catch (error) {
+      if (isDossierCapacityError(error)) {
+        setInventory(
+          (current) =>
+            current && {
+              ...current,
+              entries: current.entries.map((item) =>
+                item.reference === entry.reference
+                  ? { ...item, status: entry.status, reason: entry.reason }
+                  : item,
+              ),
+            },
+        );
+        setStatus(
+          "Dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.",
+        );
+        return;
+      }
       const reason = dossierFailureReason(error);
       setInventory(
         (current) =>
@@ -465,6 +486,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       setStatus({
         source_changed: `Source modifiée pendant le traitement : ${entry.relative_path}. Scannez à nouveau le dossier.`,
         outcome_uncertain: `Résultat incertain pour ${entry.relative_path}. Vérifiez les documents enregistrés avant toute nouvelle ingestion.`,
+        ingestion_timeout: `Délai dépassé pour ${entry.relative_path}. Résultat incertain : vérifiez les documents enregistrés avant toute nouvelle ingestion.`,
         processing_failed: `Échec fermé pour ${entry.relative_path}.`,
       }[reason]);
     } finally {
@@ -486,6 +508,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     }
     setBusy(true);
     cancelDossierBatch.current = false;
+    setDossierProgress(null);
     setStatus("Traitement Hacienda du dossier…");
     const result = await runDossierBatch(entries, {
       isCancelled: () => cancelDossierBatch.current,
@@ -494,66 +517,52 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         setStatus(
           `Pipeline Hacienda locale · ${index + 1}/${total} · ${entry.relative_path}`,
         );
-        setInventory(
-          (current) =>
-            current && {
-              ...current,
-              entries: current.entries.map((item) =>
-                item.reference === entry.reference
-                  ? { ...item, status: "processing", reason: null }
-                  : item,
-              ),
-            },
-        );
+        setInventory((current) => current && ({
+          ...current,
+          entries: current.entries.map((item) => item.reference === entry.reference
+            ? { ...item, status: "processing", reason: null } : item),
+        }));
       },
       ingest: (entry) => bridge.ingestDossierEntry({
           dossierRef: inventory.dossier_ref,
           entryRef: entry.reference,
-        }),
+      }),
       onSuccess: (entry, next) => {
         setProjection(next);
         setEmbeddingReady(next.rag_ready);
-        setInventory(
-          (current) =>
-            current && {
-              ...current,
-              entries: current.entries.map((item) =>
-                item.reference === entry.reference
-                  ? {
-                      ...item,
-                      status: next.review_required ? "needs_review" : "ready",
-                      reason: null,
-                    }
-                  : item,
-              ),
-            },
-        );
+        setInventory((current) => current && ({
+          ...current,
+          entries: current.entries.map((item) => item.reference === entry.reference
+            ? { ...item, status: next.review_required ? "needs_review" : "ready", reason: null }
+            : item),
+        }));
       },
       onFailure: (entry, error) => {
         const reason = dossierFailureReason(error);
-        setInventory(
-          (current) =>
-            current && {
-              ...current,
-              entries: current.entries.map((item) =>
-                item.reference === entry.reference
-                  ? { ...item, status: "failed", reason }
-                  : item,
-              ),
-            },
-        );
+        setInventory((current) => current && ({
+          ...current,
+          entries: current.entries.map((item) => item.reference === entry.reference
+            ? { ...item, status: "failed", reason } : item),
+        }));
         return reason;
       },
+      isCapacityError: isDossierCapacityError,
+      onCapacityBlocked: (entry) => setInventory((current) => current && ({
+        ...current,
+        entries: current.entries.map((item) => item.reference === entry.reference
+          ? { ...item, status: entry.status, reason: entry.reason } : item),
+      })),
     });
-    const { ready, needsReview, failed, uncertain, stopped } = result;
+    const { ready, needsReview, failed, uncertain, timedOut, capacityBlocked, stopped } = result;
     const uncertainSummary = uncertain
       ? ` dont ${uncertain} résultat(s) incertain(s) à vérifier avant toute relance`
       : "";
-    setStatus(
-      stopped
-        ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}. Le fichier actif est terminé; les autres restent à traiter.`
-        : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}. Recherche RAG facultative.`,
-    );
+    const timeoutSummary = timedOut
+      ? ` (${timedOut} délai(s) dépassé(s) après 30 minutes)`
+      : "";
+    setStatus(stopped
+      ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}. Le fichier actif est terminé ou marqué incertain; les autres restent à traiter.`
+      : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}${capacityBlocked ? `. ${capacityBlocked} fichier(s) non traité(s) : dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.` : ". Recherche RAG facultative."}`);
     await refreshSavedDocuments();
     setDossierProgress(null);
     setBusy(false);
@@ -965,6 +974,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                   <small>
                     {entry.reason === "processing_failed"
                       ? "Extraction, pseudonymisation ou stockage en échec. Le texte du document n’est pas affiché ici."
+                      : entry.reason === "ingestion_timeout"
+                        ? "Délai dépassé après 30 minutes. Le document a peut-être été enregistré; vérifiez les documents enregistrés avant toute nouvelle ingestion."
                       : entry.reason === "outcome_uncertain"
                         ? "Le document a peut-être été enregistré. Vérifiez les documents enregistrés avant toute relance."
                         : entry.reason === "source_changed"
@@ -1065,6 +1076,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           {status}
         </p>
       )}
+      {workspaceRestoreError && (
+        <p className="status" role="alert">
+          {workspaceRestoreError}
+        </p>
+      )}
       {!workspaceStateReady && (
         <button
           type="button"
@@ -1076,12 +1092,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
               .then((publication) => {
                 setWorkspacePublication(publication);
                 setWorkspaceStateReady(true);
+                setWorkspaceRestoreError("");
                 setStatus("");
               })
               .catch((error) => {
                 const detail =
                   typeof error === "string" ? error : error?.message;
-                setStatus(
+                setWorkspaceRestoreError(
                   detail
                     ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
                     : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
@@ -1107,6 +1124,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 function dossierFailureReason(error) {
   const detail = typeof error === "string" ? error : error?.message;
   if (detail?.startsWith("Dossier source changed")) return "source_changed";
+  if (detail?.startsWith("Dossier ingestion timed out")) return "ingestion_timeout";
   if (detail?.startsWith("Dossier outcome is uncertain")) return "outcome_uncertain";
   return "processing_failed";
 }

@@ -11,6 +11,7 @@ use std::{
 
 const MAX_DOSSIER_ENTRIES: usize = 20_000;
 const MAX_DOSSIER_DEPTH: usize = 128;
+const TERMINAL_STATUS_RESERVE_BYTES: usize = 16;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalDossierEntry {
@@ -71,6 +72,15 @@ impl LocalDossierState {
         Ok(())
     }
 
+    pub fn current_inventory(&self) -> Result<Option<LocalDossierInventory>, String> {
+        Ok(self
+            .dossier
+            .lock()
+            .map_err(|_| "Dossier inventory is unavailable".to_owned())?
+            .as_ref()
+            .map(|dossier| dossier.inventory.clone()))
+    }
+
     pub fn snapshot(&self) -> Result<LocalDossierSnapshot, String> {
         let guard = self
             .dossier
@@ -112,6 +122,50 @@ impl LocalDossierState {
         entry.status = status.to_owned();
         entry.reason = reason.map(str::to_owned);
         Ok(())
+    }
+
+    pub fn begin_processing(
+        &self,
+        dossier_ref: &str,
+        entry_ref: &str,
+    ) -> Result<LocalDossierEntry, String> {
+        let mut guard = self
+            .dossier
+            .lock()
+            .map_err(|_| "Dossier inventory is unavailable".to_owned())?;
+        let dossier = guard
+            .as_mut()
+            .filter(|dossier| dossier.reference == dossier_ref)
+            .ok_or_else(|| "Dossier inventory is no longer available".to_owned())?;
+        let previous = {
+            let entry = dossier
+                .inventory
+                .entries
+                .iter_mut()
+                .find(|entry| entry.reference == entry_ref && entry.kind == "file")
+                .ok_or_else(|| "Dossier entry is unavailable".to_owned())?;
+            if !is_ingestion_eligible(entry) {
+                return Err("Dossier entry is not eligible for ingestion".to_owned());
+            }
+            let previous = entry.clone();
+            entry.status = "processing".to_owned();
+            entry.reason = None;
+            previous
+        };
+        if let Err(error) = ensure_terminal_status_reserve(dossier) {
+            let Some(entry) = dossier
+                .inventory
+                .entries
+                .iter_mut()
+                .find(|entry| entry.reference == entry_ref && entry.kind == "file")
+            else {
+                return Err("Dossier entry is unavailable".to_owned());
+            };
+            entry.status = previous.status.clone();
+            entry.reason.clone_from(&previous.reason);
+            return Err(error);
+        }
+        Ok(previous)
     }
 
     pub fn entry_unchanged(&self, dossier_ref: &str, entry_ref: &str) -> Result<bool, String> {
@@ -263,6 +317,9 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
     let root = root
         .canonicalize()
         .map_err(|_| "Selected dossier cannot be opened".to_owned())?;
+    if root.to_str().is_none() {
+        return Err("Dossier root path must use UTF-8 characters".to_owned());
+    }
     if !root.is_dir() {
         return Err("Selected path is not a directory".to_owned());
     }
@@ -270,7 +327,7 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
         .map_err(|_| "Selected dossier cannot be opened".to_owned())?;
 
     let result = scan_canonical(root, root_capability, None)?;
-    ensure_snapshot_fits(&result.1)?;
+    ensure_terminal_status_reserve(&result.1)?;
     Ok(result)
 }
 
@@ -306,6 +363,43 @@ fn ensure_snapshot_fits(dossier: &IndexedDossier) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn ensure_terminal_status_reserve(dossier: &IndexedDossier) -> Result<(), String> {
+    let bytes = serde_json::to_vec(&dossier.snapshot())
+        .map_err(|_| "Dossier inventory cannot be sized".to_owned())?;
+    if bytes.len() > snapshot_size_limit(&dossier.inventory) {
+        return Err(
+            "Dossier inventory has insufficient encrypted space for ingestion status updates; narrow the folder and scan again"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn is_ingestion_eligible(entry: &LocalDossierEntry) -> bool {
+    entry.status == "discovered"
+        || (entry.status == "failed"
+            && matches!(
+                entry.reason.as_deref(),
+                Some("processing_failed" | "interrupted")
+            ))
+}
+
+fn snapshot_size_limit(inventory: &LocalDossierInventory) -> usize {
+    let pending_entries = inventory
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == "file" && (is_ingestion_eligible(entry) || entry.status == "processing")
+        })
+        .count();
+    let reserve = if inventory.complete {
+        pending_entries.saturating_mul(TERMINAL_STATUS_RESERVE_BYTES)
+    } else {
+        0
+    };
+    MAX_LOCAL_DOSSIER_STATE_BYTES.saturating_sub(reserve)
 }
 
 fn scan_canonical(
@@ -401,7 +495,7 @@ fn scan_canonical(
             let file_name = child.file_name();
             let relative_path = relative_directory.join(&file_name);
             // shortcut: reject non-UTF-8 paths, upgrade when snapshots can persist lossless native-path identities.
-            if relative_path.to_str().is_none() {
+            let Some(relative_key) = relative_path.to_str() else {
                 complete = false;
                 entries.push(entry(
                     &relative_path,
@@ -411,7 +505,7 @@ fn scan_canonical(
                     None,
                 ));
                 continue;
-            }
+            };
             let file_type = match child.file_type() {
                 Ok(metadata) => metadata,
                 Err(_) => {
@@ -454,23 +548,18 @@ fn scan_canonical(
                         continue;
                     }
                 };
-                let relative_key = relative_path
-                    .to_str()
-                    .expect("non-UTF8 paths are rejected before indexing");
                 let old_entry = prior_entries
                     .as_ref()
-                    .and_then(|entries| entries.get(relative_key));
-                let unchanged = old_entry.is_some_and(|old| {
-                    old.kind == "file"
-                        && prior_fingerprints
-                            .get(&old.relative_path)
-                            .is_some_and(|previous| same_file_version(previous, &fingerprint))
-                });
-                let reference = if unchanged {
-                    old_entry.expect("checked prior entry").reference.clone()
-                } else {
-                    uuid::Uuid::new_v4().to_string()
-                };
+                    .and_then(|entries| entries.get(relative_key))
+                    .filter(|old| {
+                        old.kind == "file"
+                            && prior_fingerprints
+                                .get(&old.relative_path)
+                                .is_some_and(|previous| same_file_version(previous, &fingerprint))
+                    });
+                let reference = old_entry
+                    .map(|old| old.reference.clone())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 if supported {
                     paths.insert(reference.clone(), relative_path.clone());
                     fingerprints.insert(relative_key.to_owned(), fingerprint);
@@ -486,17 +575,14 @@ fn scan_canonical(
                     },
                     Some(reference),
                 );
-                if let Some(old) = old_entry.filter(|old| old.kind == "file") {
-                    if supported
-                        && unchanged
-                        && matches!(old.status.as_str(), "ready" | "needs_review")
-                    {
+                if let Some(old) = old_entry {
+                    if supported && matches!(old.status.as_str(), "ready" | "needs_review") {
                         current.status.clone_from(&old.status);
                         current.reason.clone_from(&old.reason);
-                    } else if supported && unchanged && old.status == "processing" {
+                    } else if supported && old.status == "processing" {
                         current.status = "failed".to_owned();
                         current.reason = Some("outcome_uncertain".to_owned());
-                    } else if supported && unchanged && old.status == "failed" {
+                    } else if supported && old.status == "failed" {
                         current.status.clone_from(&old.status);
                         current.reason.clone_from(&old.reason);
                     }
@@ -590,8 +676,9 @@ pub fn is_supported_document(file_name: &std::ffi::OsStr) -> bool {
 mod tests {
     use super::{
         ensure_snapshot_fits, entry, is_supported_document, restore, same_file_version, scan,
-        signed_ns_since_epoch, FileFingerprint, IndexedDossier, LocalDossierInventory,
-        LocalDossierState, MAX_LOCAL_DOSSIER_STATE_BYTES,
+        signed_ns_since_epoch, snapshot_size_limit, FileFingerprint, IndexedDossier,
+        LocalDossierInventory, LocalDossierState, MAX_LOCAL_DOSSIER_STATE_BYTES,
+        TERMINAL_STATUS_RESERVE_BYTES,
     };
     use cap_std::{ambient_authority, fs::Dir};
     use std::{
@@ -632,6 +719,90 @@ mod tests {
         assert_eq!(unsupported.status, "excluded");
         assert!(inventory.complete);
         fs::remove_dir_all(root).expect("remove synthetic directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_reports_non_utf8_root_paths_before_serializing_the_snapshot() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = std::env::temp_dir().join(std::ffi::OsString::from_vec(vec![
+            b'h', b'a', b'c', b'i', b'e', b'n', b'd', b'a', b'-', 0xff,
+        ]));
+        fs::create_dir(&root).expect("create synthetic non-UTF-8 directory");
+
+        let error = scan(&root).err().expect("non-UTF-8 root is rejected");
+        assert_eq!(error, "Dossier root path must use UTF-8 characters");
+
+        fs::remove_dir(&root).expect("remove synthetic non-UTF-8 directory");
+    }
+
+    #[test]
+    fn snapshot_size_reserves_terminal_status_growth_only_for_ingestable_entries() {
+        let inventory = |status, reason| LocalDossierInventory {
+            dossier_ref: "dossier".to_owned(),
+            entries: vec![entry(
+                Path::new("brief.pdf"),
+                "file",
+                status,
+                reason,
+                Some("entry".to_owned()),
+            )],
+            complete: true,
+        };
+
+        assert_eq!(
+            snapshot_size_limit(&inventory("discovered", None)),
+            MAX_LOCAL_DOSSIER_STATE_BYTES - TERMINAL_STATUS_RESERVE_BYTES
+        );
+        assert_eq!(
+            snapshot_size_limit(&inventory("failed", Some("interrupted"))),
+            MAX_LOCAL_DOSSIER_STATE_BYTES - TERMINAL_STATUS_RESERVE_BYTES
+        );
+        assert_eq!(
+            snapshot_size_limit(&inventory("processing", None)),
+            MAX_LOCAL_DOSSIER_STATE_BYTES - TERMINAL_STATUS_RESERVE_BYTES
+        );
+        assert_eq!(
+            snapshot_size_limit(&inventory("failed", Some("outcome_uncertain"))),
+            MAX_LOCAL_DOSSIER_STATE_BYTES
+        );
+        assert_eq!(
+            snapshot_size_limit(&inventory("ready", None)),
+            MAX_LOCAL_DOSSIER_STATE_BYTES
+        );
+
+        let two_entries = LocalDossierInventory {
+            dossier_ref: "dossier".to_owned(),
+            entries: vec![
+                entry(
+                    Path::new("first.pdf"),
+                    "file",
+                    "discovered",
+                    None,
+                    Some("one".to_owned()),
+                ),
+                entry(
+                    Path::new("second.pdf"),
+                    "file",
+                    "discovered",
+                    None,
+                    Some("two".to_owned()),
+                ),
+            ],
+            complete: true,
+        };
+        assert_eq!(
+            snapshot_size_limit(&two_entries),
+            MAX_LOCAL_DOSSIER_STATE_BYTES - 2 * TERMINAL_STATUS_RESERVE_BYTES
+        );
+
+        let mut incomplete = two_entries;
+        incomplete.complete = false;
+        assert_eq!(
+            snapshot_size_limit(&incomplete),
+            MAX_LOCAL_DOSSIER_STATE_BYTES
+        );
     }
 
     #[cfg(unix)]
@@ -730,6 +901,59 @@ mod tests {
         assert_eq!(contents, b"original bytes");
 
         fs::remove_dir_all(root).expect("remove synthetic directory");
+    }
+
+    #[test]
+    fn only_discovered_and_safe_failures_can_start_ingestion() {
+        let root = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create synthetic dossier");
+        fs::write(root.join("brief.txt"), b"synthetic").expect("create synthetic file");
+        let (inventory, indexed) = scan(&root).expect("scan synthetic dossier");
+        let dossier_ref = inventory.dossier_ref.clone();
+        let entry_ref = inventory.entries[0].reference.clone();
+        let state = LocalDossierState::default();
+        state.replace(indexed).expect("store inventory");
+
+        let previous = state
+            .begin_processing(&dossier_ref, &entry_ref)
+            .expect("start discovered file");
+        assert_eq!(previous.status, "discovered");
+        assert_eq!(
+            state.snapshot().expect("snapshot").inventory.entries[0].status,
+            "processing"
+        );
+        assert!(state.begin_processing(&dossier_ref, &entry_ref).is_err());
+
+        state
+            .update_status(&dossier_ref, &entry_ref, "ready", None)
+            .expect("mark file ready");
+        assert!(state.begin_processing(&dossier_ref, &entry_ref).is_err());
+        state
+            .update_status(
+                &dossier_ref,
+                &entry_ref,
+                "failed",
+                Some("outcome_uncertain"),
+            )
+            .expect("mark outcome uncertain");
+        assert!(state.begin_processing(&dossier_ref, &entry_ref).is_err());
+
+        for reason in ["processing_failed", "interrupted"] {
+            state
+                .update_status(&dossier_ref, &entry_ref, "failed", Some(reason))
+                .expect("mark retryable failure");
+            assert_eq!(
+                state
+                    .begin_processing(&dossier_ref, &entry_ref)
+                    .expect("retry safe failure")
+                    .reason
+                    .as_deref(),
+                Some(reason)
+            );
+        }
+
+        drop(state);
+        fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
     #[test]
@@ -839,7 +1063,7 @@ mod tests {
             .entries
             .iter()
             .find(|entry| entry.relative_path == "brief.txt")
-            .expect("first entry")
+            .expect("active entry")
             .reference
             .clone();
         let dossier_ref = inventory.dossier_ref.clone();
@@ -867,22 +1091,23 @@ mod tests {
         state
             .update_status(&dossier_ref, &changed_ref, "processing", None)
             .expect("set in-progress state");
-        let interrupted_snapshot = state.snapshot().expect("snapshot in-progress state");
-        let (interrupted, _) = restore(interrupted_snapshot).expect("restore interrupted dossier");
+        let (interrupted, _) = restore(state.snapshot().expect("snapshot in-progress dossier"))
+            .expect("restore interrupted dossier");
         let active = interrupted
             .entries
             .iter()
             .find(|entry| entry.reference == changed_ref)
-            .unwrap();
+            .expect("active entry");
         let unprocessed = interrupted
             .entries
             .iter()
             .find(|entry| entry.relative_path == "notes.md")
-            .unwrap();
+            .expect("unprocessed entry");
         assert_eq!(active.status, "failed");
         assert_eq!(active.reason.as_deref(), Some("outcome_uncertain"));
         assert_eq!(unprocessed.status, "discovered");
 
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
@@ -906,6 +1131,7 @@ mod tests {
             .entry_unchanged(&inventory.dossier_ref, &entry_ref)
             .expect("check changed source"));
 
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
@@ -924,8 +1150,8 @@ mod tests {
             }
         ));
         assert_eq!(
-            signed_ns_since_epoch(UNIX_EPOCH.checked_sub(Duration::from_nanos(5)).unwrap()),
-            -5
+            signed_ns_since_epoch(UNIX_EPOCH.checked_sub(Duration::from_secs(1)).unwrap()),
+            -1_000_000_000
         );
     }
 
@@ -955,6 +1181,7 @@ mod tests {
         assert!(ensure_snapshot_fits(&oversized)
             .expect_err("oversized snapshot must fail closed")
             .contains("supported encrypted size"));
+        drop(oversized);
         fs::remove_dir_all(root).expect("remove synthetic directory");
     }
 }

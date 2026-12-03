@@ -87,3 +87,36 @@ test("uncertain outcomes are counted separately", async () => {
   assert.equal(result.failed, 1);
   assert.equal(result.uncertain, 1);
 });
+
+test("capacity errors leave the current and following files unprocessed", async () => {
+  const entries = [{ reference: "active" }, { reference: "next" }];
+  let blocked;
+  const result = await runDossierBatch(entries, {
+    isCancelled: () => false,
+    onStart: () => {},
+    ingest: async () => { throw new Error("capacity"); },
+    onSuccess: () => {},
+    onFailure: () => assert.fail("capacity errors are not file failures"),
+    isCapacityError: () => true,
+    onCapacityBlocked: (entry) => { blocked = entry.reference; },
+  });
+
+  assert.equal(blocked, "active");
+  assert.equal(result.capacityBlocked, 2);
+  assert.equal(result.failed, 0);
+  assert.equal(result.completed, 0);
+  assert.equal(result.stopped, false);
+});
+
+test("ingestion timeouts count as uncertain outcomes", async () => {
+  const result = await runDossierBatch([{ reference: "timed-out" }], {
+    isCancelled: () => false,
+    onStart: () => {},
+    ingest: async () => { throw new Error("timeout"); },
+    onSuccess: () => {},
+    onFailure: () => "ingestion_timeout",
+  });
+
+  assert.equal(result.uncertain, 1);
+  assert.equal(result.timedOut, 1);
+});

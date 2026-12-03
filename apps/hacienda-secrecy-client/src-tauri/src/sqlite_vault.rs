@@ -170,6 +170,7 @@ use std::{
 /// A change to the DDL below must bump this value; `open_existing` refuses a
 /// database whose schema version it does not know, instead of guessing.
 pub const SCHEMA_VERSION: i64 = 3;
+/// Schema version of the encrypted catalogue before the dossier-state migration.
 pub const ENCRYPTED_CATALOGUE_SCHEMA_VERSION: i64 = 2;
 const PREVIOUS_SCHEMA_VERSION: i64 = ENCRYPTED_CATALOGUE_SCHEMA_VERSION;
 const MAX_DOSSIER_STATE_BYTES: usize = 8 * 1024 * 1024;
@@ -810,7 +811,8 @@ impl SqliteVault {
     ///
     /// Returns [`VaultError::NotInitialized`] when there is no vault at
     /// `path`, [`VaultError::IdentityMismatch`] when the identity differs and
-    /// [`VaultError::SchemaVersionMismatch`] when the schema is unknown.
+    /// [`VaultError::SchemaVersionMismatch`] when the schema is unknown. It
+    /// validates an existing schema without migrating it.
     pub fn open_existing(
         path: &Path,
         expected_identity: Option<&VaultIdentity>,
@@ -895,10 +897,6 @@ impl SqliteVault {
             )?;
         }
 
-        if schema_version == PREVIOUS_SCHEMA_VERSION {
-            migrate_v2_to_v3(&mut conn)?;
-        }
-
         let limits = VaultLimits {
             max_payload_bytes: limits.max_payload_bytes.min(stored_max_payload as usize),
             max_projection_bytes: limits
@@ -912,6 +910,23 @@ impl SqliteVault {
             limits,
             identity,
         })
+    }
+
+    pub(crate) fn migrate_dossier_state_schema(&mut self) -> Result<(), VaultError> {
+        let schema_version: i64 = self.conn.query_row(
+            "SELECT schema_version FROM vault_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        if schema_version == PREVIOUS_SCHEMA_VERSION {
+            migrate_v2_to_v3(&mut self.conn)?;
+        } else if schema_version != SCHEMA_VERSION {
+            return Err(VaultError::SchemaVersionMismatch {
+                expected: SCHEMA_VERSION,
+                found: schema_version,
+            });
+        }
+        Ok(())
     }
 
     /// The identity this vault is bound to.
@@ -1581,7 +1596,7 @@ CREATE TABLE audit (
 
 CREATE TABLE dossier_state (
     id              INTEGER PRIMARY KEY CHECK (id = 1),
-    encrypted_state BLOB NOT NULL CHECK (length(encrypted_state) BETWEEN 1 AND 8388608),
+    encrypted_state BLOB NOT NULL CHECK (length(encrypted_state) BETWEEN 1 AND {max_dossier_state}),
     state_len       INTEGER NOT NULL CHECK (state_len = length(encrypted_state)),
     state_sha256    TEXT NOT NULL,
     updated_at_ms   INTEGER NOT NULL
@@ -1589,6 +1604,7 @@ CREATE TABLE dossier_state (
 "#,
         max_payload = limits.max_payload_bytes,
         max_projection = limits.max_projection_bytes,
+        max_dossier_state = MAX_DOSSIER_STATE_BYTES,
     )
 }
 
@@ -1600,15 +1616,16 @@ fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), VaultError> {
         |row| row.get(0),
     )?;
     if schema_version == PREVIOUS_SCHEMA_VERSION {
-        tx.execute_batch(
+        tx.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS dossier_state (
                  id              INTEGER PRIMARY KEY CHECK (id = 1),
-                 encrypted_state BLOB NOT NULL CHECK (length(encrypted_state) BETWEEN 1 AND 8388608),
+                 encrypted_state BLOB NOT NULL CHECK (length(encrypted_state) BETWEEN 1 AND {max_dossier_state}),
                  state_len       INTEGER NOT NULL CHECK (state_len = length(encrypted_state)),
                  state_sha256    TEXT NOT NULL,
                  updated_at_ms   INTEGER NOT NULL
              ) STRICT;",
-        )?;
+            max_dossier_state = MAX_DOSSIER_STATE_BYTES,
+        ))?;
         let changed = tx.execute(
             "UPDATE vault_meta SET schema_version = ?1 WHERE id = 1 AND schema_version = ?2",
             params![SCHEMA_VERSION, PREVIOUS_SCHEMA_VERSION],
@@ -1836,7 +1853,7 @@ mod dossier_state_tests {
     }
 
     #[test]
-    fn opening_schema_v2_adds_the_dossier_table_transactionally() {
+    fn schema_v2_dossier_migration_is_explicit_and_transactional() {
         let directory = tempdir().expect("temporary vault directory");
         let path = directory.path().join("vault.sqlite");
         let old = identity();
@@ -1871,8 +1888,30 @@ mod dossier_state_tests {
             .expect("write v2 metadata");
         drop(connection);
 
-        let vault = SqliteVault::open_existing(&path, Some(&old), VaultLimits::default())
-            .expect("migrate v2 vault");
+        let mut vault = SqliteVault::open_existing(&path, Some(&old), VaultLimits::default())
+            .expect("open v2 vault without mutation");
+        let version: i64 = vault
+            .conn
+            .query_row(
+                "SELECT schema_version FROM vault_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read migrated schema version");
+        let table_count: i64 = vault
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'dossier_state'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check migrated table");
+        assert_eq!(version, super::PREVIOUS_SCHEMA_VERSION);
+        assert_eq!(table_count, 0);
+
+        vault
+            .migrate_dossier_state_schema()
+            .expect("migrate authenticated v2 vault");
         let version: i64 = vault
             .conn
             .query_row(
