@@ -24,6 +24,8 @@ export async function runDossierBatch(entries, {
   onFailure,
   isCapacityError = () => false,
   onCapacityBlocked = () => {},
+  isVaultBusyError = () => false,
+  onVaultBusy = () => {},
 }) {
   let ready = 0;
   let needsReview = 0;
@@ -31,7 +33,9 @@ export async function runDossierBatch(entries, {
   let uncertain = 0;
   let timedOut = 0;
   let capacityBlocked = 0;
+  let storageBlocked = false;
   let completed = 0;
+  let stopped = false;
 
   for (const [index, entry] of entries.entries()) {
     if (!shouldStartDossierBatchEntry(isCancelled())) break;
@@ -42,6 +46,11 @@ export async function runDossierBatch(entries, {
       else ready += 1;
       onSuccess(entry, result);
     } catch (error) {
+      if (isVaultBusyError(error)) {
+        storageBlocked = true;
+        onVaultBusy(entry, error);
+        break;
+      }
       if (isCapacityError(error)) {
         capacityBlocked = entries.length - index;
         onCapacityBlocked(entry, error);
@@ -50,9 +59,13 @@ export async function runDossierBatch(entries, {
       failed += 1;
       const reason = onFailure(entry, error);
       if (reason === "outcome_uncertain" || reason === "ingestion_timeout") uncertain += 1;
-      if (reason === "ingestion_timeout") timedOut += 1;
+      if (reason === "ingestion_timeout") {
+        timedOut += 1;
+        stopped = true;
+      }
     }
     completed += 1;
+    if (stopped) break;
   }
 
   return {
@@ -62,7 +75,12 @@ export async function runDossierBatch(entries, {
     uncertain,
     timedOut,
     capacityBlocked,
+    storageBlocked,
     completed,
-    stopped: capacityBlocked === 0 && shouldStopDossierBatch(isCancelled(), completed, entries.length),
+    stopped:
+      stopped ||
+      (!capacityBlocked &&
+        !storageBlocked &&
+        shouldStopDossierBatch(isCancelled(), completed, entries.length)),
   };
 }

@@ -109,14 +109,47 @@ test("capacity errors leave the current and following files unprocessed", async 
 });
 
 test("ingestion timeouts count as uncertain outcomes", async () => {
-  const result = await runDossierBatch([{ reference: "timed-out" }], {
-    isCancelled: () => false,
-    onStart: () => {},
-    ingest: async () => { throw new Error("timeout"); },
-    onSuccess: () => {},
-    onFailure: () => "ingestion_timeout",
-  });
+  const started = [];
+  const result = await runDossierBatch(
+    [{ reference: "timed-out" }, { reference: "must-not-start" }],
+    {
+      isCancelled: () => false,
+      onStart: (entry) => started.push(entry.reference),
+      ingest: async () => {
+        throw new Error("timeout");
+      },
+      onSuccess: () => {},
+      onFailure: () => "ingestion_timeout",
+    },
+  );
 
   assert.equal(result.uncertain, 1);
   assert.equal(result.timedOut, 1);
+  assert.equal(result.completed, 1);
+  assert.equal(result.stopped, true);
+  assert.deepEqual(started, ["timed-out"]);
+});
+
+test("vault-busy entries stay unadvanced and stop the batch", async () => {
+  const entries = [
+    { reference: "busy", status: "discovered" },
+    { reference: "must-not-start", status: "discovered" },
+  ];
+  const started = [];
+  let blocked;
+  const result = await runDossierBatch(entries, {
+    isCancelled: () => false,
+    onStart: (entry) => started.push(entry.reference),
+    ingest: async () => { throw new Error("busy"); },
+    onSuccess: () => {},
+    onFailure: () => assert.fail("vault busy is not a file failure"),
+    isVaultBusyError: () => true,
+    onVaultBusy: (entry) => { blocked = entry.reference; },
+  });
+
+  assert.equal(blocked, "busy");
+  assert.equal(result.storageBlocked, true);
+  assert.equal(result.completed, 0);
+  assert.equal(result.stopped, false);
+  assert.deepEqual(started, ["busy"]);
 });

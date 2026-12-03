@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isDossierCapacityError } from "./dossier-errors.js";
+import {
+  isDossierCapacityError,
+  isDossierVaultBusyError,
+} from "./dossier-errors.js";
 import {
   createRendererBridge,
   createTurnRequest,
@@ -18,6 +21,16 @@ test("dossier capacity failures stay distinct from ingestion failures", () => {
     true,
   );
   assert.equal(isDossierCapacityError(new Error("Dossier entry is unavailable")), false);
+});
+
+test("dossier vault busy errors are distinct from entry failures", () => {
+  assert.equal(
+    isDossierVaultBusyError(
+      "Dossier vault is busy; wait for the previous operation to finish",
+    ),
+    true,
+  );
+  assert.equal(isDossierVaultBusyError(new Error("Dossier entry is unavailable")), false);
 });
 
 test("provider requests use the exact Tauri command and DTO wire shape", async () => {
