@@ -3863,7 +3863,7 @@ async fn pick_local_dossier(
     .await
     .map_err(|_| "Dossier scan worker failed".to_owned())??;
     if inventory.complete || !same_root {
-        persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+        persist_local_dossier_snapshot(&documents, indexed.snapshot()).await?;
     } else {
         tracing::warn!("Incomplete dossier rescan was not persisted over the previous snapshot");
     }
@@ -3898,7 +3898,7 @@ async fn restore_local_dossier_command(
             error
         })?;
     if inventory.complete {
-        persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+        persist_local_dossier_snapshot(&documents, indexed.snapshot()).await?;
     } else {
         tracing::warn!(
             "Incomplete restored dossier was not persisted over the last complete snapshot"
@@ -3999,13 +3999,22 @@ async fn lock_local_dossier_vault(
 
 async fn persist_local_dossier_snapshot(
     documents: &LocalFullDocumentState,
-    snapshot: &LocalDossierSnapshot,
+    snapshot: LocalDossierSnapshot,
 ) -> Result<(), String> {
     // shortcut: each entry transition rewrites the bounded snapshot; move to encrypted per-entry state if large real dossiers make batch time excessive.
-    let bytes = Zeroizing::new(serde_json::to_vec(snapshot).map_err(|error| {
-        tracing::error!(%error, "Dossier state serialization failed");
-        "Dossier state cannot be serialized".to_owned()
-    })?);
+    let bytes = Zeroizing::new(
+        tokio::task::spawn_blocking(move || serde_json::to_vec(&snapshot))
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "Dossier state serialization worker failed");
+                "Dossier snapshot serialization worker failed; retry the dossier operation"
+                    .to_owned()
+            })?
+            .map_err(|error| {
+                tracing::error!(%error, "Dossier state serialization failed");
+                format!("Could not serialize the local dossier snapshot: {error}; retry the dossier operation")
+            })?,
+    );
     if bytes.len() > MAX_LOCAL_DOSSIER_STATE_BYTES {
         return Err(
             "Dossier inventory exceeds the supported encrypted size; narrow the folder and scan again"
@@ -4013,23 +4022,18 @@ async fn persist_local_dossier_snapshot(
         );
     }
     let mut vault = lock_local_dossier_vault(documents).await?;
-    tokio::time::timeout(
-        LOCAL_DOSSIER_SNAPSHOT_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            vault.save_dossier_state(&bytes).map_err(|error| {
-                tracing::error!(%error, "Dossier state encryption or persistence failed");
-                "Dossier state cannot be saved".to_owned()
-            })
-        }),
-    )
-    .await
-    .map_err(|_| {
-        "Dossier vault is busy; the dossier snapshot save may still be finishing".to_owned()
-    })?
-    .map_err(|error| {
-        tracing::error!(%error, "Dossier snapshot worker failed");
-        "Dossier state cannot be saved".to_owned()
-    })?
+    tokio::task::spawn_blocking(move || vault.save_dossier_state(&bytes))
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Dossier snapshot persistence worker failed");
+            "Dossier snapshot persistence worker failed; retry the dossier operation".to_owned()
+        })?
+        .map_err(|error| {
+            tracing::error!(%error, "Dossier state encryption or persistence failed");
+            format!(
+                "Could not save the local dossier snapshot: {error}; retry the dossier operation"
+            )
+        })
 }
 
 #[derive(Debug)]
@@ -4055,7 +4059,11 @@ async fn acquire_dossier_ingestion_permit(
 ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
     match tokio::time::timeout(timeout, ingestion.acquire_owned()).await {
         Ok(Ok(permit)) => Ok(permit),
-        _ => Err(
+        Ok(Err(error)) => {
+            tracing::error!(%error, "Dossier ingestion semaphore was closed");
+            Err("Dossier processing is unavailable; restart the client before retrying".to_owned())
+        }
+        Err(_) => Err(
             "Dossier vault is busy; wait for the previous operation to finish before continuing"
                 .to_owned(),
         ),
@@ -4116,7 +4124,7 @@ async fn ingest_dossier_entry(
         .open_entry(&request.dossier_ref, &request.entry_ref)
         .await?;
     let previous = dossiers.begin_processing(&request.dossier_ref, &request.entry_ref)?;
-    if let Err(error) = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await {
+    if let Err(error) = persist_local_dossier_snapshot(&state, dossiers.snapshot()?).await {
         let _ = dossiers.update_status(
             &request.dossier_ref,
             &request.entry_ref,
@@ -4162,8 +4170,7 @@ async fn ingest_dossier_entry(
                 },
                 None,
             )?;
-            if let Err(error) = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
-            {
+            if let Err(error) = persist_local_dossier_snapshot(&state, dossiers.snapshot()?).await {
                 tracing::error!(%error, "Ingestion committed but terminal dossier state could not be saved; automatic retry is disabled");
                 dossiers.update_status(
                     &request.dossier_ref,
@@ -4171,7 +4178,7 @@ async fn ingest_dossier_entry(
                     "failed",
                     Some("outcome_uncertain"),
                 )?;
-                let _ = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await;
+                let _ = persist_local_dossier_snapshot(&state, dossiers.snapshot()?).await;
                 return Err("Dossier outcome is uncertain; check saved documents before rescanning or retrying".to_owned());
             }
             originals.register_original(binding);
@@ -4200,7 +4207,7 @@ async fn ingest_dossier_entry(
             if timed_out {
                 tracing::warn!(%error, "Dossier ingestion timed out; recovery will keep the entry non-retryable");
             } else if let Err(persist_error) =
-                persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
+                persist_local_dossier_snapshot(&state, dossiers.snapshot()?).await
             {
                 tracing::error!(%error, %persist_error, "Ingestion failed and failure state could not be saved");
             }

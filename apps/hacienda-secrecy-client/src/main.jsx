@@ -661,7 +661,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       : "";
     setStatus(
       storageBlocked
-        ? `Traitement suspendu : le coffre termine une opération précédente; aucun nouveau fichier n’a été lancé et l’entrée reste à traiter. Attendez puis reprenez. ${ready} prêt(s), ${needsReview} en attente de revue.`
+        ? `Traitement suspendu : le coffre termine une opération précédente; aucun nouveau fichier n’a été lancé et l’entrée reste à traiter. Attendez puis reprenez. ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}.`
         : stopped
           ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}. Le fichier actif est terminé ou marqué incertain; les autres restent à traiter.${timeoutRecovery}`
           : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}${capacityBlocked ? `. ${capacityBlocked} fichier(s) non traité(s) : dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.` : ". Recherche RAG facultative."}`,
