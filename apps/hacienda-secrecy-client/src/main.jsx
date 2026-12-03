@@ -486,7 +486,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           },
         );
         setStatus(
-          "La sauvegarde de l’état du dossier a expiré; aucun nouveau fichier n’a été lancé. Redémarrez le client puis vérifiez Documents enregistrés.",
+          uncertain
+            ? "La sauvegarde du résultat du fichier a expiré; son enregistrement est incertain. Redémarrez le client puis vérifiez Documents enregistrés avant toute relance."
+            : "La sauvegarde de l’état du dossier a expiré avant le lancement du fichier; l’entrée reste à traiter. Redémarrez le client puis vérifiez Documents enregistrés.",
         );
         return;
       }
