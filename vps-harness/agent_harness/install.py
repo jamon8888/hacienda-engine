@@ -124,19 +124,7 @@ def install(
                 if backup_dir.exists():
                     shutil.rmtree(backup_dir)
                 shutil.move(str(version_dir), str(backup_dir))
-            try:
-                shutil.move(str(staging), str(version_dir))
-            except OSError:
-                if backup_dir is not None:
-                    try:
-                        shutil.move(str(backup_dir), str(version_dir))
-                    except OSError as restore_error:
-                        raise RuntimeError(
-                            f"promotion failed and the previous version could not be restored; "
-                            f"backup remains at {backup_dir}"
-                        ) from restore_error
-                    backup_dir = None
-                raise
+            shutil.move(str(staging), str(version_dir))
             if backup_dir is not None:
                 shutil.rmtree(backup_dir)
                 backup_dir = None

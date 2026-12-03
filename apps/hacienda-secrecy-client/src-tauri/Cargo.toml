@@ -18,9 +18,13 @@ local-rag = ["hacienda-backend/embeddings", "hacienda-backend/chunking"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[dev-dependencies]
+tempfile = "3"
+
 [dependencies]
 async-trait = "0.1"
 blake3 = "1"
+chacha20poly1305 = "0.11"
 hacienda-core = { path = "../../../hacienda-core" }
 hacienda-client-core = { path = "../../../crates/hacienda-client-core" }
 # LocalFull email runs in-process and shares the document facade, key resolver,
@@ -37,11 +41,20 @@ hacienda-backend = { path = "../../../crates/hacienda-backend", features = ["lan
 hacienda-rag = { path = "../../../crates/hacienda-rag", features = ["lancedb"] }
 futures = "0.3"
 getrandom = "0.3"
+libc = "0.2"
 rfd = "0.15"
 # TeamOnPremise calls the authenticated Hacienda API with rustls only — no
 # native TLS stack, no credentials on the wire from the renderer. Version and
 # features match the workspace pin so the lockfile resolves one reqwest.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+# Foundation store for the Wayfinder #145 local vault (`src/sqlite_vault.rs`).
+# `default-features = false` keeps the feature set identical to the one xberg
+# already resolves (no `cache`/hashlink), `bundled` compiles the SQLite
+# amalgamation that is already locked through xberg (rusqlite 0.42.0 /
+# libsqlite3-sys 0.40.0, SQLite 3.54.1) so the client does not depend on a
+# host SQLite, and `blob` enables the incremental BLOB handles the vault uses
+# to check a payload's size before allocating it.
+rusqlite = { version = "0.42", default-features = false, features = ["bundled", "blob"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -49,20 +62,25 @@ tauri = { version = "2", features = [] }
 tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
 xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "507fca3d3cc5b8e71f0e416af4a8aec15e18d2cd", default-features = false, features = [
     "tokio-runtime",
+    "formats",
+    "analysis",
+    "ocr",
+    "paddle-ocr-tract",
+    "sceptre-ocr-tract",
+    "candle-vlm-ocr",
+    "layout-tract",
+    "auto-rotate-tract",
     "embeddings",
+    "static-embeddings",
+    "reranker",
+    "sparse-embeddings",
+    "late-interaction",
     "chunking",
+    "chunking-tokenizers",
+    "transcription",
     # Xberg has no bundled ONNX Runtime archive for Intel macOS. Dynamic loading
     # also lets release packaging provide the platform-matched runtime explicitly.
     "ort-dynamic",
-    "pdf",
-    "office",
-    "excel",
-    "email",
-    "hwp",
-    "hwpx",
-    "iwork",
-    "archives",
-    "keywords",
     "summarization",
     "qr-codes",
 ] }

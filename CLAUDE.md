@@ -20,3 +20,13 @@ For a complete current product inventory and the confirmed gaps/improvement prop
 ## Claude-specific setup
 
 MCP servers and Context7 are configured per user or runtime, not by this repository. This repository has no `.claude/settings.json` hook configuration; do not assume Claude-specific hooks are installed. Use `basemind rescan <path>` when an edited file is missing or stale in the index.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and Wayfinder maps live in GitHub Issues. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Use the multi-context map to find relevant context docs and ADRs. See `docs/agents/domain.md` and `CONTEXT-MAP.md`.

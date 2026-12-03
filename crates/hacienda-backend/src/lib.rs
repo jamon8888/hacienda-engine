@@ -140,7 +140,7 @@ impl RedactedXbergDocument {
 }
 
 /// The token-only record produced from one already-redacted Xberg document.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BackendDocument {
     editor: EditorEnvelope,
     rag_document: DocumentRecord,
@@ -514,6 +514,132 @@ pub trait AuthenticatedTenantGateway: Send + Sync {
 }
 
 impl Backend {
+    /// Reconstruct a validated token-only document snapshot stored by a local vault.
+    pub fn restore_document(&self, snapshot: &str) -> Result<BackendDocument, BackendError> {
+        let document: BackendDocument = match serde_json::from_str(snapshot) {
+            Ok(document) => document,
+            Err(_) => {
+                let editor: EditorEnvelope = serde_json::from_str(snapshot)?;
+                self.restore_editor_document(editor, "local")?
+            }
+        };
+        validate_backend_document(self, &document)?;
+        Ok(document)
+    }
+
+    fn restore_editor_document(
+        &self,
+        editor: EditorEnvelope,
+        dossier_id: &str,
+    ) -> Result<BackendDocument, BackendError> {
+        validate_editor_envelope(&editor)?;
+        let full_text = editor_text(&editor.editor)?;
+        let source_hash = blake3::hash(full_text.as_bytes()).to_hex().to_string();
+        let token_only = serde_json::to_value(&editor.metadata)?;
+        let external_id = format!("{}:{}", editor.document_ref, editor.version_ref);
+        let mime = editor.metadata.legal.mime_type.clone();
+        let title = token_text(&editor.metadata.title);
+        let keywords = editor
+            .metadata
+            .keywords
+            .iter()
+            .flatten()
+            .map(|token| token.token_id.clone())
+            .collect();
+        let mut labels = serde_json::Map::new();
+        labels.insert("tenant_scope".into(), json!(self.tenant_scope()));
+        labels.insert("dossier_id".into(), json!(dossier_id));
+        labels.insert("document_id".into(), json!(editor.document_ref));
+        labels.insert("version_id".into(), json!(editor.version_ref));
+        labels.insert("metadata_token_only".into(), token_only.clone());
+        labels.insert("source_hash".into(), json!(source_hash));
+        labels.insert("editor_schema".into(), json!(editor.schema));
+        labels.insert(
+            "format_kind".into(),
+            json!(editor.metadata.legal.format_kind),
+        );
+        labels.insert("audit_references".into(), json!([]));
+        let mut metadata = serde_json::to_value(&editor.provenance)?;
+        metadata["token_only"] = token_only;
+        let rag_document = DocumentRecord {
+            external_id: Some(external_id.clone()),
+            title,
+            mime: Some(mime),
+            source_uri: None,
+            full_text: full_text.clone(),
+            keywords,
+            entities: Value::Null,
+            labels: Value::Object(labels),
+            dossier_id: Some(dossier_id.to_owned()),
+            version_ref: Some(editor.version_ref.clone()),
+            tenant_id: self.tenant_scope(),
+            acl: None,
+            metadata,
+        };
+        #[cfg(feature = "chunking")]
+        let mut chunks = hacienda_rag::chunk_full_text(
+            &full_text,
+            &xberg::ChunkingConfig {
+                max_characters: 1024,
+                overlap: 100,
+                ..Default::default()
+            },
+            self.tenant_scope().as_deref(),
+        )?;
+        #[cfg(not(feature = "chunking"))]
+        let mut chunks = vec![ChunkRecord {
+            external_id: None,
+            ordinal: 0,
+            content: full_text,
+            embedding: Vec::new(),
+            sparse_embedding: None,
+            multi_vector: None,
+            chunk_metadata: Value::Null,
+            dossier_id: Some(dossier_id.to_owned()),
+            version_ref: Some(editor.version_ref.clone()),
+            tenant_id: self.tenant_scope(),
+            acl: None,
+        }];
+        for chunk in &mut chunks {
+            chunk.external_id = Some(format!("{external_id}:{}", chunk.ordinal));
+            chunk.chunk_metadata = json!({
+                "document_id": editor.document_ref,
+                "version_id": editor.version_ref,
+            });
+        }
+        let token_references = editor
+            .search
+            .tokens
+            .iter()
+            .map(|token| OpaqueTokenReference {
+                token_id: token.token_id.clone(),
+                token_class: token.token_class.clone(),
+                source: token.source.clone(),
+            })
+            .collect();
+        Ok(BackendDocument {
+            editor,
+            rag_document,
+            chunks,
+            token_references,
+            tenant_scope: self.tenant_scope(),
+            dossier_id: dossier_id.to_owned(),
+            source_hash,
+        })
+    }
+
+    /// Return the deterministic version reference for an attested editor revision.
+    pub fn editor_revision_version_id(
+        &self,
+        base: &BackendDocument,
+        revision: &PipelineAttestedEditorRevision,
+    ) -> Result<String, BackendError> {
+        if base.tenant_scope != self.tenant_scope() {
+            return Err(BackendError::RevisionBaseMismatch);
+        }
+        revision_version_id(base, revision)
+    }
+
     /// Materialize the immutable token-only record written by an editor revision.
     ///
     /// This is intentionally exposed as a projection helper rather than a general
@@ -1285,6 +1411,26 @@ mod tests {
     }
 
     #[test]
+    fn restores_legacy_editor_only_vault_projection() {
+        let backend = Backend::new(local()).unwrap();
+        let document = backend
+            .project(
+                &RedactedXbergDocument::test(document("text/plain")),
+                "local",
+                "doc",
+                "v1",
+            )
+            .unwrap();
+        let snapshot = serde_json::to_string(document.editor()).unwrap();
+        let restored = backend.restore_document(&snapshot).unwrap();
+        assert_eq!(restored.editor(), document.editor());
+        assert_eq!(
+            restored.rag_document().full_text,
+            document.rag_document().full_text
+        );
+    }
+
+    #[test]
     fn sensitive_title_filename_and_metadata_are_token_only_across_projections() {
         let backend = Backend::new(local()).unwrap();
         let record = backend
@@ -2006,12 +2152,15 @@ mod tests {
                 "v1",
             )
             .unwrap();
+        let snapshot = serde_json::to_string(&record).unwrap();
+        assert_eq!(backend.restore_document(&snapshot).unwrap(), record);
+        let embedder = TestEmbedder::new();
         let first = backend
-            .persist_to(&store, "contracts", &record)
+            .persist_to_with_embedder(&store, "contracts", &record, &embedder)
             .await
             .unwrap();
         let second = backend
-            .persist_to(&store, "contracts", &record)
+            .persist_to_with_embedder(&store, "contracts", &record, &embedder)
             .await
             .unwrap();
         assert_eq!(first, second);

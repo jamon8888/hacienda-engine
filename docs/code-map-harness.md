@@ -11,7 +11,7 @@ it current for a user profile.
 |---|---|---|
 | `scripts/codemap.sh` | installable per profile | Generates `docs/CODEMAP.md`, fingerprints source, enumerates Orca git roots |
 | `~/.local/bin/codemap` | per profile | Installed command (`codemap generate\|stale\|targets\|fleet\|fleet-stale`) |
-| `scripts/setup-codemap-user.sh` / `~/.local/bin/setup-codemap` | per profile | Idempotent one-command setup (`--check` / `--apply`); installed copies upgrade from the current checkout when available |
+| `scripts/setup-codemap-user.sh` / `~/.local/bin/setup-codemap` | per profile | Idempotent one-command setup (`--check` / `--apply`) |
 | basemind comms daemon | per profile, machine-global for that user | Always-on index watcher; agents reach it through their MCP config |
 | Orca automation `Refresh CODEMAP (fleet)` | per profile's Orca host | Cron `*/15 * * * *`, skips runs when no source changed |
 
@@ -35,9 +35,7 @@ setup-codemap --apply     # install codemap, wire agents, ensure daemon, enable 
 
 If `setup-codemap` is not on `PATH` yet, copy `scripts/codemap.sh` and
 `scripts/setup-codemap-user.sh` from this repo into that profile's `~/.local/bin` as
-`codemap` and `setup-codemap`, then run the commands above. An installed setup script
-uses the current worktree's `scripts/` files for upgrades when present, and falls back
-to the installed copies otherwise. The vps-harness install
+`codemap` and `setup-codemap`, then run the commands above. The vps-harness install
 (`./vps-harness/bin/agent-harness install`) is a prerequisite for the agent-MCP step;
 without it that step is skipped with a warning and the rest still works.
 
@@ -58,8 +56,7 @@ a known trap — it asks for a login method before reading the prompt.
    every tracked/untracked non-ignored file except `docs/CODEMAP.md` in each target. If
    nothing changed, the run is skipped (`skipped_precheck`) in seconds.
 3. If any target is stale, the automation agent calls `basemind daemon ensure` then
-   `codemap fleet`. Each generated map refreshes that repo's Basemind index before
-   reading the overview, rewrites only changed docs, and reports
+   `codemap fleet`, which rewrites only changed docs and reports
    `SUMMARY refreshed=… fresh=… skipped=…`.
 4. Writing the doc triggers another basemind rescan, so the generated file is itself
    searchable through `basemind docs search`.
@@ -90,9 +87,9 @@ To change cadence, run `setup-codemap --apply` after editing `SCHEDULE` in
 
 - **`codemap: unknown subcommand: --help`** — an older installed copy; rerun
   `setup-codemap --apply` (it reinstalls both commands from the repo).
-- **`basemind rescan failed`** — the index could not be refreshed, so `codemap`
-  stops rather than writing an overview whose fingerprint could claim stale indexed
-  data is current. Fix the daemon/index error, then rerun `codemap generate`.
+- **`basemind overview failed`** — the index for that worktree is empty. Run
+  `basemind --root <repo> rescan` (not `scan`, which fights the daemon's lock);
+  `codemap generate` attempts this automatically.
 - **`basemind` reports 0.33.x after an npm install** — an older `~/.local/bin/basemind`
   shadows the npm-global one. Replace it with a symlink to
   `~/.npm-global/bin/basemind` (back up the old file first).

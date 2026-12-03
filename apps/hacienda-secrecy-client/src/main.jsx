@@ -155,6 +155,8 @@ function ManualPseudonymizationPanel({ category, onCategoryChange, disabled, onP
 
 function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [projection, setProjection] = useState(null);
+  const [savedDocuments, setSavedDocuments] = useState([]);
+  const [inventory, setInventory] = useState(null);
   const [busy, setBusy] = useState(false);
   const [embeddingReady, setEmbeddingReady] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -172,19 +174,156 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     if (projection && editor) editor.commands.setContent(projection.editor, false);
   }, [projection, editor]);
 
+  useEffect(() => {
+    let cancelled = false;
+    bridge.listLocalDocuments()
+      .then((documents) => { if (!cancelled) setSavedDocuments(documents); })
+      .catch(() => { if (!cancelled) setSavedDocuments([]); });
+    return () => { cancelled = true; };
+  }, [bridge]);
+
+  async function refreshSavedDocuments() {
+    try {
+      setSavedDocuments(await bridge.listLocalDocuments());
+    } catch {
+      setSavedDocuments([]);
+    }
+  }
+
+  async function loadSavedDocument(document) {
+    if (busy) return;
+    setBusy(true);
+    setStatus("");
+    try {
+      const next = await bridge.loadDocument({
+        documentRef: document.document_ref,
+        versionRef: document.version_ref,
+      });
+      setProjection(next);
+      setEmbeddingReady(next.rag_ready);
+      setStatus("Document restauré depuis le coffre local.");
+    } catch {
+      setStatus("Impossible de restaurer ce document depuis le coffre local.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function pick() {
-    if (busy || !embeddingReady) return;
+    if (busy) return;
     setBusy(true);
     setStatus("");
     try {
       const next = await bridge.pickDocument();
       setProjection(next);
+      setEmbeddingReady(next.rag_ready);
+      await refreshSavedDocuments();
       setStatus("Document tokenisé chargé localement.");
     } catch (error) {
       setStatus(error?.message === "Document selection was cancelled" ? "Sélection annulée." : "Échec fermé de l’ingestion locale.");
     } finally {
       setBusy(false);
     }
+  }
+
+  async function pickDossier() {
+    if (busy) return;
+    setBusy(true);
+    setStatus("");
+    try {
+      const next = await bridge.pickLocalDossier();
+      setInventory(next);
+      setStatus(next.complete
+        ? `Inventaire terminé : ${next.entries.filter((entry) => entry.kind === "file").length} fichier(s).`
+        : "Inventaire incomplet : vérifiez les limites et erreurs affichées avant toute suite.");
+    } catch (error) {
+      const reason = typeof error === "string" ? error : error?.message;
+      const messages = {
+        "Dossier selection was cancelled": "Sélection annulée ou sélecteur système indisponible.",
+        "Selected dossier cannot be opened": "Impossible d’ouvrir le dossier sélectionné.",
+        "Selected path is not a directory": "La sélection n’est pas un dossier.",
+        "Dossier inventory is unavailable": "L’inventaire local est indisponible.",
+        "Invalid local dossier inventory": "L’inventaire reçu est invalide.",
+        "Invalid local dossier entry": "Une entrée de l’inventaire est invalide.",
+      };
+      setStatus(messages[reason] || "Impossible d’inventorier ce dossier local. Vérifiez l’accès au dossier et réessayez.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function ingestDossierEntry(entry) {
+    if (busy || !inventory?.complete || entry.status !== "discovered" || entry.kind !== "file") return;
+    setBusy(true);
+    setStatus("Traitement Hacienda du fichier…");
+    setInventory((current) => current && ({
+      ...current,
+      entries: current.entries.map((item) => item.reference === entry.reference ? { ...item, status: "processing", reason: null } : item),
+    }));
+    try {
+      const next = await bridge.ingestDossierEntry({ dossierRef: inventory.dossier_ref, entryRef: entry.reference });
+      setProjection(next);
+      setEmbeddingReady(next.rag_ready);
+      await refreshSavedDocuments();
+      setInventory((current) => current && ({
+        ...current,
+        entries: current.entries.map((item) => item.reference === entry.reference ? { ...item, status: next.review_required ? "needs_review" : "ready", reason: null } : item),
+      }));
+      setStatus(next.review_required ? `Revue requise pour ${entry.relative_path}.` : `Projection tokenisée chargée : ${entry.relative_path}${next.rag_ready ? "" : " (recherche RAG indisponible)"}.`);
+    } catch {
+      setInventory((current) => current && ({
+        ...current,
+        entries: current.entries.map((item) => item.reference === entry.reference ? { ...item, status: "failed", reason: "processing_failed" } : item),
+      }));
+      setStatus(`Échec fermé pour ${entry.relative_path}.`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function ingestWholeDossier() {
+    if (busy || !inventory) return;
+    if (!inventory.complete) {
+      setStatus("Inventaire incomplet : traitement interdit.");
+      return;
+    }
+    const entries = inventory.entries.filter((entry) => entry.kind === "file" && entry.status === "discovered");
+    if (!entries.length) {
+      setStatus("Aucun fichier pris en charge à traiter.");
+      return;
+    }
+    setBusy(true);
+    setStatus("Traitement Hacienda du dossier…");
+    let ready = 0;
+    let needsReview = 0;
+    let failed = 0;
+    for (const [index, entry] of entries.entries()) {
+      setStatus(`Pipeline Hacienda locale · ${index + 1}/${entries.length} · ${entry.relative_path}`);
+      setInventory((current) => current && ({
+        ...current,
+        entries: current.entries.map((item) => item.reference === entry.reference ? { ...item, status: "processing", reason: null } : item),
+      }));
+      try {
+        const next = await bridge.ingestDossierEntry({ dossierRef: inventory.dossier_ref, entryRef: entry.reference });
+        setProjection(next);
+        setEmbeddingReady(next.rag_ready);
+        if (next.review_required) needsReview += 1;
+        else ready += 1;
+        setInventory((current) => current && ({
+          ...current,
+          entries: current.entries.map((item) => item.reference === entry.reference ? { ...item, status: next.review_required ? "needs_review" : "ready", reason: null } : item),
+        }));
+      } catch {
+        failed += 1;
+        setInventory((current) => current && ({
+          ...current,
+          entries: current.entries.map((item) => item.reference === entry.reference ? { ...item, status: "failed", reason: "processing_failed" } : item),
+        }));
+      }
+    }
+    setStatus(`Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Recherche RAG facultative.`);
+    await refreshSavedDocuments();
+    setBusy(false);
   }
 
   async function installEmbeddingModel() {
@@ -197,7 +336,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       setStatus(`Modèle de recherche prêt : ${model.model}.`);
     } catch {
       setEmbeddingReady(false);
-      setStatus("Modèle de recherche indisponible. L’ingestion reste désactivée.");
+      setStatus("Modèle de recherche indisponible. Les fichiers peuvent être traités localement, mais pas indexés ni recherchés.");
     } finally {
       setBusy(false);
     }
@@ -218,6 +357,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         versionRef: saved.version_id,
       });
       setProjection(next);
+      await refreshSavedDocuments();
       setStatus(saved.idempotent ? "Version déjà enregistrée." : "Nouvelle version tokenisée enregistrée.");
     } catch {
       setStatus("Échec fermé : la version n’a pas été enregistrée.");
@@ -270,11 +410,44 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           <button type="button" onClick={() => void installEmbeddingModel()} disabled={busy}>
             {busy && !embeddingReady ? "Chargement du modèle…" : embeddingReady ? "Modèle RAG prêt" : "Installer / activer le modèle RAG"}
           </button>
-          <button type="button" onClick={() => void pick()} disabled={busy || !embeddingReady}>{busy ? "Traitement…" : "Choisir un fichier"}</button>
-          <button type="button" onClick={() => void save()} disabled={busy || !projection || !editor}>Enregistrer une version</button>
+          <button type="button" onClick={() => void pickDossier()} disabled={busy}>Choisir un dossier</button>
+          <button type="button" onClick={() => void pick()} disabled={busy}>{busy ? "Traitement…" : "Choisir un fichier"}</button>
+          <button type="button" onClick={() => void save()} disabled={busy || !embeddingReady || !projection || projection.review_required || !editor}>Enregistrer une version</button>
           <button type="button" onClick={() => void openOriginal()} disabled={busy || !projection}>Viewer natif</button>
         </div>
       </div>
+      {savedDocuments.length > 0 && <nav className="saved-local-documents" aria-label="Documents du coffre local">
+        <strong>Documents enregistrés</strong>
+        <ul>
+          {savedDocuments.map((document) => <li key={document.document_ref}>
+            <button type="button" onClick={() => void loadSavedDocument(document)} disabled={busy}>
+              {document.title_token_only || "Document sans titre"}
+            </button>
+          </li>)}
+        </ul>
+      </nav>}
+      {inventory && <div className="local-dossier-inventory" aria-label="Inventaire du dossier local">
+        <div className="dossier-summary">
+          <strong>{inventory.complete ? "Scan du dossier terminé" : "Scan du dossier incomplet"}</strong>
+          <span>{inventory.entries.length} entrée(s) · le scan est distinct du traitement. Les fichiers sont ensuite traités séquentiellement.</span>
+          {inventory.complete && inventory.entries.some((entry) => entry.kind === "file" && entry.status === "discovered") &&
+            <button type="button" onClick={() => void ingestWholeDossier()} disabled={busy}>
+              Traiter tout le dossier ({inventory.entries.filter((entry) => entry.kind === "file" && entry.status === "discovered").length} fichiers)
+            </button>}
+        </div>
+        <ul>
+          {inventory.entries.map((entry) => <li key={entry.reference}>
+            <span className={`dossier-entry-status ${entry.status}`}>{({ discovered: "À traiter", processing: "En cours", ready: "Prêt", needs_review: "À revoir", failed: "Échec" })[entry.status] || entry.status}</span>
+            <span className="dossier-entry-path">{entry.relative_path}</span>
+            {entry.reason && <small>{entry.reason === "processing_failed" ? "Extraction, pseudonymisation ou stockage en échec. Le texte du document n’est pas affiché ici." : entry.reason}</small>}
+            {inventory.complete && entry.kind === "file" && entry.status === "discovered" && <button type="button"
+              onClick={() => void ingestDossierEntry(entry)} disabled={busy}>
+              Traiter
+            </button>}
+          </li>)}
+        </ul>
+        {!embeddingReady && <p className="status">Le modèle RAG est facultatif pour le traitement. Le modèle GLiNER2 doit déjà être installé.</p>}
+      </div>}
       {projection && (
         <>
           <p className="document-meta">{projection.source.mime_type} · version opaque {projection.version_id}</p>
@@ -301,9 +474,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         </li>)}
       </ol>}
       {status && <p className="status" role="status">{status}</p>}
-      {!projection && <p className="empty-history">{embeddingReady
-        ? "Choisissez un document : seuls sa projection Tiptap tokenisée et ses références opaques entreront dans le renderer."
-        : "Activez d’abord le modèle Xberg multilingue pour créer des chunks et embeddings token-only dans LanceDB."}</p>}
+      {!projection && <p className="empty-history">Choisissez un document ou un dossier : Hacienda lance l’extraction, l’OCR requis, la détection NER et la pseudonymisation localement; l’indexation RAG est facultative.</p>}
     </section>
   );
 }

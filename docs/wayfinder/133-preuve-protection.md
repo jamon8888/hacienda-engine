@@ -1,8 +1,22 @@
 # 133 — Définir la preuve de protection des applications IA officielles
 
-> Note de prototype (PROTOTYPE-ANALYSIS) — issue wayfinder #133, carte parente #118.
-> Document de travail non versionné. En lecture seule sur le code : `apps/hacienda-secrecy-client/`
+> Protocole de preuve décidé avec le product owner le 2026-11-27 — issue Wayfinder #133, carte parente #118.
+> Ce document définit le protocole; aucun essai d’interception réel sur macOS/Windows n’est prétendu ici.
+> En lecture seule sur le code : `apps/hacienda-secrecy-client/`
 > (Tauri + GLiNER2 + coffre local, profil LocalFull).
+
+## 0. Décisions validées
+
+- **Matrice cible** : applications officielles ChatGPT et Claude sur macOS et Windows. Tester séparément les canaux messages, pièces jointes, historique et appels/résultats d’outils. Consigner versions OS, application, canal et empreintes des binaires; toute mise à jour invalide la preuve de la version précédente.
+- **Canal opaque** : en mode strict, bloquer l’envoi et afficher le canal comme non couvert. Aucun fallback direct ni contournement silencieux.
+- **Statuts utilisateur** : « protégé et testé », « bloqué », « non couvert ». Le statut protégé exige interception, inspection et transformation vérifiées de bout en bout.
+- **Vérification** : utiliser un observateur réseau indépendant du proxy et un fournisseur de test contrôlé qui vérifie les marqueurs reçus. Les journaux du proxy seuls ne constituent pas une preuve d’absence de fuite.
+- **Pannes** : prouver que le blocage indépendant des sorties résiste à l’arrêt du redirecteur, du proxy et du détecteur. Toute fuite d’un marqueur met le canal en échec et le bloque; tolérance zéro en mode strict.
+- **Détection** : évaluer les faux négatifs séparément de l’interception. Le résultat prouve seulement le traitement des marqueurs synthétiques testés, pas la détection exhaustive de toutes les données personnelles. Les formats/contenus non pris en charge sont bloqués en mode strict.
+- **Marqueurs de contrôle** : un mode réservé aux essais envoie volontairement un marqueur inoffensif au fournisseur de test pour valider l’observateur; sa purge des stores doit être vérifiée après chaque campagne.
+- **Reproductibilité** : script d’essai versionné par l’équipe, avec OS, versions/empreintes binaires, application, canal, commandes et durée. Une reproduction tierce pourra être ajoutée ensuite.
+
+Les quatre combinaisons OS/application et les canaux retenus font partie du protocole; cela ne signifie pas que ces essais ont déjà été exécutés.
 
 ## 1. Définition : ce que « preuve de protection » doit couvrir
 
@@ -255,10 +269,9 @@ unique.**
    indépendante en un artefact signé et lisible, pour l'UI utilisateur et le dossier
    conseil. Elle **référence** la preuve indépendante ; elle ne la remplace pas.
 
-**Périmètre minimal pour la décision Wayfinder** (réponse au grilling #12) : ne pas
-viser la matrice exhaustive. Choisir la **première paire OS/application** (macOS +
-Claude Desktop, canal Chat) comme périmètre de preuve minimal. La preuve est
-acceptable pour la décision si, sur cette paire :
+**Périmètre de preuve convenu** : macOS et Windows, avec les applications officielles
+ChatGPT et Claude. Chaque canal est évalué séparément. La preuve est acceptable pour
+un canal si :
 
 - la matrice capture/décodage/transformation/blocage est complète et honnête
   (non couvert explicitement listé) ;
@@ -282,11 +295,10 @@ acceptable pour la décision si, sur cette paire :
   canal, ce canal est bloqué et la preuve est en échec pour lui ; zéro fuite tolérée
   en mode strict (grilling #15).
 
-**Ce que cette recommandation ne résout pas** (à laisser à la décision Wayfinder) :
-le choix de la première paire OS/application, la construction détaillée de l'observateur
-indépendant (tap OS vs miroir fournisseur), et le seuil de complétude de détection
-GLiNER2 acceptable. Ces points relèvent du prototype proprement dit, pas de cette
-définition.
+**Travaux qui restent après la décision** : implémenter les adaptateurs et le blocage
+indépendant par OS, exécuter les campagnes sur les quatre combinaisons application/OS,
+consigner les versions et résultats, vérifier la purge des marqueurs et traiter chaque
+canal qui échoue. Ces essais réels ne sont pas effectués par cette note de protocole.
 
 ---
 

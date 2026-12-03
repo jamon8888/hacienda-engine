@@ -58,13 +58,7 @@ fingerprint() {
     (
       cd "$root"
       git ls-files --cached --others --exclude-standard -z -- ':(exclude)docs/CODEMAP.md' \
-        | while IFS= read -r -d '' path; do
-            if [ -f "$path" ]; then
-              sha256sum -- "$path"
-            else
-              printf 'MISSING %q\n' "$path"
-            fi
-          done
+        | xargs -0 -r sha256sum --
     )
   } | sha256sum | cut -d' ' -f1
 }
@@ -76,10 +70,12 @@ stored_fingerprint() {
 }
 
 ensure_index() {
-  local root="$1"
-  # Refresh before overview so its fingerprint describes the indexed data.
-  basemind --root "$root" rescan -q >/dev/null 2>&1 \
-    || die "basemind rescan failed for $root"
+  local root="$1" count
+  count=$(basemind --root "$root" status --json 2>/dev/null | jq -r '.file_count // 0' || printf '0')
+  if [ "${count:-0}" = "0" ]; then
+    # `scan` fights the daemon's lock; `rescan` with no paths forwards to it.
+    basemind --root "$root" rescan -q >/dev/null 2>&1 || true
+  fi
 }
 
 cmd_generate() {
@@ -173,15 +169,11 @@ cmd_stale() {
 
 cmd_targets() {
   need jq
-  local orca repos_json worktrees_json path
+  local orca
   orca=$(orca_cli)
-  repos_json=$("$orca" repo list --json 2>/dev/null) \
-    || die "Orca repo discovery failed"
-  worktrees_json=$("$orca" worktree list --limit 10000 --json 2>/dev/null) \
-    || die "Orca worktree discovery failed"
   {
-    printf '%s\n' "$repos_json" | jq -r '.result.repos[]?.path // empty'
-    printf '%s\n' "$worktrees_json" | jq -r '.result.worktrees[]?.path // empty'
+    "$orca" repo list --json 2>/dev/null | jq -r '.result.repos[]?.path // empty'
+    "$orca" worktree list --limit 10000 --json 2>/dev/null | jq -r '.result.worktrees[]?.path // empty'
   } | while IFS= read -r path; do
     [ -n "$path" ] || continue
     [ -d "$path" ] || continue
@@ -191,8 +183,7 @@ cmd_targets() {
 }
 
 cmd_fleet() {
-  local refreshed=0 fresh=0 skipped=0 path out targets
-  targets=$(cmd_targets) || die "could not discover Orca targets"
+  local refreshed=0 fresh=0 skipped=0 path out
   while IFS= read -r path; do
     if ! cmd_stale "$path"; then
       printf 'FRESH %s\n' "$path"
@@ -206,19 +197,18 @@ cmd_fleet() {
       printf 'SKIP %s: %s\n' "$path" "$(printf '%s' "$out" | tail -1)"
       skipped=$((skipped + 1))
     fi
-  done <<< "$targets"
+  done < <(cmd_targets)
   printf 'SUMMARY refreshed=%d fresh=%d skipped=%d\n' "$refreshed" "$fresh" "$skipped"
 }
 
 cmd_fleet_stale() {
-  local path any=0 targets
-  targets=$(cmd_targets) || die "could not discover Orca targets"
+  local path any=0
   while IFS= read -r path; do
     if cmd_stale "$path"; then
       printf 'STALE %s\n' "$path"
       any=1
     fi
-  done <<< "$targets"
+  done < <(cmd_targets)
   [ "$any" -eq 1 ]
 }
 

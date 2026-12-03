@@ -60,10 +60,6 @@ extend-exclude = [
 [default.extend-words]
 hacienda = "hacienda"
 xberg = "xberg"
-# French-language material in the VPS harness install guide and agent instructions.
-fonction = "fonction"
-pointeur = "pointeur"
-Garanties = "Garanties"
 pii = "pii"
 cli = "cli"
 mcp = "mcp"

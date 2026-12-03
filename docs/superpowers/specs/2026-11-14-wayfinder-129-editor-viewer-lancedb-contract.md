@@ -1,9 +1,37 @@
 # Éditeur Tiptap, persistance LanceDB et viewer multi-format — Wayfinder #129
 
-**Date :** 2026-11-14<br>
-**Statut :** exigence produit et contrat d’architecture avant implémentation<br>
+**Date :** 2026-11-14, décisions complétées le 2026-11-27<br>
+**Statut :** contrat d’architecture décidé avant implémentation<br>
 **Périmètre :** client Tauri local/on-premise, Hacienda Engine, éditeur Tiptap,
 LanceDB, coffre documentaire et viewer humain.
+
+## Décisions Wayfinder validées le 2026-11-27
+
+- **UI viewer et navigation** : utiliser les composants source [Extend UI](https://github.com/extend-hq/ui)
+  pour PDF, DOCX, XLSX, aperçus d’image et navigation de dossiers Finder-style, adaptés au
+  client React/Tauri. Le projet les intègre comme source personnalisable (licence MIT), pas
+  comme service distant; conserver les notices de licence.
+- **Frontière Tauri** : le navigateur de dossiers affiche le manifeste interne Hacienda. Le
+  choix du répertoire système passe par le dialogue natif Tauri; les composants reçoivent
+  seulement des identifiants et références opaques. Leurs URLs/fetch de démonstration ne sont
+  pas utilisés pour lire des chemins locaux ou contacter un serveur.
+- **Sécurité de rendu** : le contenu est chargé localement par une commande native autorisée.
+  Les viewers sont rendus en lecture seule; édition, téléchargement, upload ou actions qui
+  réinjectent du clair dans l’agent sont désactivés. PDF/DOCX/XLSX/images utilisent Extend UI;
+  PPTX/EML/MSG et autres formats sans composant adapté restent sur un aperçu Markdown
+  tokenisé jusqu’à validation d’un viewer dédié.
+- **Versions simultanées** : sauvegarde optimiste avec précondition sur la version. Une
+  modification basée sur une version devenue ancienne échoue avec conflit; pas de fusion
+  automatique/Yjs au premier lot.
+- **Historique et purge** : conserver un historique immuable selon la politique de rétention
+  du tenant (Local Full applique sa politique locale). Une purge retire aussi chunks,
+  embeddings et références viewer et laisse une preuve d’audit sans contenu.
+- **Ouverture externe** : confirmation explicite à chaque ouverture, capacité viewer valide,
+  audit de l’action; aucun chemin local transmis à l’agent ou à MCP.
+
+Les composants Extend UI couvrent les viewers PDF/DOCX/XLSX et l’interface Finder-style;
+PPTX/EML/MSG ne sont pas fournis par défaut. La disponibilité des composants n’établit pas
+leur sécurité dans Hacienda : l’intégration Tauri doit conserver les contrôles ci-dessus.
 
 ## Décision produit
 
@@ -392,14 +420,15 @@ mais les permissions et scopes de chemin doivent être explicitement limités. S
 - Les couleurs et decorations Tiptap sont de la présentation ; la sécurité repose sur les
   marks token-only, les ACL, le coffre, le gateway et l’audit.
 
-## Décisions encore à valider dans le ticket #129
+## Validations d’implémentation restantes
 
-- Les formats exacts du premier lot et les bibliothèques de rendu acceptées.
-- La politique d’ouverture externe par OS et le niveau de confirmation requis.
-- Le choix entre table/blob chiffré LanceDB et stockage objet local/on-premise pour les
-  originaux.
-- Le comportement de conflit pour deux éditeurs simultanés et l’usage éventuel de Yjs.
-- La durée de conservation des versions et la politique de purge.
+- Adapter Extend UI au dialogue natif Tauri et aux références opaques sans exposer de chemin
+  local ni activer les URLs/fetch distants de ses exemples.
+- Vérifier le rendu hors ligne et en lecture seule sur macOS/Windows; désactiver les actions
+  d’édition, upload, téléchargement et exécution de contenu actif.
+- Retenir un viewer spécialisé pour PPTX/EML/MSG seulement après une validation séparée;
+  utiliser jusque-là le fallback Markdown tokenisé.
+- Implémenter et tester concurrence optimiste, rétention et purge avec les stores configurés.
 
 ## Addendum — état livré au 2026-11-15
 

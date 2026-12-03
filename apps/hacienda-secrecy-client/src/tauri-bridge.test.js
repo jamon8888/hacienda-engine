@@ -133,6 +133,82 @@ test("document bridge accepts token-only projections and appends editor versions
   );
 });
 
+test("local document catalogue accepts opaque references and token-only titles", async () => {
+  const documents = [{
+    document_ref: "doc_opaque",
+    version_ref: "ver_opaque",
+    title_token_only: "[PERSON:k1:ABC]",
+  }];
+  const calls = [];
+  const bridge = createRendererBridge(async (...args) => {
+    calls.push(args);
+    return documents;
+  });
+  assert.deepEqual(await bridge.listLocalDocuments(), documents);
+  assert.deepEqual(calls, [["list-local-documents"]]);
+  await assert.rejects(
+    createRendererBridge(async () => [{ ...documents[0], document_ref: "/private/path" }])
+      .listLocalDocuments(),
+    /Invalid local document summary/,
+  );
+});
+
+test("local dossier bridge validates inventories and rejects unsafe paths", async () => {
+  const inventory = {
+    dossier_ref: "dossier_opaque",
+    complete: true,
+    entries: [{
+      reference: "entry_opaque",
+      relative_path: "Clients/brief.pdf",
+      kind: "file",
+      status: "discovered",
+      reason: null,
+    }],
+  };
+  const calls = [];
+  const bridge = createRendererBridge(async (...args) => {
+    calls.push(args);
+    return inventory;
+  });
+  assert.deepEqual(await bridge.pickLocalDossier(), inventory);
+  assert.deepEqual(calls[0], ["pick-local-dossier"]);
+  await assert.rejects(
+    createRendererBridge(async () => ({
+      ...inventory,
+      entries: [{ ...inventory.entries[0], relative_path: "../outside.pdf" }],
+    })).pickLocalDossier(),
+    /Invalid local dossier entry/,
+  );
+});
+
+test("local dossier ingestion forwards only opaque references and validates projection", async () => {
+  let call;
+  const bridge = createRendererBridge(async (...args) => {
+    call = args;
+    return {
+      schema_version: "hacienda.editor.v1",
+      document_id: "doc_opaque",
+      version_id: "ver_opaque",
+      source: { mime_type: "text/markdown", original_ref: "orig_opaque", viewer_ref: "viewer_opaque", capability_ref: "cap_opaque" },
+      metadata_token_only: {},
+      editor: { type: "doc" },
+      search_projection: {},
+      provenance: {},
+      review_required: true,
+      rag_ready: false,
+    };
+  });
+  const projection = await bridge.ingestDossierEntry({ dossierRef: "dossier_opaque", entryRef: "entry_opaque" });
+  assert.equal(projection.document_id, "doc_opaque");
+  assert.equal(projection.review_required, true);
+  assert.equal(projection.rag_ready, false);
+  assert.deepEqual(call, ["ingest-dossier-entry", {
+    request: { dossier_ref: "dossier_opaque", entry_ref: "entry_opaque" },
+  }]);
+  const invalid = createRendererBridge(async () => ({ ...projection, review_required: "yes" }));
+  await assert.rejects(invalid.ingestDossierEntry({ dossierRef: "dossier_opaque", entryRef: "entry_opaque" }), /Invalid local dossier processing status/);
+});
+
 test("local hybrid search sends the query only to the local Tauri command and validates token-only results", async () => {
   const calls = [];
   const bridge = createRendererBridge(async (...args) => {

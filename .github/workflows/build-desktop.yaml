@@ -103,9 +103,26 @@ jobs:
           # the host runner is x86_64.
           HACIENDA_ORT_TARGET: ${{ matrix.name == 'windows-arm64' && 'aarch64-pc-windows-msvc' || '' }}
 
+      # Stage both model packs in the app bundle so runtime OCR never downloads data.
+      - name: Stage Tesseract language data (checksum-pinned)
+        working-directory: apps/hacienda-secrecy-client
+        run: npm run prepare:tessdata
+
       - name: Build frontend
         working-directory: apps/hacienda-secrecy-client
         run: npm run build
+
+      # Focused unit tests for the Tauri host. The client is its own Cargo
+      # workspace, so the root `cargo test --workspace` jobs never cover it, and
+      # the lint gate only clippy-checks it. Run on the two single-arch native
+      # runners only: macos-15 is arm64 and windows-2022 is x86_64, matching
+      # their targets. macos-universal builds two slices (one cross-compiled)
+      # and windows-arm64 is cross-compiled from an x86_64 host, so neither can
+      # execute a host test binary; they stay packaging-only. The suite includes
+      # a synthetic fra+eng OCR test with proxy-based network fallback blocked.
+      - name: Test secrecy client (native runners)
+        if: matrix.name == 'macos-arm64' || matrix.name == 'windows-x86_64'
+        run: cargo test --locked --manifest-path apps/hacienda-secrecy-client/src-tauri/Cargo.toml --bin hacienda-secrecy-client
 
       # Windows ARM64 cross-compilation needs the MSVC arm64 toolchain, already
       # present on windows-2022; Tauri handles the rest via --target.

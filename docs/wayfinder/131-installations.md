@@ -472,6 +472,29 @@ de valeur brute dans LanceDB, ses index FTS, ses embeddings, les snapshots, trac
 
 ---
 
+## Addendum — objectif dossier local et OCR Secrecy Client (2026-11-27)
+
+La destination produit est maintenant précisée dans [#118](https://github.com/jamon8888/hacienda-engine/issues/118)
+et la spécification du parcours dossier est suivie dans [#188](https://github.com/jamon8888/hacienda-engine/issues/188) :
+ouvrir un dossier local, traiter chaque fichier pris en charge, pseudonymiser de façon réversible,
+puis publier une copie de travail tokenisée aux surfaces Claude/ChatGPT prouvées. Le proxy Hacienda
+existant porte les échanges et le RAG; MCP n’est pas requis pour l’accès au dossier. La VM de #187
+est un mode strict optionnel.
+
+L’audit du code actuel précise le blocage OCR : `apps/hacienda-secrecy-client/src-tauri/Cargo.toml`
+n’active pas `candle-trocr`, et `LocalFullDocumentService::ingest_path` utilise la configuration par
+défaut. Hacienda désactive alors OCR sans configuration explicite. Le manifeste racine active le
+backend `candle-trocr`, mais le client Tauri constitue un workspace Cargo indépendant; il ne reçoit
+pas cette feature par unification. Il faut donc intégrer et empaqueter un backend/modèle dans le
+binaire desktop, configurer explicitement l’extraction, puis valider les langues et formats sur
+macOS et Windows. Le statut d’un dossier doit rester incomplet lorsqu’un fichier nécessitant OCR
+échoue ou n’a pas de moteur disponible. Le travail est suivi dans [#189](https://github.com/jamon8888/hacienda-engine/issues/189).
+
+Ce constat ne modifie pas le périmètre d’historique décrit plus haut : la base `db8d895` reste celle
+de l’audit initial; cet addendum reflète le code et la décision produit vérifiés le 2026-11-27.
+
+---
+
 *Références : issue #131 (question et exigences), carte #118 (séparation stricte
 clair/pseudonymisé/coffre/RAG/fournisseurs), issues sœurs #122/#123/#124/#126/#129/#130,
 issue parallèle #125, décisions « Decisions so far » de #118.*
