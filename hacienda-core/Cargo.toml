@@ -115,7 +115,7 @@ xberg = { workspace = true }
 uuid = { workspace = true, features = ["js"] }
 # Keep the wasm target on the same upstream Xberg source and revision as the
 # workspace dependency; Cargo rejects different source paths per target.
-xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "507fca3d3cc5b8e71f0e416af4a8aec15e18d2cd", default-features = false, features = [
+xberg = { git = "https://github.com/xberg-io/xberg.git", rev = "ec1c70caa2b62c463406947b4511d9a73a5d6e16", default-features = false, features = [
     "ner",
 ] }
 # `IndexedDbAuditStore` (Track L5, `audit/store_idb.rs`). `send_wrapper`'s "futures"
