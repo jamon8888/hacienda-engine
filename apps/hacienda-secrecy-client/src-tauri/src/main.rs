@@ -3832,11 +3832,26 @@ async fn pick_local_dossier(
         return Err("Dossier selection was cancelled".to_owned());
     };
     let folder_path = folder.path().to_path_buf();
-    let (inventory, indexed) =
-        tokio::task::spawn_blocking(move || scan_local_dossier(&folder_path))
-            .await
-            .map_err(|_| "Dossier scan worker failed".to_owned())??;
-    persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+    let previous = load_local_dossier_snapshot(&documents).await?;
+    let canonical_root = folder_path
+        .canonicalize()
+        .map_err(|_| "Selected dossier cannot be opened".to_owned())?;
+    let same_root = previous
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.root == canonical_root);
+    let (inventory, indexed) = tokio::task::spawn_blocking(move || {
+        match previous.filter(|snapshot| snapshot.root == canonical_root) {
+            Some(snapshot) => restore_local_dossier(snapshot),
+            None => scan_local_dossier(&folder_path),
+        }
+    })
+    .await
+    .map_err(|_| "Dossier scan worker failed".to_owned())??;
+    if inventory.complete || !same_root {
+        persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+    } else {
+        tracing::warn!("Incomplete dossier rescan was not persisted over the previous snapshot");
+    }
     state.replace(indexed)?;
     Ok(inventory)
 }
@@ -3849,6 +3864,36 @@ async fn restore_local_dossier_command(
 ) -> Result<Option<LocalDossierInventory>, String> {
     require_main_window(&window)?;
     let _operation = state.lock_operations().await;
+    if let Some(inventory) = state.current_inventory()? {
+        return Ok(Some(inventory));
+    }
+    let Some(snapshot) = load_local_dossier_snapshot(&documents).await? else {
+        return Ok(None);
+    };
+    let (inventory, indexed) = tokio::task::spawn_blocking(move || restore_local_dossier(snapshot))
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Dossier restore worker failed");
+            "Saved dossier source cannot be restored".to_owned()
+        })?
+        .map_err(|error| {
+            tracing::error!(%error, "Saved dossier source cannot be restored");
+            error
+        })?;
+    if inventory.complete {
+        persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+    } else {
+        tracing::warn!(
+            "Incomplete restored dossier was not persisted over the last complete snapshot"
+        );
+    }
+    state.replace(indexed)?;
+    Ok(Some(inventory))
+}
+
+async fn load_local_dossier_snapshot(
+    documents: &LocalFullDocumentState,
+) -> Result<Option<LocalDossierSnapshot>, String> {
     let vault = documents
         .vault
         .as_ref()
@@ -3864,27 +3909,14 @@ async fn restore_local_dossier_command(
             tracing::error!(%error, "Could not authenticate or read encrypted dossier state");
             "Saved dossier state cannot be opened".to_owned()
         })?;
-    let Some(snapshot_bytes) = snapshot_bytes else {
-        return Ok(None);
-    };
-    let snapshot: LocalDossierSnapshot =
-        serde_json::from_slice(&snapshot_bytes).map_err(|error| {
-            tracing::error!(%error, "Saved dossier state could not be decoded");
-            "Saved dossier state is invalid".to_owned()
-        })?;
-    let (inventory, indexed) = tokio::task::spawn_blocking(move || restore_local_dossier(snapshot))
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "Dossier restore worker failed");
-            "Saved dossier source cannot be restored".to_owned()
-        })?
-        .map_err(|error| {
-            tracing::error!(%error, "Saved dossier source cannot be restored");
-            error
-        })?;
-    persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
-    state.replace(indexed)?;
-    Ok(Some(inventory))
+    snapshot_bytes
+        .map(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|error| {
+                tracing::error!(%error, "Saved dossier state could not be decoded");
+                "Saved dossier state is invalid".to_owned()
+            })
+        })
+        .transpose()
 }
 
 async fn persist_local_dossier_snapshot(

@@ -357,11 +357,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function pickDossier() {
     if (busy) return;
-    dossierSelectionRef.current += 1;
     setBusy(true);
     setStatus("");
     try {
       const next = await bridge.pickLocalDossier();
+      dossierSelectionRef.current += 1;
       setInventory(next);
       setStatus(
         next.complete

@@ -71,6 +71,15 @@ impl LocalDossierState {
         Ok(())
     }
 
+    pub fn current_inventory(&self) -> Result<Option<LocalDossierInventory>, String> {
+        Ok(self
+            .dossier
+            .lock()
+            .map_err(|_| "Dossier inventory is unavailable".to_owned())?
+            .as_ref()
+            .map(|dossier| dossier.inventory.clone()))
+    }
+
     pub fn snapshot(&self) -> Result<LocalDossierSnapshot, String> {
         let guard = self
             .dossier
@@ -954,6 +963,7 @@ mod tests {
             Some("outcome_uncertain")
         );
 
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
@@ -977,6 +987,7 @@ mod tests {
             .entry_unchanged(&inventory.dossier_ref, &entry_ref)
             .expect("check changed source"));
 
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
@@ -995,8 +1006,8 @@ mod tests {
             }
         ));
         assert_eq!(
-            signed_ns_since_epoch(UNIX_EPOCH.checked_sub(Duration::from_nanos(5)).unwrap()),
-            -5
+            signed_ns_since_epoch(UNIX_EPOCH.checked_sub(Duration::from_secs(1)).unwrap()),
+            -1_000_000_000
         );
     }
 
@@ -1026,6 +1037,7 @@ mod tests {
         assert!(ensure_snapshot_fits(&oversized)
             .expect_err("oversized snapshot must fail closed")
             .contains("supported encrypted size"));
+        drop(oversized);
         fs::remove_dir_all(root).expect("remove synthetic directory");
     }
 }
