@@ -44,6 +44,7 @@ mod local_vault;
 mod original_viewer;
 mod sqlite_vault;
 mod team_email;
+mod token_workspace;
 mod vault_integration;
 mod vault_key;
 use local_dossier::{
@@ -151,6 +152,14 @@ struct SaveDocumentResponse {
     idempotent: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct SaveDocumentCommandResponse {
+    #[serde(flatten)]
+    saved: SaveDocumentResponse,
+    workspace_revoked: bool,
+    workspace_revocation_error: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct LocalSearchRequest {
     query: String,
@@ -161,6 +170,19 @@ struct LocalSearchRequest {
 struct IngestDossierEntryRequest {
     dossier_ref: String,
     entry_ref: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishTokenizedWorkspaceRequest {
+    document_ref: String,
+    version_ref: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeTokenizedWorkspaceRequest {
+    workspace_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -2206,6 +2228,7 @@ struct LocalFullDocumentState {
     runtime: LocalFullRuntime,
     vault: Option<Arc<tokio::sync::Mutex<VaultIntegration>>>,
     service: tokio::sync::Mutex<Option<LocalFullDocumentService>>,
+    token_workspace: token_workspace::TokenWorkspaceState,
 }
 
 impl LocalFullDocumentState {
@@ -2220,6 +2243,7 @@ impl LocalFullDocumentState {
             audit,
             vault,
             service: tokio::sync::Mutex::const_new(None),
+            token_workspace: token_workspace::TokenWorkspaceState::default(),
         }
     }
 
@@ -3910,6 +3934,111 @@ async fn ingest_dossier_entry(
     }
 }
 
+#[tauri::command(rename = "publish-tokenized-workspace")]
+async fn publish_tokenized_workspace(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalFullDocumentState>,
+    request: PublishTokenizedWorkspaceRequest,
+) -> Result<token_workspace::TokenWorkspacePublication, String> {
+    require_main_window(&window)?;
+    let service_guard = state.service().await?;
+    let service = service_guard
+        .as_ref()
+        .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
+    let vault = service
+        .vault
+        .clone()
+        .ok_or_else(|| "Durable local vault is required for publication".to_owned())?;
+    let document = service
+        .documents
+        .get(&request.document_ref)
+        .filter(|document| {
+            document.backend_document.editor().version_ref == request.version_ref
+                && !document.review_required
+        })
+        .ok_or_else(|| "Selected workspace document is not ready".to_owned())?;
+    let projection = document.backend_document.editor().editor.clone();
+    let document_ref = request.document_ref;
+    let version_ref = request.version_ref;
+    let root = state.root.clone();
+    let workspace = state.token_workspace.clone();
+    let publication = tokio::task::spawn_blocking(move || {
+        let vault = vault.blocking_lock();
+        let active_documents = vault
+            .active_documents()
+            .map_err(|e| format!("Vault catalogue read failed: {e}"))?;
+        if !active_documents
+            .iter()
+            .any(|(active_document, active_version)| {
+                active_document == &document_ref && active_version == &version_ref
+            })
+        {
+            return Err("Selected workspace document is stale".to_owned());
+        }
+        let record = vault
+            .version_record(&version_ref)
+            .map_err(|e| format!("Vault version read failed: {e}"))?
+            .ok_or_else(|| "Selected vault version is missing".to_owned())?;
+        if record.save_state != "saved" || record.approval_state != "approved" {
+            return Err("Selected workspace document is not approved".to_owned());
+        }
+        workspace.publish_once(
+            &root,
+            &[projection],
+            active_documents.len().saturating_sub(1),
+            &document_ref,
+            &version_ref,
+        )
+    })
+    .await
+    .map_err(|error| {
+        eprintln!(
+            "[token-workspace] publication worker failed (task={}, cancelled={}, panicked={})",
+            error.id(),
+            error.is_cancelled(),
+            error.is_panic()
+        );
+        "Token workspace publication task failed; retry the operation".to_owned()
+    })?;
+    drop(service_guard);
+    publication
+}
+
+#[tauri::command(rename = "get-tokenized-workspace")]
+async fn get_tokenized_workspace(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalFullDocumentState>,
+) -> Result<Option<token_workspace::TokenWorkspacePublication>, String> {
+    require_main_window(&window)?;
+    let root = state.root.clone();
+    let workspace = state.token_workspace.clone();
+    tokio::task::spawn_blocking(move || workspace.current_or_cleanup(&root))
+        .await
+        .map_err(|error| {
+            eprintln!(
+                "[token-workspace] restoration worker failed (task={}, cancelled={}, panicked={})",
+                error.id(),
+                error.is_cancelled(),
+                error.is_panic()
+            );
+            "Token workspace restoration task failed; reload and retry".to_owned()
+        })?
+}
+
+#[tauri::command(rename = "revoke-tokenized-workspace")]
+async fn revoke_tokenized_workspace(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalFullDocumentState>,
+    request: RevokeTokenizedWorkspaceRequest,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    let root = state.root.clone();
+    let workspace = state.token_workspace.clone();
+    tokio::task::spawn_blocking(move || workspace.revoke(&root, &request.workspace_id))
+        .await
+        .map_err(|_| "Token workspace revocation task failed".to_owned())?
+}
+
 #[derive(Debug, Serialize)]
 struct LocalEmbeddingStatusResponse {
     ready: bool,
@@ -3988,17 +4117,48 @@ async fn save_document(
     state: tauri::State<'_, LocalFullDocumentState>,
     originals: tauri::State<'_, OriginalViewerCommandState>,
     request: SaveDocumentRequest,
-) -> Result<SaveDocumentResponse, String> {
+) -> Result<SaveDocumentCommandResponse, String> {
     require_main_window(&window)?;
-    let mut service = state.service().await?;
-    let service = service
+    let mut service_guard = state.service().await?;
+    let service = service_guard
         .as_mut()
         .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
     let document_ref = request.document_ref.clone();
+    let version_ref = request.version_ref.clone();
     let saved = service.save(request).await?;
-    let binding = service.binding_for(&document_ref)?;
-    originals.register_original(binding);
-    Ok(saved)
+    let binding = service.binding_for(&document_ref);
+    drop(service_guard);
+    let root = state.root.clone();
+    let workspace = state.token_workspace.clone();
+    let (workspace_revoked, workspace_revocation_error) = match tokio::task::spawn_blocking(
+        move || workspace.revoke_saved_version(&root, &document_ref, &version_ref),
+    )
+    .await
+    {
+        Ok(Ok(revoked)) => (revoked, None),
+        Ok(Err(error)) => (false, Some(error)),
+        Err(error) => {
+            eprintln!(
+                "[token-workspace] save-time revocation worker failed (task={}, cancelled={}, panicked={})",
+                error.id(),
+                error.is_cancelled(),
+                error.is_panic()
+            );
+            (
+                false,
+                Some(
+                    "Token workspace revocation task failed; retry or remove the copy manually"
+                        .to_owned(),
+                ),
+            )
+        }
+    };
+    originals.register_original(binding?);
+    Ok(SaveDocumentCommandResponse {
+        saved,
+        workspace_revoked,
+        workspace_revocation_error,
+    })
 }
 
 // ── LocalFull email commands ────────────────────────────────────────────────
@@ -4369,7 +4529,6 @@ fn main() {
                 .path()
                 .app_local_data_dir()
                 .map_err(|_| "LocalFull storage path is unavailable")?;
-
             // Initialize vault key and integration
             let vault_key = VaultKeyResolver::load_or_create(&app_data_dir)
                 .map_err(|e| format!("Failed to load or create vault key: {e}"))?;
@@ -4441,6 +4600,9 @@ fn main() {
             pick_local_dossier,
             restore_local_dossier_command,
             ingest_dossier_entry,
+            publish_tokenized_workspace,
+            get_tokenized_workspace,
+            revoke_tokenized_workspace,
             install_local_rag_model,
             search_local_documents,
             load_document,

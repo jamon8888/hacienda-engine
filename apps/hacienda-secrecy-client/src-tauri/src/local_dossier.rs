@@ -778,6 +778,7 @@ mod tests {
                 .unwrap_err(),
             "Dossier inventory is incomplete"
         );
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic directory");
     }
 
