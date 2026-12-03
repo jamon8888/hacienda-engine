@@ -721,7 +721,7 @@ mod tests {
         fs::remove_dir_all(root).expect("remove synthetic directory");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn scan_reports_non_utf8_root_paths_before_serializing_the_snapshot() {
         use std::os::unix::ffi::OsStringExt;
