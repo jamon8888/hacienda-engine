@@ -57,12 +57,18 @@ command -v git >/dev/null 2>&1      || fail "git is required"
 command -v jq >/dev/null 2>&1       || fail "jq is required"
 command -v basemind >/dev/null 2>&1 || fail "basemind is required"
 
+repo_root=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null) \
+  || fail "run this from inside a git worktree"
+if [ -f "$repo_root/scripts/codemap.sh" ] && [ -f "$repo_root/scripts/setup-codemap-user.sh" ]; then
+  SOURCE_DIR="$repo_root/scripts"
+fi
+
 if [ -f "$SOURCE_DIR/codemap.sh" ]; then
   src_codemap="$SOURCE_DIR/codemap.sh"
 elif [ -f "$SOURCE_DIR/codemap" ]; then
   src_codemap="$SOURCE_DIR/codemap"
 else
-  fail "codemap source not found next to this script"
+  fail "codemap source not found in the repository or next to this script"
 fi
 if [ -f "$SOURCE_DIR/setup-codemap-user.sh" ]; then
   src_setup="$SOURCE_DIR/setup-codemap-user.sh"
@@ -70,8 +76,6 @@ else
   src_setup="$SOURCE_DIR/setup-codemap"
 fi
 
-repo_root=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null) \
-  || fail "run this from inside a git worktree"
 ORCA=$(orca_cli)
 command -v "$ORCA" >/dev/null 2>&1 || fail "Orca CLI not found: $ORCA"
 "$ORCA" status --json >/dev/null 2>&1 || fail "Orca runtime is not reachable"
