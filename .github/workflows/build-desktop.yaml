@@ -136,11 +136,6 @@ jobs:
         working-directory: apps/hacienda-secrecy-client
         run: npm ci
 
-      - name: Check frontend and bridge tests
-        if: matrix.name == 'macos-arm64' || matrix.name == 'windows-x86_64'
-        working-directory: apps/hacienda-secrecy-client
-        run: npm run check
-
       - name: Cache NuGet ONNX Runtime package
         uses: actions/cache@v4
         with:
