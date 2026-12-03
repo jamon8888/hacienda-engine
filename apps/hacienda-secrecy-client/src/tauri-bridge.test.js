@@ -27,7 +27,12 @@ test("provider requests use the exact Tauri command and DTO wire shape", async (
 
   await bridge.stream("claude", request);
   assert.deepEqual(calls[0], ["stream-claude", { request }]);
-  assert.deepEqual(Object.keys(request).sort(), ["context", "context_id", "conversation_id", "prompt"]);
+  assert.deepEqual(Object.keys(request).sort(), [
+    "context",
+    "context_id",
+    "conversation_id",
+    "prompt",
+  ]);
   assert.deepEqual(request.context, []);
 });
 
@@ -130,20 +135,27 @@ test("document bridge accepts token-only projections and appends editor versions
   };
   const bridge = createRendererBridge(async (...args) => {
     calls.push(args);
-    if (args[0] === "pick-document" || args[0] === "load-document") return projection;
+    if (args[0] === "pick-document" || args[0] === "load-document")
+      return projection;
     return {
       document_id: "doc_opaque",
       version_id: "ver_next",
       parent_version_id: "ver_opaque",
       idempotent: false,
+      workspace_revoked: true,
+      workspace_revocation_error: null,
     };
   });
-  assert.equal((await bridge.pickDocument()).source.original_ref, "orig_opaque");
-  await bridge.saveDocument({
+  assert.equal(
+    (await bridge.pickDocument()).source.original_ref,
+    "orig_opaque",
+  );
+  const saved = await bridge.saveDocument({
     documentRef: "doc_opaque",
     versionRef: "ver_opaque",
     editor: projection.editor,
   });
+  assert.equal(saved.workspace_revoked, true);
   assert.deepEqual(calls[0], ["pick-document"]);
   assert.deepEqual(calls[1], [
     "save-document",
@@ -207,7 +219,9 @@ test("local document catalogue accepts opaque references and token-only titles",
   assert.deepEqual(await bridge.listLocalDocuments(), documents);
   assert.deepEqual(calls, [["list-local-documents"]]);
   await assert.rejects(
-    createRendererBridge(async () => [{ ...documents[0], document_ref: "/private/path" }]).listLocalDocuments(),
+    createRendererBridge(async () => [
+      { ...documents[0], document_ref: "/private/path" },
+    ]).listLocalDocuments(),
     /Invalid local document summary/,
   );
 });
@@ -290,6 +304,59 @@ test("local dossier ingestion forwards only opaque references and validates proj
   );
 });
 
+test("token workspace publication is a partial manual handoff", async () => {
+  const calls = [];
+  const publication = {
+    workspace_id: "1234567890abcdef1234567890abcdef",
+    path: "/private/app-data/token-workspaces/partial-opaque",
+    document_count: 1,
+    excluded_count: 1,
+    partial: true,
+    document_ref: "doc_opaque",
+    version_ref: "ver_opaque",
+  };
+  const bridge = createRendererBridge(async (...args) => {
+    calls.push(args);
+    return args[0] === "revoke-tokenized-workspace" ? null : publication;
+  });
+  assert.deepEqual(await bridge.getTokenizedWorkspace(), publication);
+  assert.deepEqual(calls[0], ["get-tokenized-workspace"]);
+  assert.deepEqual(
+    await bridge.publishTokenizedWorkspace({
+      documentRef: "doc_opaque",
+      versionRef: "ver_opaque",
+    }),
+    publication,
+  );
+  assert.deepEqual(calls[1], [
+    "publish-tokenized-workspace",
+    {
+      request: { document_ref: "doc_opaque", version_ref: "ver_opaque" },
+    },
+  ]);
+  await bridge.revokeTokenizedWorkspace(publication.workspace_id);
+  assert.deepEqual(calls[2], [
+    "revoke-tokenized-workspace",
+    {
+      request: { workspace_id: publication.workspace_id },
+    },
+  ]);
+  assert.equal(
+    await createRendererBridge(async () => null).getTokenizedWorkspace(),
+    null,
+  );
+  await assert.rejects(
+    createRendererBridge(async () => ({
+      ...publication,
+      partial: false,
+    })).publishTokenizedWorkspace({
+      documentRef: "doc_opaque",
+      versionRef: "ver_opaque",
+    }),
+    /Invalid token workspace publication/,
+  );
+});
+
 test("local hybrid search sends the query only to the local Tauri command and validates token-only results", async () => {
   const calls = [];
   const bridge = createRendererBridge(async (...args) => {
@@ -305,12 +372,22 @@ test("local hybrid search sends the query only to the local Tauri command and va
       ],
     };
   });
-  const results = await bridge.searchLocalDocuments("adresse de [PERSON:k1:ABC]");
-  assert.deepEqual(calls, [["search-local-documents", { request: { query: "adresse de [PERSON:k1:ABC]" } }]]);
+  const results = await bridge.searchLocalDocuments(
+    "adresse de [PERSON:k1:ABC]",
+  );
+  assert.deepEqual(calls, [
+    [
+      "search-local-documents",
+      { request: { query: "adresse de [PERSON:k1:ABC]" } },
+    ],
+  ]);
   assert.equal(results[0].ordinal, 2);
   assert.equal(results[0].score, 0.81);
   await assert.rejects(bridge.searchLocalDocuments(" "), /empty or too long/);
-  await assert.rejects(bridge.searchLocalDocuments("x".repeat(16_001)), /empty or too long/);
+  await assert.rejects(
+    bridge.searchLocalDocuments("x".repeat(16_001)),
+    /empty or too long/,
+  );
 });
 
 test("local hybrid search rejects malformed or oversized responses", async () => {
@@ -355,7 +432,10 @@ test("local hybrid search rejects malformed or oversized responses", async () =>
     },
   ]) {
     const bridge = createRendererBridge(async () => response);
-    await assert.rejects(bridge.searchLocalDocuments("query"), /Invalid local search response/);
+    await assert.rejects(
+      bridge.searchLocalDocuments("query"),
+      /Invalid local search response/,
+    );
   }
 });
 
@@ -373,7 +453,10 @@ test("local RAG activation accepts only the pinned multilingual preset", async (
     ready: true,
     model: "arbitrary-model",
   }));
-  await assert.rejects(malformed.installLocalRagModel(), /retrieval model is unavailable/);
+  await assert.rejects(
+    malformed.installLocalRagModel(),
+    /retrieval model is unavailable/,
+  );
 });
 
 test("local viewer opens only with validated tokenized DTOs and opaque references", async () => {
@@ -387,8 +470,14 @@ test("local viewer opens only with validated tokenized DTOs and opaque reference
     references: [{ token: "[PERSON:session:opaque]", class: "PERSON" }],
   };
   await bridge.openLocalViewer(tokenized, tokenized.references);
-  assert.deepEqual(call, ["open-local-viewer", { request: { tokenized, references: tokenized.references } }]);
-  await assert.rejects(bridge.openLocalViewer(tokenized, []), /Invalid tokenized response/);
+  assert.deepEqual(call, [
+    "open-local-viewer",
+    { request: { tokenized, references: tokenized.references } },
+  ]);
+  await assert.rejects(
+    bridge.openLocalViewer(tokenized, []),
+    /Invalid tokenized response/,
+  );
 });
 
 test("local viewer reads token-only DTOs and reveals only on explicit token request", async () => {
@@ -413,8 +502,14 @@ test("local viewer reads token-only DTOs and reveals only on explicit token requ
     },
     references: [{ token: "[PERSON:session:opaque]", class: "PERSON" }],
   });
-  assert.equal(await bridge.revealLocalToken("[PERSON:session:opaque]"), "private value");
-  assert.deepEqual(calls, [["local-viewer-content"], ["reveal-local-token", { token: "[PERSON:session:opaque]" }]]);
+  assert.equal(
+    await bridge.revealLocalToken("[PERSON:session:opaque]"),
+    "private value",
+  );
+  assert.deepEqual(calls, [
+    ["local-viewer-content"],
+    ["reveal-local-token", { token: "[PERSON:session:opaque]" }],
+  ]);
 
   const malformedViewer = createRendererBridge(async () => ({
     tokenized: {
@@ -423,7 +518,10 @@ test("local viewer reads token-only DTOs and reveals only on explicit token requ
     },
     references: [{ token: "", class: "PERSON" }],
   }));
-  await assert.rejects(malformedViewer.localViewerContent(), /Invalid tokenized response/);
+  await assert.rejects(
+    malformedViewer.localViewerContent(),
+    /Invalid tokenized response/,
+  );
 });
 
 test("manual pseudonymization uses the Tauri request and accepts only one returned token", async () => {
@@ -439,7 +537,10 @@ test("manual pseudonymization uses the Tauri request and accepts only one return
     category: "person",
     value: "private value",
   });
-  assert.deepEqual(call, ["pseudonymize-selection", { request: { category: "person", value: "private value" } }]);
+  assert.deepEqual(call, [
+    "pseudonymize-selection",
+    { request: { category: "person", value: "private value" } },
+  ]);
   assert.equal(tokenized.text, tokenized.references[0].token);
 
   const malformed = createRendererBridge(async () => ({
@@ -456,7 +557,10 @@ test("manual pseudonymization uses the Tauri request and accepts only one return
 });
 
 test("provider send is enabled only by a complete local model status", async () => {
-  assert.equal(canSendToProvider({ provider_send_enabled: true, detector: "local_model" }), true);
+  assert.equal(
+    canSendToProvider({ provider_send_enabled: true, detector: "local_model" }),
+    true,
+  );
   assert.equal(
     canSendToProvider({
       provider_send_enabled: false,
@@ -464,7 +568,10 @@ test("provider send is enabled only by a complete local model status", async () 
     }),
     false,
   );
-  assert.equal(canSendToProvider({ provider_send_enabled: false, detector: "regex_only" }), false);
+  assert.equal(
+    canSendToProvider({ provider_send_enabled: false, detector: "regex_only" }),
+    false,
+  );
   assert.equal(canSendToProvider(undefined), false);
 
   let call;
@@ -482,7 +589,10 @@ test("provider send is enabled only by a complete local model status", async () 
     provider_send_enabled: "true",
     detector: "local_model",
   }));
-  await assert.rejects(malformedStatus.localPiiStatus(), /Local PII status unavailable/);
+  await assert.rejects(
+    malformedStatus.localPiiStatus(),
+    /Local PII status unavailable/,
+  );
 });
 
 test("malformed provider responses fail closed before any chunks are rendered", () => {
@@ -562,7 +672,9 @@ test("empty or malformed token references are rejected at the bridge boundary", 
           prompt: "hello",
         }),
       ),
-      (error) => error.message === "Invalid tokenized response" && !error.message.includes("Private response"),
+      (error) =>
+        error.message === "Invalid tokenized response" &&
+        !error.message.includes("Private response"),
     );
   }
 });
@@ -682,7 +794,10 @@ test("TeamOnPremise viewer sends only the capability reference", async () => {
     plaintext: "jean.dupont@example.com",
     path: "/srv/mail/inbox",
   });
-  assert.deepEqual(calls[1], ["team-viewer-reveal", { request: { capability_ref: "vcap_opaque" } }]);
+  assert.deepEqual(calls[1], [
+    "team-viewer-reveal",
+    { request: { capability_ref: "vcap_opaque" } },
+  ]);
   assert.ok(!JSON.stringify(calls).includes("jean.dupont@example.com"));
   assert.deepEqual(await bridge.teamViewerAudit(), { events: [] });
 });
@@ -713,19 +828,29 @@ test("TeamOnPremise viewer open returns a typed, content-safe projection", async
     }),
     projection,
   );
-  assert.deepEqual(calls, [["team-viewer-open", { request: { capability_ref: "vcap_opaque" } }]]);
+  assert.deepEqual(calls, [
+    ["team-viewer-open", { request: { capability_ref: "vcap_opaque" } }],
+  ]);
   assert.ok(!JSON.stringify(calls).includes("jean.dupont@example.com"));
 
   // A boolean-only `opened:true` stub is no longer a valid projection.
   const legacy = createRendererBridge(async () => ({ opened: true }));
-  await assert.rejects(legacy.teamViewerOpen({ capabilityRef: "vcap_opaque" }), /Invalid team viewer open projection/);
+  await assert.rejects(
+    legacy.teamViewerOpen({ capabilityRef: "vcap_opaque" }),
+    /Invalid team viewer open projection/,
+  );
 });
 
 test("TeamOnPremise renderer rejects DTOs carrying a content or path carrier", async () => {
   const badSources = createRendererBridge(async () => ({
-    sources: [{ source_ref: "default", mailbox_refs: ["inbox"], path: "/srv/mail" }],
+    sources: [
+      { source_ref: "default", mailbox_refs: ["inbox"], path: "/srv/mail" },
+    ],
   }));
-  await assert.rejects(badSources.teamEmailSources(), /Invalid team email sources response/);
+  await assert.rejects(
+    badSources.teamEmailSources(),
+    /Invalid team email sources response/,
+  );
 
   const badJob = createRendererBridge(async () => ({
     job_id: "job-opaque",
@@ -734,7 +859,10 @@ test("TeamOnPremise renderer rejects DTOs carrying a content or path carrier", a
     result: { plaintext: "jean.dupont@example.com" },
     progress: null,
   }));
-  await assert.rejects(badJob.teamEmailJob({ jobId: "job-opaque" }), /Invalid team email job status/);
+  await assert.rejects(
+    badJob.teamEmailJob({ jobId: "job-opaque" }),
+    /Invalid team email job status/,
+  );
 
   const badReveal = createRendererBridge(async () => ({
     capability_ref: "vcap",
@@ -743,7 +871,10 @@ test("TeamOnPremise renderer rejects DTOs carrying a content or path carrier", a
     email_ref: "e",
     value: "jean.dupont@example.com",
   }));
-  await assert.rejects(badReveal.teamViewerReveal({ capabilityRef: "vcap" }), /Invalid team viewer reveal result/);
+  await assert.rejects(
+    badReveal.teamViewerReveal({ capabilityRef: "vcap" }),
+    /Invalid team viewer reveal result/,
+  );
 });
 
 test("TeamOnPremise async job results are projected identically for polling", async () => {

@@ -18,9 +18,10 @@
 /** @typedef {{ source_ref: string, mailbox_ref: string, query_text: string, top_k?: number, dossier_id?: string }} TeamSearchRequest */
 /** @typedef {{ document_ref: string, email_ref: string, token_ref: string, attachment_ref?: string, purpose?: string }} TeamViewerCapabilityRequest */
 /** @typedef {{ capability_ref: string }} TeamViewerActionRequest */
-/** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | { dossier_ref: string, entry_ref: string } | { document_ref: string, version_ref: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
+/** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | { dossier_ref: string, entry_ref: string } | { document_ref: string, version_ref: string } | { workspace_id: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
 /** @typedef {{ title_token_only: string, content_token_only: string, ordinal: number, score: number }} LocalSearchResult */
-/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "ingest-dossier-entry" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
+/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "ingest-dossier-entry" | "publish-tokenized-workspace" | "get-tokenized-workspace" | "revoke-tokenized-workspace" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
+/** @typedef {{ workspace_id: string, path: string, document_count: number, excluded_count: number, partial: true, document_ref: string, version_ref: string }} TokenWorkspacePublication */
 /** @typedef {{ sequence: number, text: string, references: OpaqueTokenReference[] }} TokenizedChunk */
 /** @typedef {{ source_ref: string, mailbox_refs: string[] }} TeamEmailSource */
 /** @typedef {{ sources: TeamEmailSource[] }} TeamEmailSourcesResponse */
@@ -35,7 +36,12 @@
 /** @typedef {{ sequence: number, timestamp: string, action: string, tenant: string, principal: string, document_ref: string, email_ref: string, attachment_ref: string | null, capability_ref: string, outcome: string }} TeamAuditEvent */
 /** @typedef {{ events: TeamAuditEvent[] }} TeamAuditResponse */
 
-const TEAM_INGEST_OPERATIONS = Object.freeze(["index_for_rag", "extract_ner", "redact", "pipeline"]);
+const TEAM_INGEST_OPERATIONS = Object.freeze([
+  "index_for_rag",
+  "extract_ner",
+  "redact",
+  "pipeline",
+]);
 // TeamOnPremise has no safe multi-tenant token/reveal contract; only `redact`
 // is allowed. `pseudonymize` is rejected here and by the server.
 const TEAM_PRIVACY_MODES = Object.freeze(["redact"]);
@@ -74,6 +80,29 @@ const invalidTokenizedResponse = () => new Error("Invalid tokenized response");
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+/** @param {unknown} value @returns {TokenWorkspacePublication} */
+function readTokenWorkspacePublication(value) {
+  if (
+    !isRecord(value) ||
+    typeof value.workspace_id !== "string" ||
+    !/^[a-f0-9]{32}$/.test(value.workspace_id) ||
+    typeof value.path !== "string" ||
+    !value.path ||
+    typeof value.document_count !== "number" ||
+    !Number.isSafeInteger(value.document_count) ||
+    value.document_count < 1 ||
+    typeof value.excluded_count !== "number" ||
+    !Number.isSafeInteger(value.excluded_count) ||
+    value.excluded_count < 0 ||
+    value.partial !== true ||
+    !isOpaqueReference(value.document_ref) ||
+    !isOpaqueReference(value.version_ref)
+  ) {
+    throw new Error("Invalid token workspace publication");
+  }
+  return /** @type {TokenWorkspacePublication} */ (value);
 }
 
 const PII_CLASS_ALIASES = Object.freeze({
@@ -135,14 +164,22 @@ export function normalizePiiClass(value) {
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .toLowerCase()
     .replace(/[^a-z0-9]/g, "");
-  return /** @type {Record<string, string>} */ (PII_CLASS_ALIASES)[key] ?? "sensitive";
+  return (
+    /** @type {Record<string, string>} */ (PII_CLASS_ALIASES)[key] ??
+    "sensitive"
+  );
 }
 
 /**
  * @param {{ conversationId: string, contextId: string, prompt: string, context?: PromptContext[] }} input
  * @returns {ProviderRequest}
  */
-export function createTurnRequest({ conversationId, contextId, prompt, context = [] }) {
+export function createTurnRequest({
+  conversationId,
+  contextId,
+  prompt,
+  context = [],
+}) {
   return {
     conversation_id: conversationId,
     context_id: contextId,
@@ -153,7 +190,11 @@ export function createTurnRequest({ conversationId, contextId, prompt, context =
 
 /** @param {unknown} value @returns {value is TokenizedText} */
 function isTokenizedText(value) {
-  if (!isRecord(value) || typeof value.text !== "string" || !Array.isArray(value.references)) {
+  if (
+    !isRecord(value) ||
+    typeof value.text !== "string" ||
+    !Array.isArray(value.references)
+  ) {
     return false;
   }
   return value.references.every(
@@ -194,12 +235,18 @@ function isOpaqueReference(value) {
 
 /** @param {unknown} value @returns {value is LocalDossierEntry["kind"]} */
 function isLocalDossierKind(value) {
-  return typeof value === "string" && ["file", "directory", "link", "special", "unknown"].includes(value);
+  return (
+    typeof value === "string" &&
+    ["file", "directory", "link", "special", "unknown"].includes(value)
+  );
 }
 
 /** @param {unknown} value @returns {value is "discovered" | "excluded" | "failed"} */
 function isLocalDossierStatus(value) {
-  return typeof value === "string" && ["discovered", "excluded", "failed"].includes(value);
+  return (
+    typeof value === "string" &&
+    ["discovered", "excluded", "failed"].includes(value)
+  );
 }
 
 /** @param {unknown} value @returns {value is DocumentProjection} */
@@ -219,7 +266,8 @@ function isDocumentProjection(value) {
     value.editor.type !== "doc" ||
     !isRecord(value.search_projection) ||
     !isRecord(value.provenance) ||
-    (value.review_required !== undefined && typeof value.review_required !== "boolean") ||
+    (value.review_required !== undefined &&
+      typeof value.review_required !== "boolean") ||
     (value.rag_ready !== undefined && typeof value.rag_ready !== "boolean")
   ) {
     return false;
@@ -229,7 +277,8 @@ function isDocumentProjection(value) {
 
 /** @param {unknown} response @returns {DocumentProjection} */
 function readDocumentProjection(response) {
-  if (!isDocumentProjection(response)) throw new Error("Invalid token-only document projection");
+  if (!isDocumentProjection(response))
+    throw new Error("Invalid token-only document projection");
   const projection = /** @type {DocumentProjection} */ (response);
   const editor = JSON.parse(JSON.stringify(projection.editor));
   /** @param {any} node */
@@ -355,7 +404,11 @@ function assertLocalViewerPayload(tokenized, references) {
   if (!isTokenizedText(tokenized) || !Array.isArray(references)) {
     throw invalidTokenizedResponse();
   }
-  const expected = new Set(tokenized.references.map((reference) => `${reference.token}\u0000${reference.class}`));
+  const expected = new Set(
+    tokenized.references.map(
+      (reference) => `${reference.token}\u0000${reference.class}`,
+    ),
+  );
   const supplied = new Set();
   for (const reference of references) {
     if (
@@ -394,7 +447,11 @@ function readLocalPiiStatus(response) {
 
 /** @param {unknown} response */
 function readLocalViewerContent(response) {
-  if (!isRecord(response) || !isTokenizedText(response.tokenized) || !isOpaqueTokenReferences(response.references)) {
+  if (
+    !isRecord(response) ||
+    !isTokenizedText(response.tokenized) ||
+    !isOpaqueTokenReferences(response.references)
+  ) {
     throw invalidTokenizedResponse();
   }
   assertLocalViewerPayload(response.tokenized, response.references);
@@ -403,7 +460,11 @@ function readLocalViewerContent(response) {
 
 /** @param {unknown} response @returns {LocalSearchResult[]} */
 function readLocalSearchResults(response) {
-  if (!isRecord(response) || !Array.isArray(response.results) || response.results.length > 8) {
+  if (
+    !isRecord(response) ||
+    !Array.isArray(response.results) ||
+    response.results.length > 8
+  ) {
     throw new Error("Invalid local search response");
   }
   return response.results.map((result) => {
@@ -457,7 +518,12 @@ function assertTeamOpaqueRef(value, label) {
  * @param {unknown} value @param {string} label
  */
 function assertTeamTokenRef(value, label) {
-  if (typeof value !== "string" || value.length === 0 || value.length > 256 || !/^[A-Za-z0-9:_[\]-]+$/.test(value)) {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 256 ||
+    !/^[A-Za-z0-9:_[\]-]+$/.test(value)
+  ) {
     throw new Error(`Invalid ${label}`);
   }
 }
@@ -470,7 +536,8 @@ function assertTeamContentFree(value, label) {
   }
   if (!isRecord(value)) return;
   for (const [key, child] of Object.entries(value)) {
-    if (FORBIDDEN_TEAM_DTO_KEYS.includes(key)) throw new Error(`Invalid ${label}`);
+    if (FORBIDDEN_TEAM_DTO_KEYS.includes(key))
+      throw new Error(`Invalid ${label}`);
     assertTeamContentFree(child, label);
   }
 }
@@ -486,7 +553,9 @@ function readTeamSources(response) {
         isRecord(source) &&
         typeof source.source_ref === "string" &&
         Array.isArray(source.mailbox_refs) &&
-        source.mailbox_refs.every((ref) => typeof ref === "string" && ref.length > 0),
+        source.mailbox_refs.every(
+          (ref) => typeof ref === "string" && ref.length > 0,
+        ),
     )
   ) {
     throw new Error("Invalid team email sources response");
@@ -497,7 +566,11 @@ function readTeamSources(response) {
 /** @param {unknown} response @returns {TeamAcceptedJob} */
 function readTeamAcceptedJob(response) {
   assertTeamContentFree(response, "team email job response");
-  if (!isRecord(response) || typeof response.job_id !== "string" || response.job_id.length === 0) {
+  if (
+    !isRecord(response) ||
+    typeof response.job_id !== "string" ||
+    response.job_id.length === 0
+  ) {
     throw new Error("Invalid team email job response");
   }
   return /** @type {TeamAcceptedJob} */ (response);
@@ -587,7 +660,10 @@ function readTeamOpen(response) {
     typeof response.projection_kind !== "string" ||
     !Array.isArray(response.headers) ||
     !response.headers.every(
-      (header) => isRecord(header) && typeof header.name === "string" && typeof header.token_only === "string",
+      (header) =>
+        isRecord(header) &&
+        typeof header.name === "string" &&
+        typeof header.token_only === "string",
     ) ||
     !Array.isArray(response.attachment_refs) ||
     !response.attachment_refs.every((ref) => typeof ref === "string")
@@ -633,10 +709,12 @@ export function readTokenizedChunks(response, conversationId, contextId) {
   return response.chunks.map((chunk) => ({
     sequence: chunk.sequence,
     text: chunk.content.text,
-    references: chunk.content.references.map(({ token, class: tokenClass }) => ({
-      token,
-      class: tokenClass,
-    })),
+    references: chunk.content.references.map(
+      ({ token, class: tokenClass }) => ({
+        token,
+        class: tokenClass,
+      }),
+    ),
   }));
 }
 
@@ -644,7 +722,9 @@ export function readTokenizedChunks(response, conversationId, contextId) {
 export function tokenizedTextToDocument(tokenizedText) {
   if (!isTokenizedText(tokenizedText)) throw invalidTokenizedResponse();
 
-  const references = [...tokenizedText.references].sort((left, right) => right.token.length - left.token.length);
+  const references = [...tokenizedText.references].sort(
+    (left, right) => right.token.length - left.token.length,
+  );
   const content = tokenizedText.text.split("\n").map((line) => {
     const nodes = [];
     let cursor = 0;
@@ -663,7 +743,8 @@ export function tokenizedTextToDocument(tokenizedText) {
         break;
       }
       if (!match) throw invalidTokenizedResponse();
-      if (nextIndex > cursor) nodes.push({ type: "text", text: line.slice(cursor, nextIndex) });
+      if (nextIndex > cursor)
+        nodes.push({ type: "text", text: line.slice(cursor, nextIndex) });
       nodes.push({
         type: "text",
         text: match.token,
@@ -701,11 +782,14 @@ export function tokenizedTextToDocument(tokenizedText) {
  *   pickDocument: () => Promise<DocumentProjection>,
  *   pickLocalDossier: () => Promise<LocalDossierInventory>,
  *   ingestDossierEntry: (request: { dossierRef: string, entryRef: string }) => Promise<DocumentProjection>,
+ *   publishTokenizedWorkspace: (request: { documentRef: string, versionRef: string }) => Promise<TokenWorkspacePublication>,
+ *   getTokenizedWorkspace: () => Promise<TokenWorkspacePublication | null>,
+ *   revokeTokenizedWorkspace: (workspaceId: string) => Promise<void>,
  *   installLocalRagModel: () => Promise<{ ready: true, model: "xberg:preset:multilingual" }>,
  *   searchLocalDocuments: (query: string) => Promise<LocalSearchResult[]>,
  *   loadDocument: (request: { documentRef: string, versionRef: string }) => Promise<DocumentProjection>,
  *   listLocalDocuments: () => Promise<Array<{ document_ref: string, version_ref: string, title_token_only: string }>>,
- *   saveDocument: (request: { documentRef: string, versionRef: string, editor: Record<string, unknown>, approve?: boolean }) => Promise<{ document_id: string, version_id: string, parent_version_id: string, idempotent: boolean }>,
+ *   saveDocument: (request: { documentRef: string, versionRef: string, editor: Record<string, unknown>, approve?: boolean }) => Promise<{ document_id: string, version_id: string, parent_version_id: string, idempotent: boolean, workspace_revoked: boolean, workspace_revocation_error: string | null }>,
  *   teamEmailSources: () => Promise<TeamEmailSourcesResponse>,
  *   teamEmailIngest: (request: { sourceRef: string, mailboxRef: string, operation: string, privacyMode?: string, dossierId?: string }) => Promise<TeamAcceptedJob>,
  *   teamEmailJob: (request: { jobId: string }) => Promise<TeamJobStatus>,
@@ -749,6 +833,15 @@ export function createRendererBridge(invoke) {
       },
       ingestDossierEntry: async () => {
         throw new Error("Local dossier ingestion is unavailable");
+      },
+      publishTokenizedWorkspace: async () => {
+        throw new Error("Token workspace publication is unavailable");
+      },
+      getTokenizedWorkspace: async () => {
+        throw new Error("Token workspace state is unavailable");
+      },
+      revokeTokenizedWorkspace: async () => {
+        throw new Error("Token workspace revocation is unavailable");
       },
       installLocalRagModel: async () => {
         throw new Error("Local retrieval model is unavailable");
@@ -800,7 +893,11 @@ export function createRendererBridge(invoke) {
       const command = PROVIDER_COMMANDS[provider];
       if (!command) throw new Error("Unsupported provider");
       const response = await invoke(command, { request });
-      assertTokenizedResponse(response, request.conversation_id, request.context_id);
+      assertTokenizedResponse(
+        response,
+        request.conversation_id,
+        request.context_id,
+      );
       return response;
     },
     async openOriginal(references) {
@@ -873,18 +970,56 @@ export function createRendererBridge(invoke) {
       }
       return readDocumentProjection(response);
     },
+    async publishTokenizedWorkspace({ documentRef, versionRef }) {
+      if (!isOpaqueReference(documentRef) || !isOpaqueReference(versionRef)) {
+        throw new Error("Invalid workspace document reference");
+      }
+      const response = await invoke("publish-tokenized-workspace", {
+        request: { document_ref: documentRef, version_ref: versionRef },
+      });
+      return readTokenWorkspacePublication(response);
+    },
+    async getTokenizedWorkspace() {
+      const response = await invoke("get-tokenized-workspace");
+      return response == null ? null : readTokenWorkspacePublication(response);
+    },
+    async revokeTokenizedWorkspace(workspaceId) {
+      if (
+        typeof workspaceId !== "string" ||
+        !/^[a-f0-9]{32}$/.test(workspaceId)
+      ) {
+        throw new Error("Invalid token workspace reference");
+      }
+      const response = await invoke("revoke-tokenized-workspace", {
+        request: { workspace_id: workspaceId },
+      });
+      if (response !== null && response !== undefined)
+        throw new Error("Invalid token workspace revocation");
+    },
     async installLocalRagModel() {
       const response = await invoke("install-local-rag-model");
-      if (!isRecord(response) || response.ready !== true || response.model !== "xberg:preset:multilingual") {
+      if (
+        !isRecord(response) ||
+        response.ready !== true ||
+        response.model !== "xberg:preset:multilingual"
+      ) {
         throw new Error("Local multilingual retrieval model is unavailable");
       }
-      return /** @type {{ ready: true, model: "xberg:preset:multilingual" }} */ (response);
+      return /** @type {{ ready: true, model: "xberg:preset:multilingual" }} */ (
+        response
+      );
     },
     async searchLocalDocuments(query) {
-      if (typeof query !== "string" || query.trim().length === 0 || [...query].length > 16_000) {
+      if (
+        typeof query !== "string" ||
+        query.trim().length === 0 ||
+        [...query].length > 16_000
+      ) {
         throw new Error("Search query is empty or too long");
       }
-      return readLocalSearchResults(await invoke("search-local-documents", { request: { query } }));
+      return readLocalSearchResults(
+        await invoke("search-local-documents", { request: { query } }),
+      );
     },
     async loadDocument({ documentRef, versionRef }) {
       if (!isOpaqueReference(documentRef) || !isOpaqueReference(versionRef)) {
@@ -922,21 +1057,33 @@ export function createRendererBridge(invoke) {
         !isOpaqueReference(response.document_id) ||
         !isOpaqueReference(response.version_id) ||
         !isOpaqueReference(response.parent_version_id) ||
-        typeof response.idempotent !== "boolean"
+        typeof response.idempotent !== "boolean" ||
+        typeof response.workspace_revoked !== "boolean" ||
+        !(
+          response.workspace_revocation_error === null ||
+          typeof response.workspace_revocation_error === "string"
+        )
       ) {
         throw new Error("Invalid document save response");
       }
-      return /** @type {{ document_id: string, version_id: string, parent_version_id: string, idempotent: boolean }} */ (
+      return /** @type {{ document_id: string, version_id: string, parent_version_id: string, idempotent: boolean, workspace_revoked: boolean, workspace_revocation_error: string | null }} */ (
         /** @type {unknown} */ (response)
       );
     },
     async teamEmailSources() {
       return readTeamSources(await invoke("team-email-sources"));
     },
-    async teamEmailIngest({ sourceRef, mailboxRef, operation, privacyMode, dossierId }) {
+    async teamEmailIngest({
+      sourceRef,
+      mailboxRef,
+      operation,
+      privacyMode,
+      dossierId,
+    }) {
       assertTeamOpaqueRef(sourceRef, "team email source reference");
       assertTeamOpaqueRef(mailboxRef, "team email mailbox reference");
-      if (!TEAM_INGEST_OPERATIONS.includes(operation)) throw new Error("Invalid team email operation");
+      if (!TEAM_INGEST_OPERATIONS.includes(operation))
+        throw new Error("Invalid team email operation");
       // Build the payload from an allowlist, never by forwarding the caller's object.
       /** @type {TeamIngestRequest} */
       const request = {
@@ -945,27 +1092,44 @@ export function createRendererBridge(invoke) {
         operation: { operation },
       };
       if (privacyMode !== undefined) {
-        if (!TEAM_PRIVACY_MODES.includes(privacyMode)) throw new Error("Invalid team privacy mode");
+        if (!TEAM_PRIVACY_MODES.includes(privacyMode))
+          throw new Error("Invalid team privacy mode");
         request.privacy_mode = privacyMode;
       }
       if (dossierId !== undefined) {
         assertTeamOpaqueRef(dossierId, "team email dossier reference");
         request.dossier_id = dossierId;
       }
-      return readTeamAcceptedJob(await invoke("team-email-ingest", { request }));
+      return readTeamAcceptedJob(
+        await invoke("team-email-ingest", { request }),
+      );
     },
     async teamEmailJob({ jobId }) {
       assertTeamOpaqueRef(jobId, "team email job reference");
-      return readTeamJobStatus(await invoke("team-email-job", { request: { job_id: jobId } }));
+      return readTeamJobStatus(
+        await invoke("team-email-job", { request: { job_id: jobId } }),
+      );
     },
     async teamEmailJobResult({ jobId }) {
       assertTeamOpaqueRef(jobId, "team email job reference");
-      return readTeamJobStatus(await invoke("team-email-job-result", { request: { job_id: jobId } }));
+      return readTeamJobStatus(
+        await invoke("team-email-job-result", { request: { job_id: jobId } }),
+      );
     },
-    async teamEmailSearch({ sourceRef, mailboxRef, queryText, topK, dossierId }) {
+    async teamEmailSearch({
+      sourceRef,
+      mailboxRef,
+      queryText,
+      topK,
+      dossierId,
+    }) {
       assertTeamOpaqueRef(sourceRef, "team email source reference");
       assertTeamOpaqueRef(mailboxRef, "team email mailbox reference");
-      if (typeof queryText !== "string" || queryText.trim().length === 0 || [...queryText].length > 16_000) {
+      if (
+        typeof queryText !== "string" ||
+        queryText.trim().length === 0 ||
+        [...queryText].length > 16_000
+      ) {
         throw new Error("Invalid team email search query");
       }
       /** @type {TeamSearchRequest} */
@@ -975,16 +1139,25 @@ export function createRendererBridge(invoke) {
         query_text: queryText,
       };
       if (topK !== undefined) {
-        if (!Number.isInteger(topK) || topK < 1 || topK > 50) throw new Error("Invalid team email search limit");
+        if (!Number.isInteger(topK) || topK < 1 || topK > 50)
+          throw new Error("Invalid team email search limit");
         request.top_k = topK;
       }
       if (dossierId !== undefined) {
         assertTeamOpaqueRef(dossierId, "team email dossier reference");
         request.dossier_id = dossierId;
       }
-      return readTeamSearchResponse(await invoke("team-email-search", { request }));
+      return readTeamSearchResponse(
+        await invoke("team-email-search", { request }),
+      );
     },
-    async teamViewerCapability({ documentRef, emailRef, tokenRef, attachmentRef, purpose }) {
+    async teamViewerCapability({
+      documentRef,
+      emailRef,
+      tokenRef,
+      attachmentRef,
+      purpose,
+    }) {
       assertTeamOpaqueRef(documentRef, "team document reference");
       assertTeamOpaqueRef(emailRef, "team email reference");
       assertTeamTokenRef(tokenRef, "team token reference");
@@ -1002,7 +1175,9 @@ export function createRendererBridge(invoke) {
         assertTeamOpaqueRef(purpose, "team viewer purpose");
         request.purpose = purpose;
       }
-      return readTeamCapability(await invoke("team-viewer-capability", { request }));
+      return readTeamCapability(
+        await invoke("team-viewer-capability", { request }),
+      );
     },
     async teamViewerReveal({ capabilityRef }) {
       assertTeamOpaqueRef(capabilityRef, "team viewer capability");

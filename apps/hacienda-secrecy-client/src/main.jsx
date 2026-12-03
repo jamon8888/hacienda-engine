@@ -88,29 +88,45 @@ function TokenizedChunk({ chunk, label }) {
       },
     },
   });
-  return editor ? <EditorContent editor={editor} /> : <p>Chargement de la réponse tokenisée…</p>;
+  return editor ? (
+    <EditorContent editor={editor} />
+  ) : (
+    <p>Chargement de la réponse tokenisée…</p>
+  );
 }
 
 function TokenizedHistory({ turns, onOpenViewer, openingViewer }) {
   if (!turns.length) {
     return (
       <p className="empty-history">
-        Les réponses tokenisées apparaîtront ici. Le texte saisi n’est pas ajouté à l’historique.
+        Les réponses tokenisées apparaîtront ici. Le texte saisi n’est pas
+        ajouté à l’historique.
       </p>
     );
   }
   return (
-    <ol className="history" aria-label="Historique des réponses tokenisées" aria-live="polite">
+    <ol
+      className="history"
+      aria-label="Historique des réponses tokenisées"
+      aria-live="polite"
+    >
       {turns.map((turn, index) => (
         <li className="history-turn" key={`${turn.sequence}-${index}`}>
           <div className="turn-heading">
-            <span>{turn.provider === "claude" ? "Claude" : "Codex"} · réponse tokenisée</span>
+            <span>
+              {turn.provider === "claude" ? "Claude" : "Codex"} · réponse
+              tokenisée
+            </span>
             <button
               type="button"
               className="viewer-button"
               disabled={
                 openingViewer ||
-                !turn.chunks.some((chunk) => chunk.references.some((reference) => chunk.text.includes(reference.token)))
+                !turn.chunks.some((chunk) =>
+                  chunk.references.some((reference) =>
+                    chunk.text.includes(reference.token),
+                  ),
+                )
               }
               onClick={() => onOpenViewer(turn.chunks)}
             >
@@ -135,14 +151,20 @@ function OriginalViewer() {
     <details className="original-panel">
       <summary>Ouvrir l’original dans le viewer natif</summary>
       <p className="status" role="status">
-        Viewer indisponible dans cette session : le renderer ne reçoit pas de références opaques issues par un viewer
-        autorisé, expirant et audité. Aucun contenu original n’est affiché ici.
+        Viewer indisponible dans cette session : le renderer ne reçoit pas de
+        références opaques issues par un viewer autorisé, expirant et audité.
+        Aucun contenu original n’est affiché ici.
       </p>
     </details>
   );
 }
 
-function ManualPseudonymizationPanel({ category, onCategoryChange, disabled, onPseudonymize }) {
+function ManualPseudonymizationPanel({
+  category,
+  onCategoryChange,
+  disabled,
+  onPseudonymize,
+}) {
   return (
     <section className="manual-panel" aria-labelledby="manual-title">
       <div>
@@ -152,7 +174,11 @@ function ManualPseudonymizationPanel({ category, onCategoryChange, disabled, onP
       <div className="manual-controls">
         <label>
           <span>Catégorie</span>
-          <select value={category} onChange={(event) => onCategoryChange(event.target.value)} disabled={disabled}>
+          <select
+            value={category}
+            onChange={(event) => onCategoryChange(event.target.value)}
+            disabled={disabled}
+          >
             <option value="person">Personne</option>
             <option value="organization">Organisation</option>
             <option value="email">Adresse e-mail</option>
@@ -167,8 +193,9 @@ function ManualPseudonymizationPanel({ category, onCategoryChange, disabled, onP
         </button>
       </div>
       <p className="status" role="status">
-        Sélectionnez le texte du message. La valeur brute passe uniquement par la commande locale; le texte sélectionné
-        est remplacé par le token avant l’envoi.
+        Sélectionnez le texte du message. La valeur brute passe uniquement par
+        la commande locale; le texte sélectionné est remplacé par le token avant
+        l’envoi.
       </p>
     </section>
   );
@@ -182,7 +209,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [embeddingReady, setEmbeddingReady] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
+  const [workspacePublication, setWorkspacePublication] = useState(null);
+  const [workspaceStateReady, setWorkspaceStateReady] = useState(false);
+  const [workspaceRestoreBusy, setWorkspaceRestoreBusy] = useState(true);
   const [status, setStatus] = useState("");
+  const [editorRevision, setEditorRevision] = useState(0);
   const editor = useEditor({
     extensions: [StarterKit.configure({ history: true }), SensitiveMark],
     content: { type: "doc", content: [{ type: "paragraph" }] },
@@ -192,15 +223,21 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         "aria-label": "Document tokenisé éditable",
       },
     },
+    onUpdate() {
+      setEditorRevision((revision) => revision + 1);
+    },
   });
 
   useEffect(() => {
-    if (projection && editor) editor.commands.setContent(projection.editor, false);
-  }, [projection, editor]);
+    editor?.setEditable(!busy);
+  }, [editor, busy]);
 
   useEffect(() => {
-    editor?.setEditable(!busy);
-  }, [busy, editor]);
+    if (projection && editor) {
+      editor.commands.setContent(projection.editor, false);
+      setEditorRevision((revision) => revision + 1);
+    }
+  }, [projection, editor]);
 
   useEffect(() => {
     let cancelled = false;
@@ -211,6 +248,27 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       })
       .catch(() => {
         if (!cancelled) setSavedDocuments([]);
+      });
+    bridge
+      .getTokenizedWorkspace()
+      .then((publication) => {
+        if (!cancelled) {
+          setWorkspacePublication(publication);
+          setWorkspaceStateReady(true);
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          const detail = typeof error === "string" ? error : error?.message;
+          setStatus(
+            detail
+              ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
+              : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setWorkspaceRestoreBusy(false);
       });
     return () => {
       cancelled = true;
@@ -227,10 +285,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   function confirmProjectionReplacement() {
     if (!projection || !editor) return true;
-    const hasUnsavedEdits = JSON.stringify(editor.getJSON()) !== JSON.stringify(projection.editor);
+    const hasUnsavedEdits =
+      JSON.stringify(editor.getJSON()) !== JSON.stringify(projection.editor);
     return (
       !hasUnsavedEdits ||
-      window.confirm("Les modifications non enregistrées de l’éditeur seront perdues si vous continuez. Continuer ?")
+      window.confirm(
+        "Les modifications non enregistrées de l’éditeur seront perdues si vous continuez. Continuer ?",
+      )
     );
   }
 
@@ -291,15 +352,21 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     } catch (error) {
       const reason = typeof error === "string" ? error : error?.message;
       const messages = {
-        "Dossier selection was cancelled": "Sélection annulée ou sélecteur système indisponible.",
-        "Selected dossier cannot be opened": "Impossible d’ouvrir le dossier sélectionné.",
-        "Selected path is not a directory": "La sélection n’est pas un dossier.",
-        "Dossier inventory is unavailable": "L’inventaire local est indisponible.",
+        "Dossier selection was cancelled":
+          "Sélection annulée ou sélecteur système indisponible.",
+        "Selected dossier cannot be opened":
+          "Impossible d’ouvrir le dossier sélectionné.",
+        "Selected path is not a directory":
+          "La sélection n’est pas un dossier.",
+        "Dossier inventory is unavailable":
+          "L’inventaire local est indisponible.",
         "Invalid local dossier inventory": "L’inventaire reçu est invalide.",
-        "Invalid local dossier entry": "Une entrée de l’inventaire est invalide.",
+        "Invalid local dossier entry":
+          "Une entrée de l’inventaire est invalide.",
       };
       setStatus(
-        messages[reason] || "Impossible d’inventorier ce dossier local. Vérifiez l’accès au dossier et réessayez.",
+        messages[reason] ||
+          "Impossible d’inventorier ce dossier local. Vérifiez l’accès au dossier et réessayez.",
       );
     } finally {
       setBusy(false);
@@ -307,7 +374,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function ingestDossierEntry(entry) {
-    if (busy || !inventory?.complete || entry.status !== "discovered" || entry.kind !== "file") return;
+    if (
+      busy ||
+      !inventory?.complete ||
+      entry.status !== "discovered" ||
+      entry.kind !== "file"
+    )
+      return;
     if (!confirmProjectionReplacement()) return;
     setBusy(true);
     setStatus("Traitement Hacienda du fichier…");
@@ -316,7 +389,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         current && {
           ...current,
           entries: current.entries.map((item) =>
-            item.reference === entry.reference ? { ...item, status: "processing", reason: null } : item,
+            item.reference === entry.reference
+              ? { ...item, status: "processing", reason: null }
+              : item,
           ),
         },
     );
@@ -354,7 +429,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           current && {
             ...current,
             entries: current.entries.map((item) =>
-              item.reference === entry.reference ? { ...item, status: "failed", reason: "processing_failed" } : item,
+              item.reference === entry.reference
+                ? { ...item, status: "failed", reason: "processing_failed" }
+                : item,
             ),
           },
       );
@@ -371,7 +448,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       setStatus("Inventaire incomplet : traitement interdit.");
       return;
     }
-    const entries = inventory.entries.filter((entry) => entry.kind === "file" && entry.status === "discovered");
+    const entries = inventory.entries.filter(
+      (entry) => entry.kind === "file" && entry.status === "discovered",
+    );
     if (!entries.length) {
       setStatus("Aucun fichier pris en charge à traiter.");
       return;
@@ -382,13 +461,17 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     let needsReview = 0;
     let failed = 0;
     for (const [index, entry] of entries.entries()) {
-      setStatus(`Pipeline Hacienda locale · ${index + 1}/${entries.length} · ${entry.relative_path}`);
+      setStatus(
+        `Pipeline Hacienda locale · ${index + 1}/${entries.length} · ${entry.relative_path}`,
+      );
       setInventory(
         (current) =>
           current && {
             ...current,
             entries: current.entries.map((item) =>
-              item.reference === entry.reference ? { ...item, status: "processing", reason: null } : item,
+              item.reference === entry.reference
+                ? { ...item, status: "processing", reason: null }
+                : item,
             ),
           },
       );
@@ -423,7 +506,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             current && {
               ...current,
               entries: current.entries.map((item) =>
-                item.reference === entry.reference ? { ...item, status: "failed", reason: "processing_failed" } : item,
+                item.reference === entry.reference
+                  ? { ...item, status: "failed", reason: "processing_failed" }
+                  : item,
               ),
             },
         );
@@ -434,6 +519,62 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     );
     await refreshSavedDocuments();
     setBusy(false);
+  }
+
+  async function publishTokenizedWorkspace() {
+    if (
+      busy ||
+      !projection ||
+      projection.review_required ||
+      !savedProjectionIsCurrent
+    )
+      return;
+    setBusy(true);
+    setStatus("Création d’une copie tokenisée partielle…");
+    try {
+      const publication = await bridge.publishTokenizedWorkspace({
+        documentRef: projection.document_id,
+        versionRef: projection.version_id,
+      });
+      setWorkspacePublication(publication);
+      setStatus(
+        `Copie partielle publiée : ${publication.document_count} document(s), ${publication.excluded_count} exclu(s).`,
+      );
+    } catch {
+      try {
+        const publication = await bridge.getTokenizedWorkspace();
+        setWorkspacePublication(publication);
+        setWorkspaceStateReady(true);
+        setStatus(
+          publication
+            ? "Copie active restaurée après le refus de publication; révocation disponible."
+            : "Publication refusée : aucun document approuvé disponible ou coffre local indisponible.",
+        );
+      } catch {
+        setWorkspaceStateReady(false);
+        setStatus(
+          "Publication refusée et état de la copie impossible à restaurer; actualisez avant de réessayer.",
+        );
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revokePublishedWorkspace() {
+    if (busy || !workspacePublication) return;
+    setBusy(true);
+    try {
+      await bridge.revokeTokenizedWorkspace(workspacePublication.workspace_id);
+      setWorkspacePublication(null);
+      setStatus("Copie tokenisée révoquée.");
+    } catch {
+      setStatus(
+        "Révocation impossible. Supprimez le dossier indiqué manuellement.",
+      );
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function installEmbeddingModel() {
@@ -457,15 +598,25 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function save() {
-    if (!projection || !editor || busy) return;
+    if (!workspaceStateReady || !projection || !editor || busy) return;
     setBusy(true);
     setStatus("");
+    let saved;
     try {
-      const saved = await bridge.saveDocument({
+      saved = await bridge.saveDocument({
         documentRef: projection.document_id,
         versionRef: projection.version_id,
         editor: editor.getJSON(),
       });
+    } catch {
+      setStatus(
+        "Enregistrement non confirmé. Rechargez le document avant de réessayer.",
+      );
+      setBusy(false);
+      return;
+    }
+    if (saved.workspace_revoked) setWorkspacePublication(null);
+    try {
       const next = await bridge.loadDocument({
         documentRef: saved.document_id,
         versionRef: saved.version_id,
@@ -473,9 +624,19 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       setProjection(next);
       setEmbeddingReady(next.rag_ready);
       await refreshSavedDocuments();
-      setStatus(saved.idempotent ? "Version déjà enregistrée." : "Nouvelle version tokenisée enregistrée.");
+      setStatus(
+        saved.workspace_revocation_error
+          ? "Nouvelle version enregistrée, mais l’ancienne copie reste publiée. Révoquez-la ou supprimez-la manuellement."
+          : saved.idempotent
+            ? "Version déjà enregistrée."
+            : "Nouvelle version tokenisée enregistrée.",
+      );
     } catch {
-      setStatus("Échec fermé : la version n’a pas été enregistrée.");
+      setStatus(
+        saved.workspace_revocation_error
+          ? "Version enregistrée, mais sa projection n’a pas pu être rechargée et l’ancienne copie reste publiée. Révoquez-la ou supprimez-la manuellement."
+          : "Version enregistrée, mais sa projection n’a pas pu être rechargée.",
+      );
     } finally {
       setBusy(false);
     }
@@ -483,7 +644,12 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function approveCurrentDocument() {
     if (!projection?.review_required || !editor || busy) return;
-    if (!window.confirm("Confirmer l’approbation humaine de cette version tokenisée ?")) return;
+    if (
+      !window.confirm(
+        "Confirmer l’approbation humaine de cette version tokenisée ?",
+      )
+    )
+      return;
     setBusy(true);
     setStatus("");
     try {
@@ -500,7 +666,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       setProjection(next);
       setEmbeddingReady(next.rag_ready);
       await refreshSavedDocuments();
-      setStatus("Version tokenisée approuvée et enregistrée dans le coffre local.");
+      setStatus(
+        "Version tokenisée approuvée et enregistrée dans le coffre local.",
+      );
     } catch {
       setStatus("Échec fermé : l’approbation n’a pas été enregistrée.");
     } finally {
@@ -512,16 +680,22 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     event.preventDefault();
     if (busy || !embeddingReady || !searchQuery.trim()) return;
     setBusy(true);
-    setStatus("Recherche hybride locale. La requête est redacted avant embedding et recherche lexicale.");
+    setStatus(
+      "Recherche hybride locale. La requête est redacted avant embedding et recherche lexicale.",
+    );
     try {
       const results = await bridge.searchLocalDocuments(searchQuery);
       setSearchResults(results);
       setStatus(
-        results.length ? `${results.length} extrait(s) tokenisé(s) trouvé(s).` : "Aucun extrait pertinent trouvé.",
+        results.length
+          ? `${results.length} extrait(s) tokenisé(s) trouvé(s).`
+          : "Aucun extrait pertinent trouvé.",
       );
     } catch {
       setSearchResults([]);
-      setStatus("Recherche locale indisponible ou redaction incomplète. Aucun extrait n’a été transmis.");
+      setStatus(
+        "Recherche locale indisponible ou redaction incomplète. Aucun extrait n’a été transmis.",
+      );
     } finally {
       setBusy(false);
     }
@@ -543,51 +717,123 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     }
   }
 
+  const savedProjectionIsCurrent = useMemo(() => {
+    if (!projection || !editor) return false;
+    try {
+      return editor.state.doc.eq(editor.schema.nodeFromJSON(projection.editor));
+    } catch {
+      return false;
+    }
+  }, [projection, editor, editorRevision]);
+
   return (
-    <section className="document-workspace" aria-label="Dossier LocalFull tokenisé">
+    <section
+      className="document-workspace"
+      aria-label="Dossier LocalFull tokenisé"
+    >
       <div className="section-title">
         <div>
           <p className="eyebrow">LOCAL FULL · LANCEDB EMBEDDED</p>
           <h2>Document tokenisé</h2>
         </div>
         <div className="document-actions">
-          <button type="button" onClick={() => void installEmbeddingModel()} disabled={busy}>
+          <button
+            type="button"
+            onClick={() => void installEmbeddingModel()}
+            disabled={busy}
+          >
             {busy && !embeddingReady
               ? "Chargement du modèle…"
               : embeddingReady
                 ? "Modèle RAG prêt"
                 : "Installer / activer le modèle RAG"}
           </button>
-          <button type="button" onClick={() => void pickDossier()} disabled={busy}>
+          <button
+            type="button"
+            onClick={() => void pickDossier()}
+            disabled={busy}
+          >
             Choisir un dossier
           </button>
           <button type="button" onClick={() => void pick()} disabled={busy}>
             {busy ? "Traitement…" : "Choisir un fichier"}
           </button>
           {projection?.review_required && (
-            <button type="button" onClick={() => void approveCurrentDocument()} disabled={busy || !editor}>
+            <button
+              type="button"
+              onClick={() => void approveCurrentDocument()}
+              disabled={busy || !editor}
+            >
               Approuver la version
             </button>
           )}
           <button
             type="button"
             onClick={() => void save()}
-            disabled={busy || !projection || projection.review_required || !editor}
+            disabled={
+              busy ||
+              !workspaceStateReady ||
+              !projection ||
+              projection.review_required ||
+              !editor
+            }
           >
             Enregistrer une version
           </button>
-          <button type="button" onClick={() => void openOriginal()} disabled={busy || !projection}>
+          <button
+            type="button"
+            onClick={() => void openOriginal()}
+            disabled={busy || !projection}
+          >
             Viewer natif
+          </button>
+          <button
+            type="button"
+            onClick={() => void publishTokenizedWorkspace()}
+            disabled={
+              busy ||
+              !workspaceStateReady ||
+              !!workspacePublication ||
+              !savedProjectionIsCurrent ||
+              projection?.review_required
+            }
+          >
+            Publier cette sélection (partielle)
           </button>
         </div>
       </div>
+      {workspacePublication && (
+        <aside className="status" aria-live="polite">
+          <strong>Copie tokenisée partielle</strong>
+          <p>
+            Copie de la version enregistrée à sélectionner manuellement dans
+            Claude Code ou Codex. Cette copie n’isole pas le processus client et
+            ne prouve pas le contrôle de son trafic réseau.
+          </p>
+          <code>{workspacePublication.path}</code>
+          <button
+            type="button"
+            onClick={() => void revokePublishedWorkspace()}
+            disabled={busy}
+          >
+            Révoquer cette copie
+          </button>
+        </aside>
+      )}
       {savedDocuments.length > 0 && (
-        <nav className="saved-local-documents" aria-label="Documents du coffre local">
+        <nav
+          className="saved-local-documents"
+          aria-label="Documents du coffre local"
+        >
           <strong>Documents enregistrés</strong>
           <ul>
             {savedDocuments.map((document) => (
               <li key={document.document_ref}>
-                <button type="button" onClick={() => void loadSavedDocument(document)} disabled={busy}>
+                <button
+                  type="button"
+                  onClick={() => void loadSavedDocument(document)}
+                  disabled={busy}
+                >
                   {document.title_token_only || "Document sans titre"}
                 </button>
               </li>
@@ -596,18 +842,37 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         </nav>
       )}
       {inventory && (
-        <div className="local-dossier-inventory" aria-label="Inventaire du dossier local">
+        <div
+          className="local-dossier-inventory"
+          aria-label="Inventaire du dossier local"
+        >
           <div className="dossier-summary">
-            <strong>{inventory.complete ? "Scan du dossier terminé" : "Scan du dossier incomplet"}</strong>
+            <strong>
+              {inventory.complete
+                ? "Scan du dossier terminé"
+                : "Scan du dossier incomplet"}
+            </strong>
             <span>
-              {inventory.entries.length} entrée(s) · le scan est distinct du traitement. Les fichiers sont ensuite
-              traités séquentiellement.
+              {inventory.entries.length} entrée(s) · le scan est distinct du
+              traitement. Les fichiers sont ensuite traités séquentiellement.
             </span>
             {inventory.complete &&
-              inventory.entries.some((entry) => entry.kind === "file" && entry.status === "discovered") && (
-                <button type="button" onClick={() => void ingestWholeDossier()} disabled={busy}>
+              inventory.entries.some(
+                (entry) =>
+                  entry.kind === "file" && entry.status === "discovered",
+              ) && (
+                <button
+                  type="button"
+                  onClick={() => void ingestWholeDossier()}
+                  disabled={busy}
+                >
                   Traiter tout le dossier (
-                  {inventory.entries.filter((entry) => entry.kind === "file" && entry.status === "discovered").length}{" "}
+                  {
+                    inventory.entries.filter(
+                      (entry) =>
+                        entry.kind === "file" && entry.status === "discovered",
+                    ).length
+                  }{" "}
                   fichiers)
                 </button>
               )}
@@ -624,7 +889,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                     failed: "Échec",
                   }[entry.status] || entry.status}
                 </span>
-                <span className="dossier-entry-path">{entry.relative_path}</span>
+                <span className="dossier-entry-path">
+                  {entry.relative_path}
+                </span>
                 {entry.reason && (
                   <small>
                     {entry.reason === "processing_failed"
@@ -632,17 +899,24 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                       : entry.reason}
                   </small>
                 )}
-                {inventory.complete && entry.kind === "file" && entry.status === "discovered" && (
-                  <button type="button" onClick={() => void ingestDossierEntry(entry)} disabled={busy}>
-                    Traiter
-                  </button>
-                )}
+                {inventory.complete &&
+                  entry.kind === "file" &&
+                  entry.status === "discovered" && (
+                    <button
+                      type="button"
+                      onClick={() => void ingestDossierEntry(entry)}
+                      disabled={busy}
+                    >
+                      Traiter
+                    </button>
+                  )}
               </li>
             ))}
           </ul>
           {!embeddingReady && (
             <p className="status">
-              Le modèle RAG est facultatif pour le traitement. Le modèle GLiNER2 doit déjà être installé.
+              Le modèle RAG est facultatif pour le traitement. Le modèle GLiNER2
+              doit déjà être installé.
             </p>
           )}
         </div>
@@ -650,15 +924,21 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       {projection && (
         <>
           <p className="document-meta">
-            {projection.source.mime_type} · version opaque {projection.version_id}
+            {projection.source.mime_type} · version opaque{" "}
+            {projection.version_id}
           </p>
           <div className="document-editor-frame">
             <EditorContent editor={editor} />
           </div>
         </>
       )}
-      <form className="local-search" onSubmit={(event) => void searchDocuments(event)}>
-        <label htmlFor="local-search-query">Rechercher dans les documents tokenisés</label>
+      <form
+        className="local-search"
+        onSubmit={(event) => void searchDocuments(event)}
+      >
+        <label htmlFor="local-search-query">
+          Rechercher dans les documents tokenisés
+        </label>
         <div className="document-actions">
           <input
             id="local-search-query"
@@ -668,17 +948,23 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             placeholder="Question ou mots-clés, y compris des PII"
             disabled={busy || !embeddingReady}
           />
-          <button type="submit" disabled={busy || !embeddingReady || !searchQuery.trim()}>
+          <button
+            type="submit"
+            disabled={busy || !embeddingReady || !searchQuery.trim()}
+          >
             Rechercher localement
           </button>
         </div>
         <p className="status">
-          La requête peut contenir des informations sensibles : elle est traitée par le détecteur local avant l’index
-          lexical et vectoriel.
+          La requête peut contenir des informations sensibles : elle est traitée
+          par le détecteur local avant l’index lexical et vectoriel.
         </p>
       </form>
       {searchResults.length > 0 && (
-        <ol className="local-search-results" aria-label="Résultats de recherche locale">
+        <ol
+          className="local-search-results"
+          aria-label="Résultats de recherche locale"
+        >
           {searchResults.map((result, index) => (
             <li key={`${result.ordinal}-${index}`}>
               <strong>{result.title_token_only}</strong>
@@ -686,7 +972,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
               <small>
                 Extrait {result.ordinal + 1} · score {result.score.toFixed(3)}
               </small>
-              <button type="button" disabled={busy} onClick={() => onAddSearchContext(result)}>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onAddSearchContext(result)}
+              >
                 Ajouter au contexte de Claude / Codex
               </button>
             </li>
@@ -698,10 +988,39 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           {status}
         </p>
       )}
+      {!workspaceStateReady && (
+        <button
+          type="button"
+          disabled={busy || workspaceRestoreBusy}
+          onClick={() => {
+            setWorkspaceRestoreBusy(true);
+            void bridge
+              .getTokenizedWorkspace()
+              .then((publication) => {
+                setWorkspacePublication(publication);
+                setWorkspaceStateReady(true);
+                setStatus("");
+              })
+              .catch((error) => {
+                const detail =
+                  typeof error === "string" ? error : error?.message;
+                setStatus(
+                  detail
+                    ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
+                    : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
+                );
+              })
+              .finally(() => setWorkspaceRestoreBusy(false));
+          }}
+        >
+          Réessayer la restauration de la copie
+        </button>
+      )}
       {!projection && (
         <p className="empty-history">
-          Choisissez un document ou un dossier : Hacienda lance l’extraction, l’OCR requis, la détection NER et la
-          pseudonymisation localement; l’indexation RAG est facultative.
+          Choisissez un document ou un dossier : Hacienda lance l’extraction,
+          l’OCR requis, la détection NER et la pseudonymisation localement;
+          l’indexation RAG est facultative.
         </p>
       )}
     </section>
@@ -724,7 +1043,9 @@ function LocalViewer() {
   const [payload, setPayload] = useState(null);
   const [revealed, setRevealed] = useState({});
   const [loadingToken, setLoadingToken] = useState("");
-  const [status, setStatus] = useState("Chargement du viewer local token-only…");
+  const [status, setStatus] = useState(
+    "Chargement du viewer local token-only…",
+  );
 
   useEffect(() => {
     let active = true;
@@ -747,7 +1068,9 @@ function LocalViewer() {
         if (!active) return;
         sessionActive.current = false;
         setRevealed({});
-        setStatus("Session viewer indisponible ou expirée. Fermeture sécurisée.");
+        setStatus(
+          "Session viewer indisponible ou expirée. Fermeture sécurisée.",
+        );
         window.setTimeout(() => void closeViewerWindow(), 700);
       });
 
@@ -770,7 +1093,9 @@ function LocalViewer() {
       if (!sessionActive.current) return;
       sessionActive.current = false;
       setRevealed({});
-      setStatus("Session viewer expirée ou token indisponible. Fermeture sécurisée.");
+      setStatus(
+        "Session viewer expirée ou token indisponible. Fermeture sécurisée.",
+      );
       await closeViewerWindow();
     } finally {
       if (sessionActive.current) setLoadingToken("");
@@ -805,25 +1130,43 @@ function LocalViewer() {
         </p>
       )}
       {payload && (
-        <section className="workspace" aria-label="Contenu tokenisé dans le viewer local">
+        <section
+          className="workspace"
+          aria-label="Contenu tokenisé dans le viewer local"
+        >
           <h2>Contenu tokenisé</h2>
-          <TokenizedChunk chunk={payload.tokenized} label="Document tokenisé du viewer local" />
+          <TokenizedChunk
+            chunk={payload.tokenized}
+            label="Document tokenisé du viewer local"
+          />
           <div className="viewer-references">
             <h3>Tokens révélables un par un</h3>
             {payload.references.map((reference) => (
-              <div className="viewer-reference" key={`${reference.token}-${reference.class}`}>
-                <span className={`pii-token pii-${normalizePiiClass(reference.class)}`}>
+              <div
+                className="viewer-reference"
+                key={`${reference.token}-${reference.class}`}
+              >
+                <span
+                  className={`pii-token pii-${normalizePiiClass(reference.class)}`}
+                >
                   <span className="token-value">{reference.token}</span>
                   <span className="token-class-label">
-                    {CLASS_LABELS[normalizePiiClass(reference.class)] ?? CLASS_LABELS.sensitive}
+                    {CLASS_LABELS[normalizePiiClass(reference.class)] ??
+                      CLASS_LABELS.sensitive}
                   </span>
                 </span>
                 <button
                   type="button"
-                  disabled={Boolean(loadingToken) || Boolean(revealed[reference.token])}
+                  disabled={
+                    Boolean(loadingToken) || Boolean(revealed[reference.token])
+                  }
                   onClick={() => void reveal(reference.token)}
                 >
-                  {loadingToken === reference.token ? "Révélation…" : revealed[reference.token] ? "Révélé" : "Révéler"}
+                  {loadingToken === reference.token
+                    ? "Révélation…"
+                    : revealed[reference.token]
+                      ? "Révélé"
+                      : "Révéler"}
                 </button>
                 {revealed[reference.token] && (
                   <p className="revealed-value" role="status">
@@ -834,8 +1177,8 @@ function LocalViewer() {
             ))}
           </div>
           <p className="viewer-disclosure">
-            Chaque clic demande un reveal local audité à usage unique. Cette fenêtre ne transmet jamais le plaintext au
-            fournisseur.
+            Chaque clic demande un reveal local audité à usage unique. Cette
+            fenêtre ne transmet jamais le plaintext au fournisseur.
           </p>
         </section>
       )}
@@ -890,7 +1233,10 @@ function App() {
     },
     onSelectionUpdate({ editor: currentEditor }) {
       const { from, to, empty } = currentEditor.state.selection;
-      setHasSelection(!empty && currentEditor.state.doc.textBetween(from, to, "\n").trim().length > 0);
+      setHasSelection(
+        !empty &&
+          currentEditor.state.doc.textBetween(from, to, "\n").trim().length > 0,
+      );
     },
   });
   const providerReady = canSendToProvider(piiStatus);
@@ -947,10 +1293,15 @@ function App() {
           ],
         },
       );
-      if (!inserted || !reference) throw new Error("Local pseudonymization did not produce an insertable token");
+      if (!inserted || !reference)
+        throw new Error(
+          "Local pseudonymization did not produce an insertable token",
+        );
       setHasSelection(false);
     } catch {
-      setError("Pseudonymisation locale indisponible. La sélection n’a pas été ajoutée à l’historique.");
+      setError(
+        "Pseudonymisation locale indisponible. La sélection n’a pas été ajoutée à l’historique.",
+      );
     } finally {
       setBusy(false);
     }
@@ -965,7 +1316,9 @@ function App() {
     try {
       await bridge.openLocalViewer(payload.tokenized, payload.references);
     } catch {
-      setError("Le viewer local autorisé n’a pas pu être ouvert. Aucun contenu original n’a été affiché ici.");
+      setError(
+        "Le viewer local autorisé n’a pas pu être ouvert. Aucun contenu original n’a été affiché ici.",
+      );
     } finally {
       setOpeningViewer(false);
     }
@@ -975,7 +1328,9 @@ function App() {
     event.preventDefault();
     if (!editor || busy) return;
     if (!providerReady) {
-      setError("Envoi désactivé : le runtime ne confirme pas un détecteur local complet.");
+      setError(
+        "Envoi désactivé : le runtime ne confirme pas un détecteur local complet.",
+      );
       return;
     }
     const prompt = editor.getText({ blockSeparator: "\n" }).trim();
@@ -991,9 +1346,11 @@ function App() {
         context: [...conversationContext, ...retrievedContext],
       });
       const response = await bridge.stream(provider, request);
-      const chunks = readTokenizedChunks(response, ids.conversationId, ids.contextId).sort(
-        (left, right) => left.sequence - right.sequence,
-      );
+      const chunks = readTokenizedChunks(
+        response,
+        ids.conversationId,
+        ids.contextId,
+      ).sort((left, right) => left.sequence - right.sequence);
       const turnNumber = conversationContext.length / 2 + 1;
       setConversationContext((current) => [
         ...current,
@@ -1003,7 +1360,10 @@ function App() {
           content: chunks.map((chunk) => chunk.text).join("\n"),
         },
       ]);
-      setTurns((current) => [...current, { provider, chunks, sequence: current.length }]);
+      setTurns((current) => [
+        ...current,
+        { provider, chunks, sequence: current.length },
+      ]);
     } catch {
       setError(
         "Échec fermé : le fournisseur ou le filtre local est indisponible. Aucun texte de réponse n’a été ajouté à l’historique.",
@@ -1034,7 +1394,9 @@ function App() {
           bridge={bridge}
           onAddSearchContext={(result) =>
             setRetrievedContext((current) => [
-              ...current.filter((item) => item.content !== result.content_token_only),
+              ...current.filter(
+                (item) => item.content !== result.content_token_only,
+              ),
               {
                 label: result.title_token_only,
                 content: result.content_token_only,
@@ -1049,14 +1411,22 @@ function App() {
           </div>
           <label className="provider-picker">
             <span>Fournisseur</span>
-            <select value={provider} onChange={(event) => setProvider(event.target.value)} disabled={busy}>
+            <select
+              value={provider}
+              onChange={(event) => setProvider(event.target.value)}
+              disabled={busy}
+            >
               <option value="claude">Claude Desktop</option>
               <option value="codex">Codex</option>
             </select>
           </label>
         </div>
 
-        <p className={`detector-status ${providerReady ? "ready" : "blocked"}`} role="status" aria-live="polite">
+        <p
+          className={`detector-status ${providerReady ? "ready" : "blocked"}`}
+          role="status"
+          aria-live="polite"
+        >
           Détecteur local :{" "}
           {piiStatus?.detector === "local_model"
             ? "modèle local prêt"
@@ -1066,7 +1436,11 @@ function App() {
           {providerReady ? " · envoi autorisé" : " · envoi bloqué"}
         </p>
 
-        <TokenizedHistory turns={turns} onOpenViewer={openLocalViewer} openingViewer={openingViewer} />
+        <TokenizedHistory
+          turns={turns}
+          onOpenViewer={openLocalViewer}
+          openingViewer={openingViewer}
+        />
 
         <form className="composer" onSubmit={submit}>
           <label className="composer-label" htmlFor="message-composer">
@@ -1082,8 +1456,14 @@ function App() {
             onPseudonymize={() => void pseudonymizeSelection()}
           />
           <div className="composer-footer">
-            <p>Le message est envoyé au bridge Tauri pour traitement local avant transport.</p>
-            <button type="submit" disabled={!editor || busy || !hasContent || !providerReady}>
+            <p>
+              Le message est envoyé au bridge Tauri pour traitement local avant
+              transport.
+            </p>
+            <button
+              type="submit"
+              disabled={!editor || busy || !hasContent || !providerReady}
+            >
               {busy ? "Traitement local…" : "Envoyer"}
             </button>
           </div>
@@ -1097,12 +1477,14 @@ function App() {
         <OriginalViewer />
       </section>
       <footer className="footer-note">
-        Les conversations et les messages ne sont pas enregistrés sur cet appareil.
+        Les conversations et les messages ne sont pas enregistrés sur cet
+        appareil.
       </footer>
     </main>
   );
 }
 
 const root = createRoot(document.getElementById("app"));
-const isLocalViewer = new URLSearchParams(window.location.search).get("viewer") === "local";
+const isLocalViewer =
+  new URLSearchParams(window.location.search).get("viewer") === "local";
 root.render(isLocalViewer ? <LocalViewer /> : <App />);
