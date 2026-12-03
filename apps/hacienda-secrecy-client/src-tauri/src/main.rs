@@ -185,7 +185,6 @@ const LOCAL_KEY_INIT_LOCK_FILE: &str = "local-key-initialization.lock";
 /// blocking the launch forever.
 const KEY_INIT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY_INIT_LOCK_POLL: Duration = Duration::from_millis(20);
-const LOCAL_DOSSIER_INGESTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const NER_MODEL_DIR_ENV: &str = "HACIENDA_NER_MODEL_DIR";
 const NER_MODEL_APP_DATA_RELATIVE_DIR: &str = "models/gliner2-pii";
 const PINNED_NER_MODEL_ID: &str = "fastino/gliner2-privacy-filter-PII-multi";
@@ -211,6 +210,16 @@ const ONNXRUNTIME_LIBRARY_FILE: &str = "libonnxruntime.so";
 #[cfg(target_os = "windows")]
 const ONNXRUNTIME_LIBRARY_FILE: &str = "onnxruntime.dll";
 const LOCAL_EMBEDDING_COLLECTION: &str = "documents-multilingual-v1";
+const DOSSIER_SOURCE_CHANGED_ERROR: &str =
+    "Dossier source changed while it was processed; scan the folder again before retrying";
+
+fn commit_if_source_unchanged<T>(
+    validate: impl FnOnce() -> Result<(), String>,
+    commit: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    validate()?;
+    commit()
+}
 
 // The asset allowlist now lives in `model-assets/registry.json`, shared with
 // Studio's `model-digests.ts` and `hacienda-core`'s native loader through
@@ -1503,13 +1512,15 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_document(&path).await?;
-        self.ingest_bytes(filename, expected_mime, bytes).await
+        self.ingest_bytes(filename, expected_mime, bytes, || Ok(()))
+            .await
     }
 
     async fn ingest_open_file(
         &mut self,
         filename: String,
         file: std::fs::File,
+        validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         if !is_supported_document(std::ffi::OsStr::new(&filename)) {
             return Err("Selected document format is outside the local v1 allowlist".to_owned());
@@ -1517,7 +1528,8 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_file(file).await?;
-        self.ingest_bytes(filename, expected_mime, bytes).await
+        self.ingest_bytes(filename, expected_mime, bytes, validate_before_commit)
+            .await
     }
 
     async fn ingest_bytes(
@@ -1525,6 +1537,7 @@ impl LocalFullDocumentService {
         filename: String,
         expected_mime: String,
         bytes: Vec<u8>,
+        validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         let detected_mime = xberg::detect_mime_type_from_bytes(&bytes)
             .map_err(|_| "Selected document format could not be identified".to_owned())?;
@@ -1569,24 +1582,29 @@ impl LocalFullDocumentService {
             let ingest_version_ref = version_ref.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 let mut guard = guard;
-                guard.ingest_document(crate::vault_integration::VaultIngest {
-                    document_bytes: &ingest_bytes,
-                    projection: &ingest_projection,
-                    document_ref: &ingest_document_ref,
-                    version_ref: &ingest_version_ref,
-                    parent_version: None,
-                    expected_active_version: None,
-                    review_required,
-                    index_collection: LOCAL_EMBEDDING_COLLECTION,
+                commit_if_source_unchanged(validate_before_commit, || {
+                    guard
+                        .ingest_document(crate::vault_integration::VaultIngest {
+                            document_bytes: &ingest_bytes,
+                            projection: &ingest_projection,
+                            document_ref: &ingest_document_ref,
+                            version_ref: &ingest_version_ref,
+                            parent_version: None,
+                            expected_active_version: None,
+                            review_required,
+                            index_collection: LOCAL_EMBEDDING_COLLECTION,
+                        })
+                        .map_err(|error| format!("Vault ingest failed: {error}"))
                 })
             })
             .await
-            .map_err(|_| "Local vault ingest worker failed".to_owned())?
-            .map_err(|error| format!("Vault ingest failed: {error}"))?;
+            .map_err(|_| "Local vault ingest worker failed".to_owned())??;
 
             // Verify the commit
             assert_eq!(outcome.document_ref, document_ref);
             assert_eq!(outcome.version_ref, version_ref);
+        } else {
+            validate_before_commit()?;
         }
 
         if self.embedding_ready && !review_required {
@@ -3881,39 +3899,6 @@ async fn persist_local_dossier_snapshot(
         })?
 }
 
-#[derive(Debug)]
-enum DossierIngestFailure {
-    Processing(String),
-    TimedOut,
-}
-
-async fn await_dossier_ingestion<T>(
-    timeout: Duration,
-    ingestion: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, DossierIngestFailure> {
-    match tokio::time::timeout(timeout, ingestion).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(DossierIngestFailure::Processing(error)),
-        Err(_) => Err(DossierIngestFailure::TimedOut),
-    }
-}
-
-#[cfg(test)]
-mod dossier_ingestion_timeout_tests {
-    use super::{await_dossier_ingestion, DossierIngestFailure};
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn stalled_ingestion_returns_an_uncertain_timeout() {
-        let result = await_dossier_ingestion(
-            Duration::from_millis(1),
-            std::future::pending::<Result<(), String>>(),
-        )
-        .await;
-        assert!(matches!(result, Err(DossierIngestFailure::TimedOut)));
-    }
-}
-
 #[tauri::command(rename = "ingest-dossier-entry")]
 async fn ingest_dossier_entry(
     window: WebviewWindow,
@@ -3945,27 +3930,27 @@ async fn ingest_dossier_entry(
         tracing::error!(%error, "Could not persist dossier processing state");
         return Err(error);
     }
-    let result = await_dossier_ingestion(LOCAL_DOSSIER_INGESTION_TIMEOUT, async {
+    let result = async {
         let mut service_guard = state.service().await?;
         let service = service_guard
             .as_mut()
             .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
-        service.ingest_open_file(filename, file).await
-    })
+        let source_state = (*dossiers).clone();
+        let dossier_ref = request.dossier_ref.clone();
+        let entry_ref = request.entry_ref.clone();
+        service
+            .ingest_open_file(filename, file, move || {
+                if source_state.entry_unchanged(&dossier_ref, &entry_ref)? {
+                    Ok(())
+                } else {
+                    Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned())
+                }
+            })
+            .await
+    }
     .await;
     match result {
         Ok((projection, binding)) => {
-            let unchanged = dossiers.entry_unchanged(&request.dossier_ref, &request.entry_ref)?;
-            if !unchanged {
-                dossiers.update_status(
-                    &request.dossier_ref,
-                    &request.entry_ref,
-                    "failed",
-                    Some("source_changed"),
-                )?;
-                persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await?;
-                return Err("Dossier source changed while it was processed; scan the folder again before retrying".to_owned());
-            }
             dossiers.update_status(
                 &request.dossier_ref,
                 &request.entry_ref,
@@ -3991,14 +3976,11 @@ async fn ingest_dossier_entry(
             originals.register_original(binding);
             Ok(projection)
         }
-        Err(failure) => {
-            let (reason, error, timed_out) = match failure {
-                DossierIngestFailure::Processing(error) => ("processing_failed", error, false),
-                DossierIngestFailure::TimedOut => (
-                    "ingestion_timeout",
-                    "Dossier ingestion timed out after 30 minutes; its outcome is uncertain. Check saved documents before retrying".to_owned(),
-                    true,
-                ),
+        Err(error) => {
+            let reason = if error == DOSSIER_SOURCE_CHANGED_ERROR {
+                "source_changed"
+            } else {
+                "processing_failed"
             };
             dossiers.update_status(
                 &request.dossier_ref,
@@ -4006,10 +3988,7 @@ async fn ingest_dossier_entry(
                 "failed",
                 Some(reason),
             )?;
-            if timed_out {
-                // A detached vault commit may still finish; startup maps the durable processing state to uncertain.
-                tracing::warn!(%error, "Dossier ingestion timed out; recovery will keep the entry non-retryable");
-            } else if let Err(persist_error) =
+            if let Err(persist_error) =
                 persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
             {
                 tracing::error!(%error, %persist_error, "Ingestion failed and failure state could not be saved");
@@ -4566,6 +4545,21 @@ mod tests {
     use xberg::text::ner::NerBackend;
     use xberg::types::entity::{Entity, EntityCategory};
     use xberg::Result as XbergResult;
+
+    #[test]
+    fn changed_dossier_source_prevents_vault_commit() {
+        let committed = std::cell::Cell::new(false);
+        let result = commit_if_source_unchanged(
+            || Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned()),
+            || {
+                committed.set(true);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned()));
+        assert!(!committed.get());
+    }
 
     struct InjectedNerBackend;
 

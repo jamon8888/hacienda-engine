@@ -10,6 +10,7 @@ test("cancellation stops before starting the next file", async () => {
     { reference: "done", kind: "file", status: "ready" },
     { reference: "active", kind: "file", status: "failed", reason: "processing_failed" },
     { reference: "untouched", kind: "file", status: "discovered" },
+    { reference: "uncertain", kind: "file", status: "failed", reason: "outcome_uncertain" },
     { reference: "directory", kind: "directory", status: "discovered" },
   ];
   const batch = getDossierBatchEntries(inventory);
@@ -32,29 +33,28 @@ test("cancellation stops before starting the next file", async () => {
   assert.deepEqual(getDossierBatchEntries(inventory).map(({ reference }) => reference), ["active", "untouched"]);
 });
 
-test("a failed final file is counted and cancellation does not imply it was skipped", async () => {
+test("a failed file does not prevent following files from being processed", async () => {
   const batch = [
     { kind: "file", status: "discovered" },
-    { kind: "file", status: "failed", reason: "processing_failed" },
+    { kind: "file", status: "discovered" },
   ];
-  let cancelled = false;
+  const started = [];
   const result = await runDossierBatch(batch, {
-    isCancelled: () => cancelled,
-    onStart: () => {},
+    isCancelled: () => false,
+    onStart: (_entry, index) => started.push(index),
     ingest: async (_entry, index) => {
-      if (index === 1) throw new Error("failed");
+      if (index === 0) throw new Error("failed");
       return { review_required: false };
     },
     onSuccess: () => {},
-    onFailure: () => {
-      cancelled = true;
-      return "processing_failed";
-    },
+    onFailure: () => "processing_failed",
   });
 
   assert.equal(result.failed, 1);
+  assert.equal(result.ready, 1);
   assert.equal(result.completed, batch.length);
   assert.equal(result.stopped, false);
+  assert.deepEqual(started, [0, 1]);
 });
 
 test("uncertain outcomes are counted separately", async () => {
@@ -64,19 +64,6 @@ test("uncertain outcomes are counted separately", async () => {
     ingest: async () => { throw new Error("uncertain"); },
     onSuccess: () => {},
     onFailure: () => "outcome_uncertain",
-  });
-
-  assert.equal(result.failed, 1);
-  assert.equal(result.uncertain, 1);
-});
-
-test("ingestion timeouts are counted as uncertain outcomes", async () => {
-  const result = await runDossierBatch([{ reference: "timed-out" }], {
-    isCancelled: () => false,
-    onStart: () => {},
-    ingest: async () => { throw new Error("timeout"); },
-    onSuccess: () => {},
-    onFailure: () => "ingestion_timeout",
   });
 
   assert.equal(result.failed, 1);
