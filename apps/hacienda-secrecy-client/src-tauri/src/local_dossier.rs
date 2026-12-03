@@ -12,6 +12,7 @@ use std::{
 const MAX_DOSSIER_ENTRIES: usize = 20_000;
 const MAX_DOSSIER_DEPTH: usize = 128;
 const TERMINAL_STATUS_RESERVE_BYTES: usize = 16;
+const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalDossierEntry {
@@ -305,7 +306,7 @@ impl IndexedDossier {
 
     pub fn snapshot(&self) -> LocalDossierSnapshot {
         LocalDossierSnapshot {
-            format_version: 1,
+            format_version: SNAPSHOT_FORMAT_VERSION,
             root: self.root_path.clone(),
             inventory: self.inventory.clone(),
             fingerprints: self.fingerprints.clone(),
@@ -334,7 +335,7 @@ pub fn scan(root: &Path) -> Result<(LocalDossierInventory, IndexedDossier), Stri
 pub fn restore(
     snapshot: LocalDossierSnapshot,
 ) -> Result<(LocalDossierInventory, IndexedDossier), String> {
-    if snapshot.format_version != 1 {
+    if snapshot.format_version != SNAPSHOT_FORMAT_VERSION {
         return Err("Saved dossier state version is unsupported".to_owned());
     }
     let root = snapshot.root.canonicalize().map_err(|error| {

@@ -208,6 +208,9 @@ const LOCAL_KEY_INIT_LOCK_FILE: &str = "local-key-initialization.lock";
 const KEY_INIT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY_INIT_LOCK_POLL: Duration = Duration::from_millis(20);
 const LOCAL_DOSSIER_INGESTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const LOCAL_DOSSIER_WORKER_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_DOSSIER_VAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_DOSSIER_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 const NER_MODEL_DIR_ENV: &str = "HACIENDA_NER_MODEL_DIR";
 const NER_MODEL_APP_DATA_RELATIVE_DIR: &str = "models/gliner2-pii";
 const PINNED_NER_MODEL_ID: &str = "fastino/gliner2-privacy-filter-PII-multi";
@@ -1535,7 +1538,7 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_document(&path).await?;
-        self.ingest_bytes(filename, expected_mime, bytes, || Ok(()))
+        self.ingest_bytes(filename, expected_mime, bytes, || Ok(()), None)
             .await
     }
 
@@ -1544,6 +1547,7 @@ impl LocalFullDocumentService {
         filename: String,
         file: std::fs::File,
         validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
+        ingestion_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         if !is_supported_document(std::ffi::OsStr::new(&filename)) {
             return Err("Selected document format is outside the local v1 allowlist".to_owned());
@@ -1551,8 +1555,14 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_file(file).await?;
-        self.ingest_bytes(filename, expected_mime, bytes, validate_before_commit)
-            .await
+        self.ingest_bytes(
+            filename,
+            expected_mime,
+            bytes,
+            validate_before_commit,
+            Some(ingestion_permit),
+        )
+        .await
     }
 
     async fn ingest_bytes(
@@ -1561,6 +1571,7 @@ impl LocalFullDocumentService {
         expected_mime: String,
         bytes: Vec<u8>,
         validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
+        ingestion_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         let detected_mime = xberg::detect_mime_type_from_bytes(&bytes)
             .map_err(|_| "Selected document format could not be identified".to_owned())?;
@@ -1604,6 +1615,7 @@ impl LocalFullDocumentService {
             let ingest_document_ref = document_ref.clone();
             let ingest_version_ref = version_ref.clone();
             let outcome = tokio::task::spawn_blocking(move || {
+                let _ingestion_permit = ingestion_permit;
                 let mut guard = guard;
                 commit_if_source_unchanged(validate_before_commit, || {
                     guard
@@ -2209,6 +2221,7 @@ struct LocalFullDocumentState {
     audit: Option<Arc<dyn AuditStore>>,
     runtime: LocalFullRuntime,
     vault: Option<Arc<tokio::sync::Mutex<VaultIntegration>>>,
+    dossier_ingestion: Arc<tokio::sync::Semaphore>,
     service: tokio::sync::Mutex<Option<LocalFullDocumentService>>,
     token_workspace: token_workspace::TokenWorkspaceState,
 }
@@ -2224,6 +2237,7 @@ impl LocalFullDocumentState {
             root,
             audit,
             vault,
+            dossier_ingestion: Arc::new(tokio::sync::Semaphore::new(1)),
             service: tokio::sync::Mutex::const_new(None),
             token_workspace: token_workspace::TokenWorkspaceState::default(),
         }
@@ -3929,12 +3943,17 @@ fn usable_local_dossier_snapshot(
 async fn load_local_dossier_snapshot(
     documents: &LocalFullDocumentState,
 ) -> Result<Option<LocalDossierSnapshot>, LocalDossierSnapshotLoadError> {
-    let vault = documents.vault.as_ref().ok_or_else(|| {
-        LocalDossierSnapshotLoadError::Unavailable("Durable local vault is unavailable".to_owned())
-    })?;
-    let vault = Arc::clone(vault);
-    let snapshot_bytes = tokio::task::spawn_blocking(move || vault.blocking_lock().dossier_state())
+    let vault = lock_local_dossier_vault(documents)
         .await
+        .map_err(LocalDossierSnapshotLoadError::Unavailable)?;
+    let snapshot_read = tokio::task::spawn_blocking(move || vault.dossier_state());
+    let snapshot_bytes = tokio::time::timeout(LOCAL_DOSSIER_SNAPSHOT_TIMEOUT, snapshot_read)
+        .await
+        .map_err(|_| {
+            LocalDossierSnapshotLoadError::Unavailable(
+                "Saved dossier state read timed out".to_owned(),
+            )
+        })?
         .map_err(|error| {
             tracing::error!(%error, "Dossier restore read worker failed");
             LocalDossierSnapshotLoadError::Unavailable(
@@ -3960,41 +3979,57 @@ async fn load_local_dossier_snapshot(
         .transpose()
 }
 
+async fn lock_local_dossier_vault(
+    documents: &LocalFullDocumentState,
+) -> Result<tokio::sync::OwnedMutexGuard<VaultIntegration>, String> {
+    let vault = documents
+        .vault
+        .as_ref()
+        .ok_or_else(|| "Durable local vault is unavailable".to_owned())?;
+    tokio::time::timeout(
+        LOCAL_DOSSIER_VAULT_LOCK_TIMEOUT,
+        Arc::clone(vault).lock_owned(),
+    )
+    .await
+    .map_err(|_| {
+        "Dossier vault is busy; wait for the previous operation to finish before continuing"
+            .to_owned()
+    })
+}
+
 async fn persist_local_dossier_snapshot(
     documents: &LocalFullDocumentState,
     snapshot: &LocalDossierSnapshot,
 ) -> Result<(), String> {
     // shortcut: each entry transition rewrites the bounded snapshot; move to encrypted per-entry state if large real dossiers make batch time excessive.
-    let vault = documents
-        .vault
-        .as_ref()
-        .ok_or_else(|| "Durable local vault is unavailable".to_owned())?;
-    let vault = Arc::clone(vault);
-    let snapshot = snapshot.clone();
-    tokio::task::spawn_blocking(move || {
-        let bytes = Zeroizing::new(serde_json::to_vec(&snapshot).map_err(|error| {
-            tracing::error!(%error, "Dossier state serialization failed");
-            "Dossier state cannot be serialized".to_owned()
-        })?);
-        if bytes.len() > MAX_LOCAL_DOSSIER_STATE_BYTES {
-            return Err(
-                "Dossier inventory exceeds the supported encrypted size; narrow the folder and scan again"
-                    .to_owned(),
-            );
-        }
-        vault
-            .blocking_lock()
-            .save_dossier_state(&bytes)
-            .map_err(|error| {
+    let bytes = Zeroizing::new(serde_json::to_vec(snapshot).map_err(|error| {
+        tracing::error!(%error, "Dossier state serialization failed");
+        "Dossier state cannot be serialized".to_owned()
+    })?);
+    if bytes.len() > MAX_LOCAL_DOSSIER_STATE_BYTES {
+        return Err(
+            "Dossier inventory exceeds the supported encrypted size; narrow the folder and scan again"
+                .to_owned(),
+        );
+    }
+    let mut vault = lock_local_dossier_vault(documents).await?;
+    tokio::time::timeout(
+        LOCAL_DOSSIER_SNAPSHOT_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            vault.save_dossier_state(&bytes).map_err(|error| {
                 tracing::error!(%error, "Dossier state encryption or persistence failed");
                 "Dossier state cannot be saved".to_owned()
             })
-    })
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "Dossier snapshot worker failed");
-            "Dossier state cannot be saved".to_owned()
-        })?
+        }),
+    )
+    .await
+    .map_err(|_| {
+        "Dossier vault is busy; the dossier snapshot save may still be finishing".to_owned()
+    })?
+    .map_err(|error| {
+        tracing::error!(%error, "Dossier snapshot worker failed");
+        "Dossier state cannot be saved".to_owned()
+    })?
 }
 
 #[derive(Debug)]
@@ -4014,10 +4049,24 @@ async fn await_dossier_ingestion<T>(
     }
 }
 
+async fn acquire_dossier_ingestion_permit(
+    ingestion: Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
+) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    match tokio::time::timeout(timeout, ingestion.acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(
+            "Dossier vault is busy; wait for the previous operation to finish before continuing"
+                .to_owned(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod dossier_ingestion_timeout_tests {
-    use super::{await_dossier_ingestion, DossierIngestFailure};
-    use std::time::Duration;
+    use super::{acquire_dossier_ingestion_permit, await_dossier_ingestion, DossierIngestFailure};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Semaphore;
 
     #[tokio::test]
     async fn stalled_ingestion_returns_an_uncertain_timeout() {
@@ -4027,6 +4076,24 @@ mod dossier_ingestion_timeout_tests {
         )
         .await;
         assert!(matches!(result, Err(DossierIngestFailure::TimedOut)));
+    }
+
+    #[tokio::test]
+    async fn outstanding_ingestion_keeps_the_next_entry_out_until_worker_finishes() {
+        let ingestion = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&ingestion).acquire_owned().await.unwrap();
+
+        let result =
+            acquire_dossier_ingestion_permit(Arc::clone(&ingestion), Duration::from_millis(1))
+                .await;
+        assert!(result.is_err());
+
+        drop(permit);
+        assert!(
+            acquire_dossier_ingestion_permit(ingestion, Duration::from_millis(1))
+                .await
+                .is_ok()
+        );
     }
 }
 
@@ -4040,6 +4107,11 @@ async fn ingest_dossier_entry(
 ) -> Result<DocumentProjectionResponse, String> {
     require_main_window(&window)?;
     let _operation = dossiers.lock_operations().await;
+    let ingestion_permit = acquire_dossier_ingestion_permit(
+        Arc::clone(&state.dossier_ingestion),
+        LOCAL_DOSSIER_WORKER_WAIT_TIMEOUT,
+    )
+    .await?;
     let (filename, file) = dossiers
         .open_entry(&request.dossier_ref, &request.entry_ref)
         .await?;
@@ -4063,13 +4135,18 @@ async fn ingest_dossier_entry(
         let dossier_ref = request.dossier_ref.clone();
         let entry_ref = request.entry_ref.clone();
         service
-            .ingest_open_file(filename, file, move || {
-                if source_state.entry_unchanged(&dossier_ref, &entry_ref)? {
-                    Ok(())
-                } else {
-                    Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned())
-                }
-            })
+            .ingest_open_file(
+                filename,
+                file,
+                move || {
+                    if source_state.entry_unchanged(&dossier_ref, &entry_ref)? {
+                        Ok(())
+                    } else {
+                        Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned())
+                    }
+                },
+                ingestion_permit,
+            )
             .await
     })
     .await;
@@ -4110,7 +4187,7 @@ async fn ingest_dossier_entry(
                 DossierIngestFailure::Processing(error) => ("processing_failed", error, false),
                 DossierIngestFailure::TimedOut => (
                     "ingestion_timeout",
-                    "Dossier ingestion timed out after 30 minutes; its outcome is uncertain. Check saved documents before retrying".to_owned(),
+                    "Dossier ingestion timed out after 30 minutes; its outcome is uncertain. Restart the client, then check Local documents before rescanning or retrying".to_owned(),
                     true,
                 ),
             };

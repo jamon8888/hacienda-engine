@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
-import { isDossierCapacityError } from "./dossier-errors.js";
+import {
+  isDossierCapacityError,
+  isDossierVaultBusyError,
+} from "./dossier-errors.js";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { Mark, mergeAttributes } from "@tiptap/core";
@@ -207,6 +210,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [savedDocuments, setSavedDocuments] = useState([]);
   const [inventory, setInventory] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [dossierRecoveryRequired, setDossierRecoveryRequired] = useState(false);
   const [embeddingReady, setEmbeddingReady] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
@@ -407,6 +411,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       ["processing_failed", "interrupted"].includes(entry.reason);
     if (
       busy ||
+      dossierRecoveryRequired ||
       !inventory?.complete ||
       (entry.status !== "discovered" && !retryable) ||
       entry.kind !== "file"
@@ -472,7 +477,25 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         );
         return;
       }
+      if (isDossierVaultBusyError(error)) {
+        setInventory(
+          (current) =>
+            current && {
+              ...current,
+              entries: current.entries.map((item) =>
+                item.reference === entry.reference
+                  ? { ...item, status: entry.status, reason: entry.reason }
+                  : item,
+              ),
+            },
+        );
+        setStatus(
+          "Le coffre local termine une opération précédente; aucun fichier n’a été lancé. Attendez puis reprenez le traitement.",
+        );
+        return;
+      }
       const reason = dossierFailureReason(error);
+      if (reason === "ingestion_timeout") setDossierRecoveryRequired(true);
       setInventory(
         (current) =>
           current && {
@@ -486,8 +509,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       );
       setStatus({
         source_changed: `Source modifiée pendant le traitement : ${entry.relative_path}. Scannez à nouveau le dossier.`,
-        outcome_uncertain: `Résultat incertain pour ${entry.relative_path}. Vérifiez les documents enregistrés avant toute nouvelle ingestion.`,
-        ingestion_timeout: `Délai dépassé pour ${entry.relative_path}. Résultat incertain : vérifiez les documents enregistrés avant toute nouvelle ingestion.`,
+        outcome_uncertain: `Résultat incertain pour ${entry.relative_path}. Vérifiez les documents enregistrés. Cette version ne peut pas être relancée; modifiez le fichier puis rescanez le dossier.`,
+        ingestion_timeout: `Délai dépassé pour ${entry.relative_path}. Résultat incertain : redémarrez le client puis vérifiez Documents enregistrés avant de rescanner ou relancer.`,
         processing_failed: `Échec fermé pour ${entry.relative_path}.`,
       }[reason]);
     } finally {
@@ -496,7 +519,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function ingestWholeDossier() {
-    if (busy || !inventory) return;
+    if (busy || dossierRecoveryRequired || !inventory) return;
     if (!confirmProjectionReplacement()) return;
     if (!inventory.complete) {
       setStatus("Inventaire incomplet : traitement interdit.");
@@ -523,6 +546,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     let uncertain = 0;
     let timedOut = 0;
     let capacityBlocked = 0;
+    let storageBlocked = false;
     let stopped = false;
     for (const [index, entry] of entries.entries()) {
       if (cancelDossierBatch.current) {
@@ -569,6 +593,21 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             },
         );
       } catch (error) {
+        if (isDossierVaultBusyError(error)) {
+          storageBlocked = true;
+          setInventory(
+            (current) =>
+              current && {
+                ...current,
+                entries: current.entries.map((item) =>
+                  item.reference === entry.reference
+                    ? { ...item, status: entry.status, reason: entry.reason }
+                    : item,
+                ),
+              },
+          );
+          break;
+        }
         if (isDossierCapacityError(error)) {
           capacityBlocked = entries.length - index;
           setInventory(
@@ -588,7 +627,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         const reason = dossierFailureReason(error);
         if (reason === "outcome_uncertain" || reason === "ingestion_timeout")
           uncertain += 1;
-        if (reason === "ingestion_timeout") timedOut += 1;
+        if (reason === "ingestion_timeout") {
+          timedOut += 1;
+          stopped = true;
+          setDossierRecoveryRequired(true);
+        }
         setInventory(
           (current) =>
             current && {
@@ -600,6 +643,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
               ),
             },
         );
+        if (reason === "ingestion_timeout") break;
       }
     }
     stopped = stopped ||
@@ -612,9 +656,16 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     const timeoutSummary = timedOut
       ? ` (${timedOut} délai(s) dépassé(s) après 30 minutes)`
       : "";
-    setStatus(stopped
-      ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}. Le fichier actif est terminé ou marqué incertain; les autres restent à traiter.`
-      : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}${capacityBlocked ? `. ${capacityBlocked} fichier(s) non traité(s) : dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.` : ". Recherche RAG facultative."}`);
+    const timeoutRecovery = timedOut
+      ? " Redémarrez le client puis vérifiez Documents enregistrés avant de rescanner ou relancer."
+      : "";
+    setStatus(
+      storageBlocked
+        ? `Traitement suspendu : le coffre termine une opération précédente; aucun nouveau fichier n’a été lancé et l’entrée reste à traiter. Attendez puis reprenez. ${ready} prêt(s), ${needsReview} en attente de revue.`
+        : stopped
+          ? `Traitement arrêté entre deux fichiers : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}. Le fichier actif est terminé ou marqué incertain; les autres restent à traiter.${timeoutRecovery}`
+          : `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertainSummary}${timeoutSummary}${capacityBlocked ? `. ${capacityBlocked} fichier(s) non traité(s) : dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.` : ". Recherche RAG facultative."}`,
+    );
     await refreshSavedDocuments();
     setDossierProgress(null);
     setBusy(false);
@@ -989,7 +1040,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                 <button
                   type="button"
                   onClick={() => void ingestWholeDossier()}
-                  disabled={busy}
+                  disabled={busy || dossierRecoveryRequired}
                 >
                   Reprendre le traitement (
                   {
@@ -1027,12 +1078,12 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                     {entry.reason === "processing_failed"
                       ? "Extraction, pseudonymisation ou stockage en échec. Le texte du document n’est pas affiché ici."
                       : entry.reason === "ingestion_timeout"
-                        ? "Délai dépassé après 30 minutes. Le document a peut-être été enregistré; vérifiez les documents enregistrés avant toute nouvelle ingestion."
-                      : entry.reason === "outcome_uncertain"
-                        ? "Le document a peut-être été enregistré. Vérifiez les documents enregistrés avant toute relance."
-                        : entry.reason === "source_changed"
-                          ? "La source a changé. Scannez à nouveau le dossier avant de traiter cette version."
-                      : entry.reason}
+                        ? "Délai dépassé après 30 minutes. Redémarrez le client, puis vérifiez Documents enregistrés avant toute reprise du dossier."
+                        : entry.reason === "outcome_uncertain"
+                          ? "Le document a peut-être été enregistré. Cette version ne peut pas être relancée; modifiez le fichier puis rescanez le dossier."
+                          : entry.reason === "source_changed"
+                            ? "La source a changé. Scannez à nouveau le dossier avant de traiter cette version."
+                            : entry.reason}
                   </small>
                 )}
                 {inventory.complete &&
@@ -1045,7 +1096,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                     <button
                       type="button"
                       onClick={() => void ingestDossierEntry(entry)}
-                      disabled={busy}
+                      disabled={busy || dossierRecoveryRequired}
                     >
                       {entry.status === "failed" ? "Réessayer" : "Traiter"}
                     </button>
