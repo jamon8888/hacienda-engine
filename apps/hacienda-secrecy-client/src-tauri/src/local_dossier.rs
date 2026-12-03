@@ -824,6 +824,7 @@ mod tests {
             );
         }
 
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
