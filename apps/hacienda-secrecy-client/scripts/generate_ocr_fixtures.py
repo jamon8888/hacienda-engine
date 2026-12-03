@@ -130,9 +130,12 @@ class PdfBuilder:
         xref_offset = len(out)
         size = max(self.objects) + 1
         out += f"xref\n0 {size}\n".encode("ascii")
-        out += b"0000000000 65535 f \n"
+        out += b"0000000000 65535 f\r\n"
         for object_id in range(1, size):
-            out += f"{offsets[object_id]:010d} 00000 n \n".encode("ascii")
+            # The xref entry is exactly 20 bytes; CR LF is one of the two
+            # end-of-line markers the format allows, and it keeps the table
+            # free of trailing spaces.
+            out += f"{offsets[object_id]:010d} 00000 n\r\n".encode("ascii")
         out += (
             f"trailer\n<< /Size {size} /Root {catalog_id} 0 R >>\n"
             f"startxref\n{xref_offset}\n%%EOF\n"
