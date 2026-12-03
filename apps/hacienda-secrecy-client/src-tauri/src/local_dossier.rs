@@ -574,6 +574,20 @@ fn scan_canonical(
                         continue;
                     }
                 };
+                let fingerprint = match fingerprint {
+                    Ok(fingerprint) => fingerprint,
+                    Err(_) => {
+                        complete = false;
+                        entries.push(entry(
+                            &relative_path,
+                            "file",
+                            "failed",
+                            Some("metadata_unavailable"),
+                            None,
+                        ));
+                        continue;
+                    }
+                };
                 let old_entry = prior_entries
                     .as_ref()
                     .and_then(|entries| entries.get(relative_key))
@@ -967,7 +981,7 @@ mod tests {
             .clone();
         let state = LocalDossierState::default();
         state.replace(dossier).expect("save inventory");
-        let (filename, mut file) = state
+        let (filename, mut file, expected_hash) = state
             .open_entry(&inventory.dossier_ref, &file_ref)
             .await
             .expect("open indexed file");
@@ -979,6 +993,10 @@ mod tests {
             .expect("read retained handle");
         assert_eq!(filename, "brief.txt");
         assert_eq!(contents, b"original bytes");
+        assert_eq!(
+            expected_hash,
+            blake3::hash(b"original bytes").to_hex().to_string()
+        );
 
         fs::remove_dir_all(root).expect("remove synthetic directory");
     }
