@@ -1542,6 +1542,7 @@ impl LocalFullDocumentService {
         &mut self,
         filename: String,
         file: std::fs::File,
+        expected_content_hash: String,
         validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         if !is_supported_document(std::ffi::OsStr::new(&filename)) {
@@ -1550,6 +1551,9 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_file(file).await?;
+        if blake3::hash(&bytes).to_hex().as_str() != expected_content_hash {
+            return Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned());
+        }
         self.ingest_bytes(filename, expected_mime, bytes, validate_before_commit)
             .await
     }
@@ -4006,7 +4010,7 @@ async fn ingest_dossier_entry(
 ) -> Result<DocumentProjectionResponse, String> {
     require_main_window(&window)?;
     let _operation = dossiers.lock_operations().await;
-    let (filename, file) = dossiers
+    let (filename, file, expected_content_hash) = dossiers
         .open_entry(&request.dossier_ref, &request.entry_ref)
         .await?;
     let previous = dossiers.begin_processing(&request.dossier_ref, &request.entry_ref)?;
@@ -4029,7 +4033,7 @@ async fn ingest_dossier_entry(
         let dossier_ref = request.dossier_ref.clone();
         let entry_ref = request.entry_ref.clone();
         service
-            .ingest_open_file(filename, file, move || {
+            .ingest_open_file(filename, file, expected_content_hash, move || {
                 if source_state.entry_unchanged(&dossier_ref, &entry_ref)? {
                     Ok(())
                 } else {

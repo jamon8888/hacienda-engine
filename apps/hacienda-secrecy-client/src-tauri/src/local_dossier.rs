@@ -4,7 +4,8 @@ use cap_std::{ambient_authority, fs::Dir};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -42,6 +43,8 @@ pub struct LocalDossierSnapshot {
 struct FileFingerprint {
     length: u64,
     modified_ns: Option<i128>,
+    #[serde(default)]
+    content_hash: Option<String>,
 }
 
 pub struct IndexedDossier {
@@ -170,39 +173,54 @@ impl LocalDossierState {
     }
 
     pub fn entry_unchanged(&self, dossier_ref: &str, entry_ref: &str) -> Result<bool, String> {
-        let guard = self
-            .dossier
-            .lock()
-            .map_err(|_| "Dossier inventory is unavailable".to_owned())?;
-        let dossier = guard
-            .as_ref()
-            .filter(|dossier| dossier.reference == dossier_ref)
-            .ok_or_else(|| "Dossier inventory is no longer available".to_owned())?;
-        let relative_path = dossier
-            .paths
-            .get(entry_ref)
-            .ok_or_else(|| "Dossier entry is unavailable".to_owned())?;
-        let relative_key = relative_path
-            .to_str()
-            .ok_or_else(|| "Dossier entry path is invalid".to_owned())?;
-        let expected = dossier
-            .fingerprints
-            .get(relative_key)
-            .ok_or_else(|| "Dossier entry fingerprint is unavailable".to_owned())?;
-        let Ok(metadata) = dossier.root.symlink_metadata(relative_path) else {
+        let (root, relative_path, expected) = {
+            let guard = self
+                .dossier
+                .lock()
+                .map_err(|_| "Dossier inventory is unavailable".to_owned())?;
+            let dossier = guard
+                .as_ref()
+                .filter(|dossier| dossier.reference == dossier_ref)
+                .ok_or_else(|| "Dossier inventory is no longer available".to_owned())?;
+            let relative_path = dossier
+                .paths
+                .get(entry_ref)
+                .ok_or_else(|| "Dossier entry is unavailable".to_owned())?
+                .clone();
+            let relative_key = relative_path
+                .to_str()
+                .ok_or_else(|| "Dossier entry path is invalid".to_owned())?;
+            let expected = dossier
+                .fingerprints
+                .get(relative_key)
+                .cloned()
+                .ok_or_else(|| "Dossier entry fingerprint is unavailable".to_owned())?;
+            let root = dossier
+                .root
+                .try_clone()
+                .map_err(|_| "Dossier entry cannot be safely checked".to_owned())?;
+            (root, relative_path, expected)
+        };
+        let Ok(mut file) = open_file_nonblocking(&root, &relative_path) else {
+            return Ok(false);
+        };
+        let Ok(metadata) = file.metadata() else {
             return Ok(false);
         };
         if !metadata.is_file() {
             return Ok(false);
         }
-        Ok(same_file_version(expected, &file_fingerprint(&metadata)))
+        let Ok(actual) = fingerprint_open_file(&mut file, &metadata) else {
+            return Ok(false);
+        };
+        Ok(same_file_version(&expected, &actual))
     }
 
     pub async fn open_entry(
         &self,
         dossier_ref: &str,
         entry_ref: &str,
-    ) -> Result<(String, fs::File), String> {
+    ) -> Result<(String, fs::File, String), String> {
         let (root, relative_path, filename, expected_fingerprint) = {
             let guard = self
                 .dossier
@@ -240,6 +258,10 @@ impl LocalDossierState {
             (root, relative_path.clone(), filename, expected_fingerprint)
         };
 
+        let expected_content_hash = expected_fingerprint
+            .content_hash
+            .clone()
+            .ok_or_else(|| "Dossier entry fingerprint is unavailable".to_owned())?;
         let opaque_ref = entry_ref.to_owned();
         let file = tokio::task::spawn_blocking(move || {
             // The capability keeps resolution beneath the selected directory. The
@@ -255,7 +277,8 @@ impl LocalDossierState {
                 ));
             }
             let metadata = file.metadata()?;
-            let actual_fingerprint = file_fingerprint(&metadata);
+            let mut file = file;
+            let actual_fingerprint = fingerprint_open_file(&mut file, &metadata)?;
             if actual_fingerprint.modified_ns.is_none()
                 || actual_fingerprint != expected_fingerprint
             {
@@ -279,7 +302,7 @@ impl LocalDossierState {
             "Dossier entry cannot be safely opened. Rescan the folder and verify access.".to_owned()
         })?;
 
-        Ok((filename, file))
+        Ok((filename, file, expected_content_hash))
     }
 }
 
@@ -536,7 +559,21 @@ fn scan_canonical(
             } else if file_type.is_file() {
                 let supported = is_supported_document(&file_name);
                 let fingerprint = match root_capability.symlink_metadata(&relative_path) {
-                    Ok(metadata) if metadata.is_file() => file_fingerprint(&metadata),
+                    Ok(metadata) if metadata.is_file() && supported => {
+                        match open_file_nonblocking(&root_capability, &relative_path) {
+                            Ok(mut file) => match file.metadata() {
+                                Ok(opened_metadata) if opened_metadata.is_file() => {
+                                    fingerprint_open_file(&mut file, &opened_metadata)
+                                }
+                                _ => Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "not a regular file",
+                                )),
+                            },
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Ok(metadata) if metadata.is_file() => Ok(file_fingerprint(&metadata)),
                     _ => {
                         complete = false;
                         entries.push(entry(
@@ -626,7 +663,45 @@ fn file_fingerprint(metadata: &cap_std::fs::Metadata) -> FileFingerprint {
             .modified()
             .ok()
             .map(|time| signed_ns_since_epoch(time.into_std())),
+        content_hash: None,
     }
+}
+
+fn fingerprint_open_file(
+    file: &mut cap_std::fs::File,
+    metadata: &cap_std::fs::Metadata,
+) -> io::Result<FileFingerprint> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let after = file.metadata()?;
+    if after.len() != metadata.len() || after.modified().ok() != metadata.modified().ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file changed while hashing",
+        ));
+    }
+    Ok(FileFingerprint {
+        length: metadata.len(),
+        modified_ns: metadata
+            .modified()
+            .ok()
+            .map(|time| signed_ns_since_epoch(time.into_std())),
+        content_hash: Some(hasher.finalize().to_hex().to_string()),
+    })
+}
+
+fn open_file_nonblocking(root: &Dir, path: &Path) -> io::Result<cap_std::fs::File> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).nonblock(true);
+    root.open_with(path, &options)
 }
 
 fn signed_ns_since_epoch(time: std::time::SystemTime) -> i128 {
@@ -637,7 +712,15 @@ fn signed_ns_since_epoch(time: std::time::SystemTime) -> i128 {
 }
 
 fn same_file_version(previous: &FileFingerprint, current: &FileFingerprint) -> bool {
-    current.modified_ns.is_some() && previous == current
+    previous.modified_ns.is_some()
+        && previous.length == current.length
+        && previous.modified_ns == current.modified_ns
+        && match (&previous.content_hash, &current.content_hash) {
+            (Some(previous), Some(current)) => previous == current,
+            // Upgrade metadata-only snapshots once, then persist the content hash.
+            (None, Some(_)) | (None, None) => true,
+            (Some(_), None) => false,
+        }
 }
 
 fn entry(
@@ -1126,14 +1209,32 @@ mod tests {
         let known = FileFingerprint {
             length: 7,
             modified_ns: Some(10),
+            content_hash: Some("same-content".to_owned()),
         };
         assert!(same_file_version(&known, &known));
         assert!(!same_file_version(
             &known,
             &FileFingerprint {
                 length: 7,
-                modified_ns: None
+                modified_ns: None,
+                content_hash: Some("same-content".to_owned()),
             }
+        ));
+        assert!(!same_file_version(
+            &known,
+            &FileFingerprint {
+                length: 7,
+                modified_ns: Some(10),
+                content_hash: Some("different-content".to_owned()),
+            }
+        ));
+        assert!(same_file_version(
+            &FileFingerprint {
+                length: 7,
+                modified_ns: Some(10),
+                content_hash: None,
+            },
+            &known,
         ));
         assert_eq!(
             signed_ns_since_epoch(UNIX_EPOCH.checked_sub(Duration::from_secs(1)).unwrap()),
