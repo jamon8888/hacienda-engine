@@ -603,8 +603,16 @@ fn scan_canonical(
                 );
                 if let Some(old) = old_entry {
                     if supported && matches!(old.status.as_str(), "ready" | "needs_review") {
-                        current.status.clone_from(&old.status);
-                        current.reason.clone_from(&old.reason);
+                        if prior_fingerprints
+                            .get(&old.relative_path)
+                            .is_some_and(|fingerprint| fingerprint.content_hash.is_none())
+                        {
+                            current.status = "failed".to_owned();
+                            current.reason = Some("outcome_uncertain".to_owned());
+                        } else {
+                            current.status.clone_from(&old.status);
+                            current.reason.clone_from(&old.reason);
+                        }
                     } else if supported && old.status == "processing" {
                         current.status = "failed".to_owned();
                         current.reason = Some("outcome_uncertain".to_owned());
@@ -1232,10 +1240,38 @@ mod tests {
 
     #[test]
     fn legacy_fingerprints_without_content_hash_still_deserialize() {
-        let fingerprint: FileFingerprint =
-            serde_json::from_str(r#"{"length":7,"modified_ns":10}"#)
-                .expect("decode pre-hash snapshot fingerprint");
+        let fingerprint: FileFingerprint = serde_json::from_str(r#"{"length":7,"modified_ns":10}"#)
+            .expect("decode pre-hash snapshot fingerprint");
         assert_eq!(fingerprint.content_hash, None);
+    }
+
+    #[test]
+    fn ready_legacy_entry_restores_as_uncertain_without_a_content_hash() {
+        let root = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create synthetic dossier");
+        fs::write(root.join("brief.txt"), b"private content").expect("create synthetic file");
+        let (inventory, indexed) = scan(&root).expect("scan synthetic dossier");
+        let mut snapshot = indexed.snapshot();
+        snapshot.inventory.entries[0].status = "ready".to_owned();
+        let path = snapshot.inventory.entries[0].relative_path.clone();
+        snapshot
+            .fingerprints
+            .get_mut(&path)
+            .expect("fingerprint exists")
+            .content_hash = None;
+
+        let (restored, _indexed) = restore(snapshot).expect("restore legacy snapshot");
+        assert_eq!(
+            restored.entries[0].reference,
+            inventory.entries[0].reference
+        );
+        assert_eq!(restored.entries[0].status, "failed");
+        assert_eq!(
+            restored.entries[0].reason.as_deref(),
+            Some("outcome_uncertain")
+        );
+
+        fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
     #[test]
