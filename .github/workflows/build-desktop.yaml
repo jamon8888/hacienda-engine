@@ -180,6 +180,11 @@ jobs:
         shell: pwsh
         run: "Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_TARGET_DIR=D:\\t'"
 
+      - name: Set CMake processor name (Windows ARM64)
+        if: matrix.name == 'windows-arm64'
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_ENV -Value "CMAKE_TOOLCHAIN_FILE=$env:GITHUB_WORKSPACE/scripts/cmake/windows-arm64-toolchain.cmake"
+
       - name: Build Tauri bundle (single arch)
         if: matrix.universal != true
         working-directory: apps/hacienda-secrecy-client

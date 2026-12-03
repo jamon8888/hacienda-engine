@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 # Both jobs only read the repo and run tests against a locally-provisioned
-# Postgres — no job needs more than that.
+# Postgres. Cargo also fetches the pinned Xberg git dependency from GitHub.
 permissions:
   contents: read
 
@@ -42,7 +42,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
+          persist-credentials: true
+      - name: Checkout pinned Xberg dependency
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone --depth 1 https://x-access-token:${GH_TOKEN}@github.com/xberg-io/xberg.git ../xberg
       - name: Install Protocol Buffers compiler
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
       # Pinned date: see ci-rust.yaml's top-of-file comment for why an unpinned
@@ -96,7 +101,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
+          persist-credentials: true
       - name: Install Protocol Buffers compiler
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
       # Pinned date: see ci-rust.yaml's top-of-file comment for why an unpinned
