@@ -210,6 +210,8 @@ const ONNXRUNTIME_LIBRARY_FILE: &str = "libonnxruntime.so";
 #[cfg(target_os = "windows")]
 const ONNXRUNTIME_LIBRARY_FILE: &str = "onnxruntime.dll";
 const LOCAL_EMBEDDING_COLLECTION: &str = "documents-multilingual-v1";
+const DOSSIER_SOURCE_CHANGED_ERROR: &str =
+    "Dossier source changed while it was processed; scan the folder again before retrying";
 
 // The asset allowlist now lives in `model-assets/registry.json`, shared with
 // Studio's `model-digests.ts` and `hacienda-core`'s native loader through
@@ -1502,13 +1504,15 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_document(&path).await?;
-        self.ingest_bytes(filename, expected_mime, bytes).await
+        self.ingest_bytes(filename, expected_mime, bytes, || Ok(()))
+            .await
     }
 
     async fn ingest_open_file(
         &mut self,
         filename: String,
         file: std::fs::File,
+        validate_before_commit: impl Fn() -> Result<(), String> + Send + Sync,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         if !is_supported_document(std::ffi::OsStr::new(&filename)) {
             return Err("Selected document format is outside the local v1 allowlist".to_owned());
@@ -1516,7 +1520,8 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_file(file).await?;
-        self.ingest_bytes(filename, expected_mime, bytes).await
+        self.ingest_bytes(filename, expected_mime, bytes, validate_before_commit)
+            .await
     }
 
     async fn ingest_bytes(
@@ -1524,6 +1529,7 @@ impl LocalFullDocumentService {
         filename: String,
         expected_mime: String,
         bytes: Vec<u8>,
+        validate_before_commit: impl Fn() -> Result<(), String> + Send + Sync,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         let detected_mime = xberg::detect_mime_type_from_bytes(&bytes)
             .map_err(|_| "Selected document format could not be identified".to_owned())?;
@@ -1562,6 +1568,7 @@ impl LocalFullDocumentService {
         // Commit to vault if available
         if let Some(vault) = &self.vault {
             let guard = Arc::clone(vault).lock_owned().await;
+            validate_before_commit()?;
             let ingest_bytes = bytes.clone();
             let ingest_projection = projection_json.clone();
             let ingest_document_ref = document_ref.clone();
@@ -1586,6 +1593,8 @@ impl LocalFullDocumentService {
             // Verify the commit
             assert_eq!(outcome.document_ref, document_ref);
             assert_eq!(outcome.version_ref, version_ref);
+        } else {
+            validate_before_commit()?;
         }
 
         if self.embedding_ready && !review_required {
@@ -3916,22 +3925,19 @@ async fn ingest_dossier_entry(
         let service = service_guard
             .as_mut()
             .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
-        service.ingest_open_file(filename, file).await
+        service
+            .ingest_open_file(filename, file, || {
+                if dossiers.entry_unchanged(&request.dossier_ref, &request.entry_ref)? {
+                    Ok(())
+                } else {
+                    Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned())
+                }
+            })
+            .await
     }
     .await;
     match result {
         Ok((projection, binding)) => {
-            let unchanged = dossiers.entry_unchanged(&request.dossier_ref, &request.entry_ref)?;
-            if !unchanged {
-                dossiers.update_status(
-                    &request.dossier_ref,
-                    &request.entry_ref,
-                    "failed",
-                    Some("source_changed"),
-                )?;
-                persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await?;
-                return Err("Dossier source changed while it was processed; scan the folder again before retrying".to_owned());
-            }
             dossiers.update_status(
                 &request.dossier_ref,
                 &request.entry_ref,
@@ -3958,11 +3964,16 @@ async fn ingest_dossier_entry(
             Ok(projection)
         }
         Err(error) => {
+            let reason = if error == DOSSIER_SOURCE_CHANGED_ERROR {
+                "source_changed"
+            } else {
+                "processing_failed"
+            };
             dossiers.update_status(
                 &request.dossier_ref,
                 &request.entry_ref,
                 "failed",
-                Some("processing_failed"),
+                Some(reason),
             )?;
             if let Err(persist_error) =
                 persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
