@@ -3936,14 +3936,7 @@ async fn ingest_dossier_entry(
     let (filename, file) = dossiers
         .open_entry(&request.dossier_ref, &request.entry_ref)
         .await?;
-    let previous = dossiers
-        .snapshot()?
-        .inventory
-        .entries
-        .into_iter()
-        .find(|entry| entry.reference == request.entry_ref)
-        .ok_or_else(|| "Dossier entry is unavailable".to_owned())?;
-    dossiers.update_status(&request.dossier_ref, &request.entry_ref, "processing", None)?;
+    let previous = dossiers.begin_processing(&request.dossier_ref, &request.entry_ref)?;
     if let Err(error) = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await {
         let _ = dossiers.update_status(
             &request.dossier_ref,

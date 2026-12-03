@@ -114,6 +114,40 @@ impl LocalDossierState {
         Ok(())
     }
 
+    pub fn begin_processing(
+        &self,
+        dossier_ref: &str,
+        entry_ref: &str,
+    ) -> Result<LocalDossierEntry, String> {
+        let mut guard = self
+            .dossier
+            .lock()
+            .map_err(|_| "Dossier inventory is unavailable".to_owned())?;
+        let dossier = guard
+            .as_mut()
+            .filter(|dossier| dossier.reference == dossier_ref)
+            .ok_or_else(|| "Dossier inventory is no longer available".to_owned())?;
+        let entry = dossier
+            .inventory
+            .entries
+            .iter_mut()
+            .find(|entry| entry.reference == entry_ref && entry.kind == "file")
+            .ok_or_else(|| "Dossier entry is unavailable".to_owned())?;
+        if entry.status != "discovered"
+            && !(entry.status == "failed"
+                && matches!(
+                    entry.reason.as_deref(),
+                    Some("processing_failed" | "interrupted")
+                ))
+        {
+            return Err("Dossier entry is not eligible for ingestion".to_owned());
+        }
+        let previous = entry.clone();
+        entry.status = "processing".to_owned();
+        entry.reason = None;
+        Ok(previous)
+    }
+
     pub fn entry_unchanged(&self, dossier_ref: &str, entry_ref: &str) -> Result<bool, String> {
         let guard = self
             .dossier
@@ -730,6 +764,58 @@ mod tests {
         assert_eq!(contents, b"original bytes");
 
         fs::remove_dir_all(root).expect("remove synthetic directory");
+    }
+
+    #[test]
+    fn only_discovered_and_safe_failures_can_start_ingestion() {
+        let root = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("create synthetic dossier");
+        fs::write(root.join("brief.txt"), b"synthetic").expect("create synthetic file");
+        let (inventory, indexed) = scan(&root).expect("scan synthetic dossier");
+        let dossier_ref = inventory.dossier_ref.clone();
+        let entry_ref = inventory.entries[0].reference.clone();
+        let state = LocalDossierState::default();
+        state.replace(indexed).expect("store inventory");
+
+        let previous = state
+            .begin_processing(&dossier_ref, &entry_ref)
+            .expect("start discovered file");
+        assert_eq!(previous.status, "discovered");
+        assert_eq!(
+            state.snapshot().expect("snapshot").inventory.entries[0].status,
+            "processing"
+        );
+        assert!(state.begin_processing(&dossier_ref, &entry_ref).is_err());
+
+        state
+            .update_status(&dossier_ref, &entry_ref, "ready", None)
+            .expect("mark file ready");
+        assert!(state.begin_processing(&dossier_ref, &entry_ref).is_err());
+        state
+            .update_status(
+                &dossier_ref,
+                &entry_ref,
+                "failed",
+                Some("outcome_uncertain"),
+            )
+            .expect("mark outcome uncertain");
+        assert!(state.begin_processing(&dossier_ref, &entry_ref).is_err());
+
+        for reason in ["processing_failed", "interrupted"] {
+            state
+                .update_status(&dossier_ref, &entry_ref, "failed", Some(reason))
+                .expect("mark retryable failure");
+            assert_eq!(
+                state
+                    .begin_processing(&dossier_ref, &entry_ref)
+                    .expect("retry safe failure")
+                    .reason
+                    .as_deref(),
+                Some(reason)
+            );
+        }
+
+        fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
     #[test]
