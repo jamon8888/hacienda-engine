@@ -57,6 +57,24 @@ test("a failed file does not prevent following files from being processed", asyn
   assert.deepEqual(started, [0, 1]);
 });
 
+test("a failed final file is complete even when cancellation was requested", async () => {
+  let cancelled = false;
+  const result = await runDossierBatch([{ reference: "last" }], {
+    isCancelled: () => cancelled,
+    onStart: () => {},
+    ingest: async () => {
+      cancelled = true;
+      throw new Error("failed");
+    },
+    onSuccess: () => {},
+    onFailure: () => "processing_failed",
+  });
+
+  assert.equal(result.failed, 1);
+  assert.equal(result.completed, 1);
+  assert.equal(result.stopped, false);
+});
+
 test("uncertain outcomes are counted separately", async () => {
   const result = await runDossierBatch([{ reference: "uncertain" }], {
     isCancelled: () => false,
