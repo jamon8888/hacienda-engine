@@ -207,6 +207,7 @@ const LOCAL_KEY_INIT_LOCK_FILE: &str = "local-key-initialization.lock";
 /// blocking the launch forever.
 const KEY_INIT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY_INIT_LOCK_POLL: Duration = Duration::from_millis(20);
+const LOCAL_DOSSIER_INGESTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const NER_MODEL_DIR_ENV: &str = "HACIENDA_NER_MODEL_DIR";
 const NER_MODEL_APP_DATA_RELATIVE_DIR: &str = "models/gliner2-pii";
 const PINNED_NER_MODEL_ID: &str = "fastino/gliner2-privacy-filter-PII-multi";
@@ -3832,11 +3833,26 @@ async fn pick_local_dossier(
         return Err("Dossier selection was cancelled".to_owned());
     };
     let folder_path = folder.path().to_path_buf();
-    let (inventory, indexed) =
-        tokio::task::spawn_blocking(move || scan_local_dossier(&folder_path))
-            .await
-            .map_err(|_| "Dossier scan worker failed".to_owned())??;
-    persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+    let previous = usable_local_dossier_snapshot(load_local_dossier_snapshot(&documents).await)?;
+    let canonical_root = folder_path
+        .canonicalize()
+        .map_err(|_| "Selected dossier cannot be opened".to_owned())?;
+    let same_root = previous
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.root == canonical_root);
+    let (inventory, indexed) = tokio::task::spawn_blocking(move || {
+        match previous.filter(|snapshot| snapshot.root == canonical_root) {
+            Some(snapshot) => restore_local_dossier(snapshot),
+            None => scan_local_dossier(&folder_path),
+        }
+    })
+    .await
+    .map_err(|_| "Dossier scan worker failed".to_owned())??;
+    if inventory.complete || !same_root {
+        persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+    } else {
+        tracing::warn!("Incomplete dossier rescan was not persisted over the previous snapshot");
+    }
     state.replace(indexed)?;
     Ok(inventory)
 }
@@ -3849,29 +3865,14 @@ async fn restore_local_dossier_command(
 ) -> Result<Option<LocalDossierInventory>, String> {
     require_main_window(&window)?;
     let _operation = state.lock_operations().await;
-    let vault = documents
-        .vault
-        .as_ref()
-        .ok_or_else(|| "Durable local vault is unavailable".to_owned())?;
-    let vault = Arc::clone(vault);
-    let snapshot_bytes = tokio::task::spawn_blocking(move || vault.blocking_lock().dossier_state())
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "Dossier restore read worker failed");
-            "Saved dossier state cannot be opened".to_owned()
-        })?
-        .map_err(|error| {
-            tracing::error!(%error, "Could not authenticate or read encrypted dossier state");
-            "Saved dossier state cannot be opened".to_owned()
-        })?;
-    let Some(snapshot_bytes) = snapshot_bytes else {
+    if let Some(inventory) = state.current_inventory()? {
+        return Ok(Some(inventory));
+    }
+    let Some(snapshot) =
+        usable_local_dossier_snapshot(load_local_dossier_snapshot(&documents).await)?
+    else {
         return Ok(None);
     };
-    let snapshot: LocalDossierSnapshot =
-        serde_json::from_slice(&snapshot_bytes).map_err(|error| {
-            tracing::error!(%error, "Saved dossier state could not be decoded");
-            "Saved dossier state is invalid".to_owned()
-        })?;
     let (inventory, indexed) = tokio::task::spawn_blocking(move || restore_local_dossier(snapshot))
         .await
         .map_err(|error| {
@@ -3882,15 +3883,88 @@ async fn restore_local_dossier_command(
             tracing::error!(%error, "Saved dossier source cannot be restored");
             error
         })?;
-    persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+    if inventory.complete {
+        persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+    } else {
+        tracing::warn!(
+            "Incomplete restored dossier was not persisted over the last complete snapshot"
+        );
+    }
     state.replace(indexed)?;
     Ok(Some(inventory))
+}
+
+#[derive(Debug)]
+enum LocalDossierSnapshotLoadError {
+    Corrupt,
+    Unavailable(String),
+}
+
+fn is_proven_dossier_state_corruption(error: &vault_integration::VaultIntegrationError) -> bool {
+    matches!(
+        error,
+        vault_integration::VaultIntegrationError::SqliteVault(
+            crate::sqlite_vault::VaultError::InvalidReference {
+                field: "dossier_state",
+                reason: "the stored encrypted dossier state is empty or exceeds its size limit"
+                    | "the stored encrypted dossier state failed integrity checks",
+            }
+        )
+    )
+}
+
+fn usable_local_dossier_snapshot(
+    loaded: Result<Option<LocalDossierSnapshot>, LocalDossierSnapshotLoadError>,
+) -> Result<Option<LocalDossierSnapshot>, String> {
+    match loaded {
+        Ok(snapshot) => Ok(snapshot),
+        Err(LocalDossierSnapshotLoadError::Corrupt) => {
+            tracing::warn!("Discarding a proven-corrupt saved dossier snapshot");
+            Ok(None)
+        }
+        Err(LocalDossierSnapshotLoadError::Unavailable(error)) => Err(error),
+    }
+}
+
+async fn load_local_dossier_snapshot(
+    documents: &LocalFullDocumentState,
+) -> Result<Option<LocalDossierSnapshot>, LocalDossierSnapshotLoadError> {
+    let vault = documents.vault.as_ref().ok_or_else(|| {
+        LocalDossierSnapshotLoadError::Unavailable("Durable local vault is unavailable".to_owned())
+    })?;
+    let vault = Arc::clone(vault);
+    let snapshot_bytes = tokio::task::spawn_blocking(move || vault.blocking_lock().dossier_state())
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Dossier restore read worker failed");
+            LocalDossierSnapshotLoadError::Unavailable(
+                "Saved dossier state cannot be opened".to_owned(),
+            )
+        })?
+        .map_err(|error| {
+            if is_proven_dossier_state_corruption(&error) {
+                return LocalDossierSnapshotLoadError::Corrupt;
+            }
+            tracing::error!(%error, "Could not authenticate or read encrypted dossier state");
+            LocalDossierSnapshotLoadError::Unavailable(
+                "Saved dossier state cannot be opened".to_owned(),
+            )
+        })?;
+    snapshot_bytes
+        .map(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|error| {
+                tracing::error!(%error, "Saved dossier state could not be decoded");
+                LocalDossierSnapshotLoadError::Corrupt
+            })
+        })
+        .transpose()
 }
 
 async fn persist_local_dossier_snapshot(
     documents: &LocalFullDocumentState,
     snapshot: &LocalDossierSnapshot,
 ) -> Result<(), String> {
+    // shortcut: each entry transition rewrites the bounded snapshot; move to encrypted per-entry state if large real dossiers make batch time excessive.
     let vault = documents
         .vault
         .as_ref()
@@ -3923,6 +3997,39 @@ async fn persist_local_dossier_snapshot(
         })?
 }
 
+#[derive(Debug)]
+enum DossierIngestFailure {
+    Processing(String),
+    TimedOut,
+}
+
+async fn await_dossier_ingestion<T>(
+    timeout: Duration,
+    ingestion: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, DossierIngestFailure> {
+    match tokio::time::timeout(timeout, ingestion).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(DossierIngestFailure::Processing(error)),
+        Err(_) => Err(DossierIngestFailure::TimedOut),
+    }
+}
+
+#[cfg(test)]
+mod dossier_ingestion_timeout_tests {
+    use super::{await_dossier_ingestion, DossierIngestFailure};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn stalled_ingestion_returns_an_uncertain_timeout() {
+        let result = await_dossier_ingestion(
+            Duration::from_millis(1),
+            std::future::pending::<Result<(), String>>(),
+        )
+        .await;
+        assert!(matches!(result, Err(DossierIngestFailure::TimedOut)));
+    }
+}
+
 #[tauri::command(rename = "ingest-dossier-entry")]
 async fn ingest_dossier_entry(
     window: WebviewWindow,
@@ -3936,14 +4043,7 @@ async fn ingest_dossier_entry(
     let (filename, file) = dossiers
         .open_entry(&request.dossier_ref, &request.entry_ref)
         .await?;
-    let previous = dossiers
-        .snapshot()?
-        .inventory
-        .entries
-        .into_iter()
-        .find(|entry| entry.reference == request.entry_ref)
-        .ok_or_else(|| "Dossier entry is unavailable".to_owned())?;
-    dossiers.update_status(&request.dossier_ref, &request.entry_ref, "processing", None)?;
+    let previous = dossiers.begin_processing(&request.dossier_ref, &request.entry_ref)?;
     if let Err(error) = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await {
         let _ = dossiers.update_status(
             &request.dossier_ref,
@@ -3954,7 +4054,7 @@ async fn ingest_dossier_entry(
         tracing::error!(%error, "Could not persist dossier processing state");
         return Err(error);
     }
-    let result = async {
+    let result = await_dossier_ingestion(LOCAL_DOSSIER_INGESTION_TIMEOUT, async {
         let mut service_guard = state.service().await?;
         let service = service_guard
             .as_mut()
@@ -3971,7 +4071,7 @@ async fn ingest_dossier_entry(
                 }
             })
             .await
-    }
+    })
     .await;
     match result {
         Ok((projection, binding)) => {
@@ -4000,11 +4100,19 @@ async fn ingest_dossier_entry(
             originals.register_original(binding);
             Ok(projection)
         }
-        Err(error) => {
-            let reason = if error == DOSSIER_SOURCE_CHANGED_ERROR {
-                "source_changed"
-            } else {
-                "processing_failed"
+        Err(failure) => {
+            let (reason, error, timed_out) = match failure {
+                DossierIngestFailure::Processing(error)
+                    if error == DOSSIER_SOURCE_CHANGED_ERROR =>
+                {
+                    ("source_changed", error, false)
+                }
+                DossierIngestFailure::Processing(error) => ("processing_failed", error, false),
+                DossierIngestFailure::TimedOut => (
+                    "ingestion_timeout",
+                    "Dossier ingestion timed out after 30 minutes; its outcome is uncertain. Check saved documents before retrying".to_owned(),
+                    true,
+                ),
             };
             dossiers.update_status(
                 &request.dossier_ref,
@@ -4012,7 +4120,9 @@ async fn ingest_dossier_entry(
                 "failed",
                 Some(reason),
             )?;
-            if let Err(persist_error) =
+            if timed_out {
+                tracing::warn!(%error, "Dossier ingestion timed out; recovery will keep the entry non-retryable");
+            } else if let Err(persist_error) =
                 persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
             {
                 tracing::error!(%error, %persist_error, "Ingestion failed and failure state could not be saved");
@@ -4721,6 +4831,35 @@ mod tests {
 
         assert_eq!(result, Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned()));
         assert!(!committed.get());
+    }
+
+    #[test]
+    fn only_proven_dossier_corruption_is_recoverable() {
+        assert!(is_proven_dossier_state_corruption(
+            &vault_integration::VaultIntegrationError::SqliteVault(
+                crate::sqlite_vault::VaultError::InvalidReference {
+                    field: "dossier_state",
+                    reason: "the stored encrypted dossier state failed integrity checks",
+                }
+            )
+        ));
+        assert!(!is_proven_dossier_state_corruption(
+            &vault_integration::VaultIntegrationError::Codec(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid or unauthenticated vault blob",
+            ))
+        ));
+        assert!(
+            usable_local_dossier_snapshot(Err(LocalDossierSnapshotLoadError::Corrupt))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            usable_local_dossier_snapshot(Err(LocalDossierSnapshotLoadError::Unavailable(
+                "vault read failed".to_owned()
+            )))
+            .is_err()
+        );
     }
 
     struct InjectedNerBackend;
