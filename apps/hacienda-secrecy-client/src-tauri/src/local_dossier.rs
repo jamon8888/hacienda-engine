@@ -11,7 +11,7 @@ use std::{
 
 const MAX_DOSSIER_ENTRIES: usize = 20_000;
 const MAX_DOSSIER_DEPTH: usize = 128;
-const TERMINAL_STATUS_RESERVE_PER_ENTRY_BYTES: usize = 16;
+const TERMINAL_STATUS_RESERVE_BYTES: usize = 16;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalDossierEntry {
@@ -387,15 +387,11 @@ fn is_ingestion_eligible(entry: &LocalDossierEntry) -> bool {
 }
 
 fn snapshot_size_limit(inventory: &LocalDossierInventory) -> usize {
-    let eligible_count = inventory
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.kind == "file" && (is_ingestion_eligible(entry) || entry.status == "processing")
-        })
-        .count();
-    let reserve = if inventory.complete {
-        eligible_count.saturating_mul(TERMINAL_STATUS_RESERVE_PER_ENTRY_BYTES)
+    let has_pending_entry = inventory.entries.iter().any(|entry| {
+        entry.kind == "file" && (is_ingestion_eligible(entry) || entry.status == "processing")
+    });
+    let reserve = if inventory.complete && has_pending_entry {
+        TERMINAL_STATUS_RESERVE_BYTES
     } else {
         0
     };
@@ -678,7 +674,7 @@ mod tests {
         ensure_snapshot_fits, entry, is_supported_document, restore, same_file_version, scan,
         signed_ns_since_epoch, snapshot_size_limit, FileFingerprint, IndexedDossier,
         LocalDossierInventory, LocalDossierState, MAX_LOCAL_DOSSIER_STATE_BYTES,
-        TERMINAL_STATUS_RESERVE_PER_ENTRY_BYTES,
+        TERMINAL_STATUS_RESERVE_BYTES,
     };
     use cap_std::{ambient_authority, fs::Dir};
     use std::{
@@ -753,15 +749,15 @@ mod tests {
 
         assert_eq!(
             snapshot_size_limit(&inventory("discovered", None)),
-            MAX_LOCAL_DOSSIER_STATE_BYTES - TERMINAL_STATUS_RESERVE_PER_ENTRY_BYTES
+            MAX_LOCAL_DOSSIER_STATE_BYTES - TERMINAL_STATUS_RESERVE_BYTES
         );
         assert_eq!(
             snapshot_size_limit(&inventory("failed", Some("interrupted"))),
-            MAX_LOCAL_DOSSIER_STATE_BYTES - TERMINAL_STATUS_RESERVE_PER_ENTRY_BYTES
+            MAX_LOCAL_DOSSIER_STATE_BYTES - TERMINAL_STATUS_RESERVE_BYTES
         );
         assert_eq!(
             snapshot_size_limit(&inventory("processing", None)),
-            MAX_LOCAL_DOSSIER_STATE_BYTES - TERMINAL_STATUS_RESERVE_PER_ENTRY_BYTES
+            MAX_LOCAL_DOSSIER_STATE_BYTES - TERMINAL_STATUS_RESERVE_BYTES
         );
         assert_eq!(
             snapshot_size_limit(&inventory("failed", Some("outcome_uncertain"))),
@@ -794,7 +790,7 @@ mod tests {
         };
         assert_eq!(
             snapshot_size_limit(&two_entries),
-            MAX_LOCAL_DOSSIER_STATE_BYTES - 2 * TERMINAL_STATUS_RESERVE_PER_ENTRY_BYTES
+            MAX_LOCAL_DOSSIER_STATE_BYTES - TERMINAL_STATUS_RESERVE_BYTES
         );
 
         let mut incomplete = two_entries;
