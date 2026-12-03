@@ -387,11 +387,15 @@ fn is_ingestion_eligible(entry: &LocalDossierEntry) -> bool {
 }
 
 fn snapshot_size_limit(inventory: &LocalDossierInventory) -> usize {
-    let has_pending_entry = inventory.entries.iter().any(|entry| {
-        entry.kind == "file" && (is_ingestion_eligible(entry) || entry.status == "processing")
-    });
-    let reserve = if inventory.complete && has_pending_entry {
-        TERMINAL_STATUS_RESERVE_BYTES
+    let pending_entries = inventory
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == "file" && (is_ingestion_eligible(entry) || entry.status == "processing")
+        })
+        .count();
+    let reserve = if inventory.complete {
+        pending_entries.saturating_mul(TERMINAL_STATUS_RESERVE_BYTES)
     } else {
         0
     };
@@ -790,7 +794,7 @@ mod tests {
         };
         assert_eq!(
             snapshot_size_limit(&two_entries),
-            MAX_LOCAL_DOSSIER_STATE_BYTES - TERMINAL_STATUS_RESERVE_BYTES
+            MAX_LOCAL_DOSSIER_STATE_BYTES - 2 * TERMINAL_STATUS_RESERVE_BYTES
         );
 
         let mut incomplete = two_entries;

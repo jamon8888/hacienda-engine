@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
+import { isDossierCapacityError } from "./dossier-errors.js";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { Mark, mergeAttributes } from "@tiptap/core";
@@ -387,7 +388,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       };
       setStatus(
         messages[reason] ||
-          (reason?.startsWith("Dossier inventory exceeds the supported encrypted size")
+          (isDossierCapacityError(reason) ||
+          reason?.startsWith("Dossier inventory exceeds the supported encrypted size")
             ? "Ce dossier dépasse la taille maximale prise en charge. Sélectionnez un sous-dossier plus petit."
             : null) ||
           "Impossible d’inventorier ce dossier local. Vérifiez l’accès au dossier et réessayez.",
@@ -451,6 +453,23 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           : `Projection tokenisée chargée : ${entry.relative_path}${next.rag_ready ? "" : " (recherche RAG indisponible)"}.`,
       );
     } catch (error) {
+      if (isDossierCapacityError(error)) {
+        setInventory(
+          (current) =>
+            current && {
+              ...current,
+              entries: current.entries.map((item) =>
+                item.reference === entry.reference
+                  ? { ...item, status: entry.status, reason: entry.reason }
+                  : item,
+              ),
+            },
+        );
+        setStatus(
+          "Dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.",
+        );
+        return;
+      }
       const reason = dossierFailureReason(error);
       setInventory(
         (current) =>
@@ -497,6 +516,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     let needsReview = 0;
     let failed = 0;
     let uncertain = 0;
+    let capacityBlocked = 0;
     for (const [index, entry] of entries.entries()) {
       setStatus(
         `Pipeline Hacienda locale · ${index + 1}/${entries.length} · ${entry.relative_path}`,
@@ -537,6 +557,21 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             },
         );
       } catch (error) {
+        if (isDossierCapacityError(error)) {
+          capacityBlocked = entries.length - index;
+          setInventory(
+            (current) =>
+              current && {
+                ...current,
+                entries: current.entries.map((item) =>
+                  item.reference === entry.reference
+                    ? { ...item, status: entry.status, reason: entry.reason }
+                    : item,
+                ),
+              },
+          );
+          break;
+        }
         failed += 1;
         const reason = dossierFailureReason(error);
         if (reason === "outcome_uncertain") uncertain += 1;
@@ -554,7 +589,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       }
     }
     setStatus(
-      `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertain ? ` dont ${uncertain} résultat(s) incertain(s) à vérifier avant toute relance` : ""}. Recherche RAG facultative.`,
+      `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertain ? ` dont ${uncertain} résultat(s) incertain(s) à vérifier avant toute relance` : ""}${capacityBlocked ? `. ${capacityBlocked} fichier(s) non traité(s) : dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.` : ". Recherche RAG facultative."}`,
     );
     await refreshSavedDocuments();
     setBusy(false);
