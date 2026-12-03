@@ -209,8 +209,12 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [embeddingReady, setEmbeddingReady] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
+  const [workspacePublication, setWorkspacePublication] = useState(null);
+  const [workspaceStateReady, setWorkspaceStateReady] = useState(false);
+  const [workspaceRestoreBusy, setWorkspaceRestoreBusy] = useState(true);
   const [status, setStatus] = useState("");
   const dossierSelectionRef = useRef(0);
+  const [editorRevision, setEditorRevision] = useState(0);
   const editor = useEditor({
     extensions: [StarterKit.configure({ history: true }), SensitiveMark],
     content: { type: "doc", content: [{ type: "paragraph" }] },
@@ -220,16 +224,21 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         "aria-label": "Document tokenisé éditable",
       },
     },
+    onUpdate() {
+      setEditorRevision((revision) => revision + 1);
+    },
   });
 
   useEffect(() => {
-    if (projection && editor)
-      editor.commands.setContent(projection.editor, false);
-  }, [projection, editor]);
+    editor?.setEditable(!busy);
+  }, [editor, busy]);
 
   useEffect(() => {
-    editor?.setEditable(!busy);
-  }, [busy, editor]);
+    if (projection && editor) {
+      editor.commands.setContent(projection.editor, false);
+      setEditorRevision((revision) => revision + 1);
+    }
+  }, [projection, editor]);
 
   useEffect(() => {
     let cancelled = false;
@@ -257,6 +266,27 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           setStatus(
             "Le dernier dossier ne peut pas être rouvert. Sélectionnez à nouveau sa source.",
           );
+      });
+    bridge
+      .getTokenizedWorkspace()
+      .then((publication) => {
+        if (!cancelled) {
+          setWorkspacePublication(publication);
+          setWorkspaceStateReady(true);
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          const detail = typeof error === "string" ? error : error?.message;
+          setStatus(
+            detail
+              ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
+              : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setWorkspaceRestoreBusy(false);
       });
     return () => {
       cancelled = true;
@@ -528,6 +558,62 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     setBusy(false);
   }
 
+  async function publishTokenizedWorkspace() {
+    if (
+      busy ||
+      !projection ||
+      projection.review_required ||
+      !savedProjectionIsCurrent
+    )
+      return;
+    setBusy(true);
+    setStatus("Création d’une copie tokenisée partielle…");
+    try {
+      const publication = await bridge.publishTokenizedWorkspace({
+        documentRef: projection.document_id,
+        versionRef: projection.version_id,
+      });
+      setWorkspacePublication(publication);
+      setStatus(
+        `Copie partielle publiée : ${publication.document_count} document(s), ${publication.excluded_count} exclu(s).`,
+      );
+    } catch {
+      try {
+        const publication = await bridge.getTokenizedWorkspace();
+        setWorkspacePublication(publication);
+        setWorkspaceStateReady(true);
+        setStatus(
+          publication
+            ? "Copie active restaurée après le refus de publication; révocation disponible."
+            : "Publication refusée : aucun document approuvé disponible ou coffre local indisponible.",
+        );
+      } catch {
+        setWorkspaceStateReady(false);
+        setStatus(
+          "Publication refusée et état de la copie impossible à restaurer; actualisez avant de réessayer.",
+        );
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revokePublishedWorkspace() {
+    if (busy || !workspacePublication) return;
+    setBusy(true);
+    try {
+      await bridge.revokeTokenizedWorkspace(workspacePublication.workspace_id);
+      setWorkspacePublication(null);
+      setStatus("Copie tokenisée révoquée.");
+    } catch {
+      setStatus(
+        "Révocation impossible. Supprimez le dossier indiqué manuellement.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function installEmbeddingModel() {
     if (busy) return;
     setBusy(true);
@@ -549,15 +635,25 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function save() {
-    if (!projection || !editor || busy) return;
+    if (!workspaceStateReady || !projection || !editor || busy) return;
     setBusy(true);
     setStatus("");
+    let saved;
     try {
-      const saved = await bridge.saveDocument({
+      saved = await bridge.saveDocument({
         documentRef: projection.document_id,
         versionRef: projection.version_id,
         editor: editor.getJSON(),
       });
+    } catch {
+      setStatus(
+        "Enregistrement non confirmé. Rechargez le document avant de réessayer.",
+      );
+      setBusy(false);
+      return;
+    }
+    if (saved.workspace_revoked) setWorkspacePublication(null);
+    try {
       const next = await bridge.loadDocument({
         documentRef: saved.document_id,
         versionRef: saved.version_id,
@@ -566,12 +662,18 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       setEmbeddingReady(next.rag_ready);
       await refreshSavedDocuments();
       setStatus(
-        saved.idempotent
-          ? "Version déjà enregistrée."
-          : "Nouvelle version tokenisée enregistrée.",
+        saved.workspace_revocation_error
+          ? "Nouvelle version enregistrée, mais l’ancienne copie reste publiée. Révoquez-la ou supprimez-la manuellement."
+          : saved.idempotent
+            ? "Version déjà enregistrée."
+            : "Nouvelle version tokenisée enregistrée.",
       );
     } catch {
-      setStatus("Échec fermé : la version n’a pas été enregistrée.");
+      setStatus(
+        saved.workspace_revocation_error
+          ? "Version enregistrée, mais sa projection n’a pas pu être rechargée et l’ancienne copie reste publiée. Révoquez-la ou supprimez-la manuellement."
+          : "Version enregistrée, mais sa projection n’a pas pu être rechargée.",
+      );
     } finally {
       setBusy(false);
     }
@@ -652,6 +754,15 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     }
   }
 
+  const savedProjectionIsCurrent = useMemo(() => {
+    if (!projection || !editor) return false;
+    try {
+      return editor.state.doc.eq(editor.schema.nodeFromJSON(projection.editor));
+    } catch {
+      return false;
+    }
+  }, [projection, editor, editorRevision]);
+
   return (
     <section
       className="document-workspace"
@@ -697,7 +808,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             type="button"
             onClick={() => void save()}
             disabled={
-              busy || !projection || projection.review_required || !editor
+              busy ||
+              !workspaceStateReady ||
+              !projection ||
+              projection.review_required ||
+              !editor
             }
           >
             Enregistrer une version
@@ -709,6 +824,19 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           >
             Viewer natif
           </button>
+          <button
+            type="button"
+            onClick={() => void publishTokenizedWorkspace()}
+            disabled={
+              busy ||
+              !workspaceStateReady ||
+              !!workspacePublication ||
+              !savedProjectionIsCurrent ||
+              projection?.review_required
+            }
+          >
+            Publier cette sélection (partielle)
+          </button>
         </div>
       </div>
       <p className="status">
@@ -716,6 +844,24 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         d’environ 8 Mio. Une limite atteinte bloque le traitement complet;
         choisissez un sous-dossier si nécessaire.
       </p>
+      {workspacePublication && (
+        <aside className="status" aria-live="polite">
+          <strong>Copie tokenisée partielle</strong>
+          <p>
+            Copie de la version enregistrée à sélectionner manuellement dans
+            Claude Code ou Codex. Cette copie n’isole pas le processus client et
+            ne prouve pas le contrôle de son trafic réseau.
+          </p>
+          <code>{workspacePublication.path}</code>
+          <button
+            type="button"
+            onClick={() => void revokePublishedWorkspace()}
+            disabled={busy}
+          >
+            Révoquer cette copie
+          </button>
+        </aside>
+      )}
       {savedDocuments.length > 0 && (
         <nav
           className="saved-local-documents"
@@ -901,6 +1047,34 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         <p className="status" role="status">
           {status}
         </p>
+      )}
+      {!workspaceStateReady && (
+        <button
+          type="button"
+          disabled={busy || workspaceRestoreBusy}
+          onClick={() => {
+            setWorkspaceRestoreBusy(true);
+            void bridge
+              .getTokenizedWorkspace()
+              .then((publication) => {
+                setWorkspacePublication(publication);
+                setWorkspaceStateReady(true);
+                setStatus("");
+              })
+              .catch((error) => {
+                const detail =
+                  typeof error === "string" ? error : error?.message;
+                setStatus(
+                  detail
+                    ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
+                    : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
+                );
+              })
+              .finally(() => setWorkspaceRestoreBusy(false));
+          }}
+        >
+          Réessayer la restauration de la copie
+        </button>
       )}
       {!projection && (
         <p className="empty-history">
