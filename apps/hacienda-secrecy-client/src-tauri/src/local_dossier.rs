@@ -6,7 +6,10 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 const MAX_DOSSIER_ENTRIES: usize = 20_000;
@@ -58,9 +61,18 @@ pub struct IndexedDossier {
 pub struct LocalDossierState {
     dossier: std::sync::Arc<Mutex<Option<IndexedDossier>>>,
     operations: std::sync::Arc<tokio::sync::Mutex<()>>,
+    recovery_required: Arc<AtomicBool>,
 }
 
 impl LocalDossierState {
+    pub fn mark_recovery_required(&self) {
+        self.recovery_required.store(true, Ordering::Release);
+    }
+
+    pub fn recovery_required(&self) -> bool {
+        self.recovery_required.load(Ordering::Acquire)
+    }
+
     pub async fn lock_operations(&self) -> tokio::sync::OwnedMutexGuard<()> {
         std::sync::Arc::clone(&self.operations).lock_owned().await
     }
@@ -1049,6 +1061,14 @@ mod tests {
             .relative_path,
             "."
         );
+    }
+
+    #[test]
+    fn recovery_flag_records_that_the_session_needs_restart() {
+        let state = LocalDossierState::default();
+        assert!(!state.recovery_required());
+        state.mark_recovery_required();
+        assert!(state.recovery_required());
     }
 
     #[test]
