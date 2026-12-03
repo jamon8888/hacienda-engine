@@ -55,7 +55,9 @@ jobs:
             target: aarch64-apple-darwin
             args: ""
           - name: macos-universal
-            runner: macos-15
+            # Build both slices on Intel: Tesseract's ARM-host SIMD detection
+            # leaves NEON references in the cross-compiled x86_64 slice.
+            runner: macos-15-intel
             target: aarch64-apple-darwin
             args: ""
             universal: true
