@@ -212,6 +212,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [workspacePublication, setWorkspacePublication] = useState(null);
   const [workspaceStateReady, setWorkspaceStateReady] = useState(false);
   const [workspaceRestoreBusy, setWorkspaceRestoreBusy] = useState(true);
+  const [workspaceRestoreError, setWorkspaceRestoreError] = useState("");
   const [status, setStatus] = useState("");
   const dossierSelectionRef = useRef(0);
   const [editorRevision, setEditorRevision] = useState(0);
@@ -273,12 +274,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         if (!cancelled) {
           setWorkspacePublication(publication);
           setWorkspaceStateReady(true);
+          setWorkspaceRestoreError("");
         }
       })
       .catch((error) => {
         if (!cancelled) {
           const detail = typeof error === "string" ? error : error?.message;
-          setStatus(
+          setWorkspaceRestoreError(
             detail
               ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
               : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
@@ -1048,6 +1050,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           {status}
         </p>
       )}
+      {workspaceRestoreError && (
+        <p className="status" role="alert">
+          {workspaceRestoreError}
+        </p>
+      )}
       {!workspaceStateReady && (
         <button
           type="button"
@@ -1059,12 +1066,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
               .then((publication) => {
                 setWorkspacePublication(publication);
                 setWorkspaceStateReady(true);
+                setWorkspaceRestoreError("");
                 setStatus("");
               })
               .catch((error) => {
                 const detail =
                   typeof error === "string" ? error : error?.message;
-                setStatus(
+                setWorkspaceRestoreError(
                   detail
                     ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
                     : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
