@@ -3832,7 +3832,7 @@ async fn pick_local_dossier(
         return Err("Dossier selection was cancelled".to_owned());
     };
     let folder_path = folder.path().to_path_buf();
-    let previous = load_local_dossier_snapshot(&documents).await?;
+    let previous = usable_local_dossier_snapshot(load_local_dossier_snapshot(&documents).await)?;
     let canonical_root = folder_path
         .canonicalize()
         .map_err(|_| "Selected dossier cannot be opened".to_owned())?;
@@ -3867,7 +3867,9 @@ async fn restore_local_dossier_command(
     if let Some(inventory) = state.current_inventory()? {
         return Ok(Some(inventory));
     }
-    let Some(snapshot) = load_local_dossier_snapshot(&documents).await? else {
+    let Some(snapshot) =
+        usable_local_dossier_snapshot(load_local_dossier_snapshot(&documents).await)?
+    else {
         return Ok(None);
     };
     let (inventory, indexed) = tokio::task::spawn_blocking(move || restore_local_dossier(snapshot))
@@ -3891,29 +3893,67 @@ async fn restore_local_dossier_command(
     Ok(Some(inventory))
 }
 
+#[derive(Debug)]
+enum LocalDossierSnapshotLoadError {
+    Corrupt,
+    Unavailable(String),
+}
+
+fn is_proven_dossier_state_corruption(error: &vault_integration::VaultIntegrationError) -> bool {
+    matches!(
+        error,
+        vault_integration::VaultIntegrationError::SqliteVault(
+            crate::sqlite_vault::VaultError::InvalidReference {
+                field: "dossier_state",
+                reason: "the stored encrypted dossier state is empty or exceeds its size limit"
+                    | "the stored encrypted dossier state failed integrity checks",
+            }
+        )
+    )
+}
+
+fn usable_local_dossier_snapshot(
+    loaded: Result<Option<LocalDossierSnapshot>, LocalDossierSnapshotLoadError>,
+) -> Result<Option<LocalDossierSnapshot>, String> {
+    match loaded {
+        Ok(snapshot) => Ok(snapshot),
+        Err(LocalDossierSnapshotLoadError::Corrupt) => {
+            tracing::warn!("Discarding a proven-corrupt saved dossier snapshot");
+            Ok(None)
+        }
+        Err(LocalDossierSnapshotLoadError::Unavailable(error)) => Err(error),
+    }
+}
+
 async fn load_local_dossier_snapshot(
     documents: &LocalFullDocumentState,
-) -> Result<Option<LocalDossierSnapshot>, String> {
-    let vault = documents
-        .vault
-        .as_ref()
-        .ok_or_else(|| "Durable local vault is unavailable".to_owned())?;
+) -> Result<Option<LocalDossierSnapshot>, LocalDossierSnapshotLoadError> {
+    let vault = documents.vault.as_ref().ok_or_else(|| {
+        LocalDossierSnapshotLoadError::Unavailable("Durable local vault is unavailable".to_owned())
+    })?;
     let vault = Arc::clone(vault);
     let snapshot_bytes = tokio::task::spawn_blocking(move || vault.blocking_lock().dossier_state())
         .await
         .map_err(|error| {
             tracing::error!(%error, "Dossier restore read worker failed");
-            "Saved dossier state cannot be opened".to_owned()
+            LocalDossierSnapshotLoadError::Unavailable(
+                "Saved dossier state cannot be opened".to_owned(),
+            )
         })?
         .map_err(|error| {
+            if is_proven_dossier_state_corruption(&error) {
+                return LocalDossierSnapshotLoadError::Corrupt;
+            }
             tracing::error!(%error, "Could not authenticate or read encrypted dossier state");
-            "Saved dossier state cannot be opened".to_owned()
+            LocalDossierSnapshotLoadError::Unavailable(
+                "Saved dossier state cannot be opened".to_owned(),
+            )
         })?;
     snapshot_bytes
         .map(|bytes| {
             serde_json::from_slice(&bytes).map_err(|error| {
                 tracing::error!(%error, "Saved dossier state could not be decoded");
-                "Saved dossier state is invalid".to_owned()
+                LocalDossierSnapshotLoadError::Corrupt
             })
         })
         .transpose()
@@ -4746,6 +4786,35 @@ mod tests {
 
         assert_eq!(result, Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned()));
         assert!(!committed.get());
+    }
+
+    #[test]
+    fn only_proven_dossier_corruption_is_recoverable() {
+        assert!(is_proven_dossier_state_corruption(
+            &vault_integration::VaultIntegrationError::SqliteVault(
+                crate::sqlite_vault::VaultError::InvalidReference {
+                    field: "dossier_state",
+                    reason: "the stored encrypted dossier state failed integrity checks",
+                }
+            )
+        ));
+        assert!(!is_proven_dossier_state_corruption(
+            &vault_integration::VaultIntegrationError::Codec(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid or unauthenticated vault blob",
+            ))
+        ));
+        assert!(
+            usable_local_dossier_snapshot(Err(LocalDossierSnapshotLoadError::Corrupt))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            usable_local_dossier_snapshot(Err(LocalDossierSnapshotLoadError::Unavailable(
+                "vault read failed".to_owned()
+            )))
+            .is_err()
+        );
     }
 
     struct InjectedNerBackend;
