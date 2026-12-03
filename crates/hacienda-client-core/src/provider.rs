@@ -2053,6 +2053,25 @@ mod tests {
     // without placing realistic PII in a provider fixture.
     const PERSON: &str = "<person-fixture>";
     const EMAIL: &str = "<email-fixture>";
+
+    fn consume_request_headers(reader: &mut impl BufRead) -> std::io::Result<()> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                return Ok(());
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_fixture_stops_reading_headers_at_eof() {
+        let mut request = std::io::Cursor::new(b"Host: localhost\r\n".as_slice());
+
+        consume_request_headers(&mut request).expect("consume incomplete request headers");
+
+        assert_eq!(request.position(), request.get_ref().len() as u64);
+    }
     const PERSON_TOKEN: &str = "[PERSON:opaque-1]";
 
     #[derive(Default)]
@@ -2561,11 +2580,7 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().expect("accept gateway request");
             let mut request = BufReader::new(socket.try_clone().expect("clone socket"));
-            let mut line = String::new();
-            while line != "\r\n" {
-                line.clear();
-                request.read_line(&mut line).expect("read request headers");
-            }
+            consume_request_headers(&mut request).expect("read request headers");
             socket
                 .write_all(
                     format!("HTTP/1.1 302 Found\r\nLocation: http://{redirect_target}/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
