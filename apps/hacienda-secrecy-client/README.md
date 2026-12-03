@@ -23,13 +23,18 @@ failures show a content-free fail-closed message.
 
 PII tokens are canonical Tiptap JSON with the `haciendaSensitive` mark and are
 presented with their category as visible text and an accessible label, plus
-distinct border patterns. The `open-original` bridge contract accepts only the
-five opaque references (`document_ref`, `version_ref`, `original_ref`,
-`viewer_ref`, `capability_ref`), but this runtime does not supply references from
-an authorized, expiring, audited original viewer session. Tokenized provider
-responses can instead open in the separate Tauri local viewer, which loads its
-own `?viewer=local` route and requests token-only content from
-`local-viewer-content`. A reveal requires an explicit click and calls
+distinct border patterns. `open-original` accepts five opaque references
+(`document_ref`, `version_ref`, `original_ref`, `viewer_ref`, `capability_ref`)
+and the MIME type. Native code requires the existing authorization and audit
+path before opening a single original-viewer session bound to that document and
+version. The session expires after five minutes and is revoked when its window
+closes. The main renderer receives only an opened status; the viewer reads the
+original through an opaque local URI, and provider commands receive neither the
+viewer capability nor original bytes. Embedded originals currently support
+PDF, DOCX, XLSX, PPTX, PNG, and JPEG; other formats are not rendered in this
+viewer. Tokenized provider responses can also open in the separate Tauri local
+viewer, which loads its own `?viewer=local` route and requests token-only content
+from `local-viewer-content`. A reveal requires an explicit click and calls
 `reveal-local-token` for that token alone; plaintext stays in ephemeral viewer
 state and the window closes on its 59-second local timeout or on session errors.
 The backend exposes no command for loading prior conversations.
