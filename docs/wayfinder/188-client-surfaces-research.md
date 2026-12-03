@@ -59,16 +59,16 @@ Le chemin supportable est une **copie de travail tokenisée**, créée et géré
 
 ## Sources principales
 
-- Anthropic Claude Code Quickstart — https://code.claude.com/docs/en/quickstart
-- Anthropic Claude Code Desktop — https://code.claude.com/docs/en/desktop
-- Anthropic Claude Code environment variables — https://code.claude.com/docs/en/env-vars
-- Anthropic Claude Code cloud sessions — https://code.claude.com/docs/en/claude-code-on-the-web
-- Anthropic Claude Code legal/compliance — https://code.claude.com/docs/en/legal-and-compliance
-- Anthropic Cowork local/cloud behavior — https://support.claude.com/en/articles/15520349-use-claude-cowork-on-web-desktop-and-mobile
-- OpenAI Projects and local projects — https://learn.chatgpt.com/docs/projects
-- OpenAI Codex gateway configuration — https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway
-- OpenAI Codex advanced configuration — https://learn.chatgpt.com/docs/config-file/config-advanced
-- OpenAI Codex Windows sandbox — https://learn.chatgpt.com/docs/windows/windows-sandbox
+- Anthropic Claude Code Quickstart — <https://code.claude.com/docs/en/quickstart>
+- Anthropic Claude Code Desktop — <https://code.claude.com/docs/en/desktop>
+- Anthropic Claude Code environment variables — <https://code.claude.com/docs/en/env-vars>
+- Anthropic Claude Code cloud sessions — <https://code.claude.com/docs/en/claude-code-on-the-web>
+- Anthropic Claude Code legal/compliance — <https://code.claude.com/docs/en/legal-and-compliance>
+- Anthropic Cowork local/cloud behavior — <https://support.claude.com/en/articles/15520349-use-claude-cowork-on-web-desktop-and-mobile>
+- OpenAI Projects and local projects — <https://learn.chatgpt.com/docs/projects>
+- OpenAI Codex gateway configuration — <https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway>
+- OpenAI Codex advanced configuration — <https://learn.chatgpt.com/docs/config-file/config-advanced>
+- OpenAI Codex Windows sandbox — <https://learn.chatgpt.com/docs/windows/windows-sandbox>
 
 ## Revue API Context7 — Tauri / Xberg (2026-11-27)
 
