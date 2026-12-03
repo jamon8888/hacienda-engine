@@ -823,7 +823,7 @@ impl SqliteVault {
                 path: path.display().to_string(),
             });
         }
-        let mut conn = Connection::open_with_flags(
+        let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
