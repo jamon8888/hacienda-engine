@@ -1548,6 +1548,7 @@ impl LocalFullDocumentService {
         &mut self,
         filename: String,
         file: std::fs::File,
+        expected_content_hash: String,
         validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
         ingestion_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
@@ -1557,6 +1558,9 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_file(file).await?;
+        if blake3::hash(&bytes).to_hex().as_str() != expected_content_hash {
+            return Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned());
+        }
         self.ingest_bytes(
             filename,
             expected_mime,
@@ -4155,7 +4159,7 @@ async fn ingest_dossier_entry(
         LOCAL_DOSSIER_WORKER_WAIT_TIMEOUT,
     )
     .await?;
-    let (filename, file) = dossiers
+    let (filename, file, expected_content_hash) = dossiers
         .open_entry(&request.dossier_ref, &request.entry_ref)
         .await?;
     let previous = dossiers.begin_processing(&request.dossier_ref, &request.entry_ref)?;
@@ -4183,6 +4187,7 @@ async fn ingest_dossier_entry(
             .ingest_open_file(
                 filename,
                 file,
+                expected_content_hash,
                 move || {
                     if source_state.entry_unchanged(&dossier_ref, &entry_ref)? {
                         Ok(())

@@ -392,6 +392,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           "Impossible d’ouvrir le dossier sélectionné.",
         "Selected path is not a directory":
           "La sélection n’est pas un dossier.",
+        "Dossier root path must use UTF-8 characters":
+          "Le chemin du dossier doit utiliser uniquement des caractères UTF-8.",
         "Dossier inventory is unavailable":
           "L’inventaire local est indisponible.",
         "Invalid local dossier inventory": "L’inventaire reçu est invalide.",
