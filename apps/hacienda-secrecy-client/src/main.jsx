@@ -887,6 +887,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       await bridge.openOriginal({
         documentRef: projection.document_id,
         versionRef: projection.version_id,
+        dossierRef: projection.dossier_ref,
         originalRef: projection.source.original_ref,
         viewerRef: projection.source.viewer_ref,
         capabilityRef: projection.source.capability_ref,

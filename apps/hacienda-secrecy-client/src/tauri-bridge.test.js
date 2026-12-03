@@ -143,6 +143,7 @@ test("open-original-viewer forwards opaque references and MIME without document 
   await bridge.openOriginal({
     documentRef: "doc-ref",
     versionRef: "version-ref",
+    dossierRef: "dossier-ref",
     originalRef: "original-ref",
     viewerRef: "viewer-ref",
     capabilityRef: "capability-ref",
@@ -155,6 +156,7 @@ test("open-original-viewer forwards opaque references and MIME without document 
       request: {
         document_ref: "doc-ref",
         version_ref: "version-ref",
+        dossier_ref: "dossier-ref",
         original_ref: "original-ref",
         viewer_ref: "viewer-ref",
         capability_ref: "capability-ref",

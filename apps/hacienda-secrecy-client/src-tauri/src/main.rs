@@ -53,6 +53,7 @@ use local_dossier::{
 };
 use original_viewer::{
     permits_viewer_navigation, source_uri, viewer_format, OriginalViewerSessions,
+    ORIGINAL_VIEWER_TTL,
 };
 use team_email::{
     TeamAcceptedJob, TeamAuditResponse, TeamEmailClient, TeamEmailError, TeamIngestRequest,
@@ -86,6 +87,8 @@ use hacienda_rag::{
 struct OpenOriginalRequest {
     document_ref: String,
     version_ref: String,
+    #[serde(default)]
+    dossier_ref: Option<String>,
     original_ref: String,
     viewer_ref: String,
     capability_ref: String,
@@ -101,6 +104,7 @@ struct OpenOriginalResponse {
 struct OriginalBinding {
     document_ref: String,
     version_ref: String,
+    dossier_ref: Option<String>,
     original_ref: String,
     viewer_ref: String,
     capability_ref: String,
@@ -135,6 +139,8 @@ struct DocumentProjectionResponse {
     schema_version: String,
     document_id: String,
     version_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dossier_ref: Option<String>,
     source: DocumentSourceResponse,
     metadata_token_only: serde_json::Value,
     editor: serde_json::Value,
@@ -1510,6 +1516,7 @@ impl LocalFullDocumentService {
                         binding: OriginalBinding {
                             document_ref,
                             version_ref,
+                            dossier_ref: None,
                             original_ref: opaque_reference("orig"),
                             viewer_ref: opaque_reference("viewer"),
                             capability_ref: opaque_reference("cap"),
@@ -1549,7 +1556,7 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_document(&path).await?;
-        self.ingest_bytes(filename, expected_mime, bytes, || Ok(()), None)
+        self.ingest_bytes(filename, expected_mime, bytes, None, || Ok(()), None)
             .await
     }
 
@@ -1557,6 +1564,7 @@ impl LocalFullDocumentService {
         &mut self,
         filename: String,
         file: std::fs::File,
+        dossier_ref: String,
         validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
         ingestion_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
@@ -1570,6 +1578,7 @@ impl LocalFullDocumentService {
             filename,
             expected_mime,
             bytes,
+            Some(dossier_ref),
             validate_before_commit,
             Some(ingestion_permit),
         )
@@ -1581,6 +1590,7 @@ impl LocalFullDocumentService {
         filename: String,
         expected_mime: String,
         bytes: Vec<u8>,
+        dossier_ref: Option<String>,
         validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
         ingestion_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
@@ -1680,6 +1690,7 @@ impl LocalFullDocumentService {
         let binding = OriginalBinding {
             document_ref: document_ref.clone(),
             version_ref: version_ref.clone(),
+            dossier_ref,
             original_ref: opaque_reference("orig"),
             viewer_ref: opaque_reference("viewer"),
             capability_ref: opaque_reference("cap"),
@@ -1735,6 +1746,7 @@ impl LocalFullDocumentService {
         let binding = OriginalBinding {
             document_ref: request.document_ref.clone(),
             version_ref: request.version_ref.clone(),
+            dossier_ref: stored.binding.dossier_ref.clone(),
             original_ref: opaque_reference("orig"),
             viewer_ref: opaque_reference("viewer"),
             capability_ref: opaque_reference("cap"),
@@ -2217,6 +2229,7 @@ fn document_projection(
         schema_version: editor.schema.clone(),
         document_id: editor.document_ref.clone(),
         version_id: editor.version_ref.clone(),
+        dossier_ref: binding.dossier_ref.clone(),
         source: DocumentSourceResponse {
             mime_type: binding.mime_type.clone(),
             original_ref: binding.original_ref.clone(),
@@ -3019,6 +3032,7 @@ impl From<&OpenOriginalRequest> for OriginalBinding {
         Self {
             document_ref: request.document_ref.clone(),
             version_ref: request.version_ref.clone(),
+            dossier_ref: request.dossier_ref.clone(),
             original_ref: request.original_ref.clone(),
             viewer_ref: request.viewer_ref.clone(),
             capability_ref: request.capability_ref.clone(),
@@ -3073,8 +3087,9 @@ impl DesktopOpener for SystemDesktopOpener {
 
 struct OriginalBindingEntry {
     expires_at: Instant,
-    consumed: bool,
 }
+
+const MAX_PENDING_ORIGINAL_BINDINGS: usize = 4096;
 
 struct NativeOriginalViewer {
     bindings: Mutex<HashMap<OriginalBinding, OriginalBindingEntry>>,
@@ -3088,11 +3103,22 @@ impl NativeOriginalViewer {
     }
 
     fn register(&self, binding: OriginalBinding) {
-        self.bindings.lock().expect("binding lock").insert(
+        let mut bindings = self.bindings.lock().expect("binding lock");
+        let now = Instant::now();
+        bindings.retain(|_, entry| entry.expires_at > now);
+        if bindings.len() >= MAX_PENDING_ORIGINAL_BINDINGS {
+            if let Some(oldest) = bindings
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(binding, _)| binding.clone())
+            {
+                bindings.remove(&oldest);
+            }
+        }
+        bindings.insert(
             binding,
             OriginalBindingEntry {
-                expires_at: Instant::now() + Duration::from_secs(300),
-                consumed: false,
+                expires_at: now + ORIGINAL_VIEWER_TTL,
             },
         );
     }
@@ -3120,13 +3146,15 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
             return Err(OriginalViewerError::InvalidRequest);
         }
         let binding = OriginalBinding::from(request);
-        let bindings = self
+        let mut bindings = self
             .bindings
             .lock()
             .map_err(|_| OriginalViewerError::Unavailable)?;
+        let now = Instant::now();
+        bindings.retain(|_, entry| entry.expires_at > now);
         bindings
             .get(&binding)
-            .filter(|entry| !entry.consumed && entry.expires_at > Instant::now())
+            .filter(|entry| entry.expires_at > now)
             .ok_or(OriginalViewerError::Unauthorized)?;
         Ok(())
     }
@@ -3150,18 +3178,14 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
             .bindings
             .lock()
             .map_err(|_| OriginalViewerError::Unavailable)?;
-        let invalid = bindings
-            .get(&binding)
-            .map(|entry| entry.consumed || entry.expires_at <= Instant::now())
-            .unwrap_or(true);
-        if invalid {
-            bindings.remove(&binding);
+        let now = Instant::now();
+        bindings.retain(|_, entry| entry.expires_at > now);
+        let entry = bindings
+            .remove(&binding)
+            .ok_or(OriginalViewerError::Unauthorized)?;
+        if entry.expires_at <= Instant::now() {
             return Err(OriginalViewerError::Unauthorized);
         }
-        let entry = bindings
-            .get_mut(&binding)
-            .ok_or(OriginalViewerError::Unauthorized)?;
-        entry.consumed = true;
         Ok(())
     }
 
@@ -3270,6 +3294,9 @@ async fn open_original_viewer(
     request: OpenOriginalRequest,
 ) -> Result<OpenOriginalResponse, String> {
     require_main_window(&window)?;
+    if viewer_format(&request.mime_type).is_none() {
+        return Err("Original format is not supported by the embedded viewer".to_owned());
+    }
     authorize_and_audit_original(&state, &request).await?;
     let adapter = Arc::clone(&state.adapter);
     let consume_request = request.clone();
@@ -3283,14 +3310,18 @@ async fn open_original_viewer(
         label.clone(),
         request.document_ref,
         request.version_ref,
+        request.dossier_ref,
         request.mime_type,
     )?;
     let format = viewer_format(&session.mime_type).unwrap_or("unsupported");
     let route = format!(
-        "original-viewer.html?session={}&format={}&source={}",
+        "original-viewer.html?session={}&format={}&source={}&tenant=local-full&dossier={}&document={}&version={}",
         session.token,
         format,
         source_uri(&session.token, cfg!(target_os = "windows")),
+        session.dossier_ref.as_deref().unwrap_or("unassigned"),
+        session.document_ref,
+        session.version_ref,
     );
     let dev_origin = cfg!(debug_assertions).then_some("http://127.0.0.1:1420");
     let build = WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::App(route.into()))
@@ -4050,6 +4081,7 @@ async fn ingest_dossier_entry(
             .ingest_open_file(
                 filename,
                 file,
+                request.dossier_ref.clone(),
                 move || {
                     if source_state.entry_unchanged(&dossier_ref, &entry_ref)? {
                         Ok(())
@@ -5494,6 +5526,7 @@ mod tests {
         OpenOriginalRequest {
             document_ref: "doc-opaque".into(),
             version_ref: "version-opaque".into(),
+            dossier_ref: None,
             original_ref: "original-opaque".into(),
             viewer_ref: "viewer-opaque".into(),
             capability_ref: "capability-opaque".into(),
@@ -5557,6 +5590,21 @@ mod tests {
         assert_eq!(
             viewer.consume_original(&request()),
             Err(OriginalViewerError::Unauthorized)
+        );
+        assert!(viewer.bindings.lock().expect("binding lock").is_empty());
+    }
+
+    #[test]
+    fn original_binding_registry_prunes_expired_entries_and_has_a_fixed_limit() {
+        let viewer = NativeOriginalViewer::new();
+        for index in 0..=MAX_PENDING_ORIGINAL_BINDINGS {
+            let mut request = request();
+            request.capability_ref = format!("capability-{index}");
+            viewer.register(OriginalBinding::from(&request));
+        }
+        assert_eq!(
+            viewer.bindings.lock().expect("binding lock").len(),
+            MAX_PENDING_ORIGINAL_BINDINGS
         );
     }
 

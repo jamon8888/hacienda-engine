@@ -6,11 +6,11 @@
 /** @typedef {{ text: string, references: OpaqueTokenReference[] }} TokenizedText */
 /** @typedef {{ conversation_id: string, context_id: string, sequence: number, content: TokenizedText }} ProviderStreamChunk */
 /** @typedef {{ conversation_id: string, context_id: string, chunks: ProviderStreamChunk[] }} ProviderResponse */
-/** @typedef {{ document_ref: string, version_ref: string, original_ref: string, viewer_ref: string, capability_ref: string, mime_type: string }} OpenOriginalRequest */
-/** @typedef {{ documentRef: string, versionRef: string, originalRef: string, viewerRef: string, capabilityRef: string, mimeType: string }} OpenOriginalReferences */
+/** @typedef {{ document_ref: string, version_ref: string, dossier_ref?: string, original_ref: string, viewer_ref: string, capability_ref: string, mime_type: string }} OpenOriginalRequest */
+/** @typedef {{ documentRef: string, versionRef: string, dossierRef?: string, originalRef: string, viewerRef: string, capabilityRef: string, mimeType: string }} OpenOriginalReferences */
 /** @typedef {{ tokenized: TokenizedText, references: OpaqueTokenReference[] }} OpenLocalViewerRequest */
 /** @typedef {{ provider_send_enabled: boolean, detector: "local_model" | "regex_only" }} LocalPiiStatus */
-/** @typedef {{ schema_version: string, document_id: string, version_id: string, source: { mime_type: string, original_ref: string, viewer_ref: string, capability_ref: string }, metadata_token_only: Record<string, unknown>, editor: Record<string, unknown>, search_projection: Record<string, unknown>, provenance: Record<string, unknown>, review_required?: boolean, rag_ready?: boolean }} DocumentProjection */
+/** @typedef {{ schema_version: string, document_id: string, version_id: string, dossier_ref?: string, source: { mime_type: string, original_ref: string, viewer_ref: string, capability_ref: string }, metadata_token_only: Record<string, unknown>, editor: Record<string, unknown>, search_projection: Record<string, unknown>, provenance: Record<string, unknown>, review_required?: boolean, rag_ready?: boolean }} DocumentProjection */
 /** @typedef {{ reference: string, relative_path: string, kind: "file" | "directory" | "link" | "special" | "unknown", status: "discovered" | "excluded" | "failed" | "processing" | "needs_review" | "ready", reason: string | null }} LocalDossierEntry */
 /** @typedef {{ dossier_ref: string, entries: LocalDossierEntry[], complete: boolean }} LocalDossierInventory */
 /** @typedef {{ source_ref: string, mailbox_ref: string, operation: { operation: string }, privacy_mode?: string, dossier_id?: string }} TeamIngestRequest */
@@ -253,6 +253,7 @@ function isDocumentProjection(value) {
     typeof value.schema_version !== "string" ||
     !isOpaqueReference(value.document_id) ||
     !isOpaqueReference(value.version_id) ||
+    (value.dossier_ref !== undefined && !isOpaqueReference(value.dossier_ref)) ||
     !isRecord(value.source) ||
     typeof value.source.mime_type !== "string" ||
     !isOpaqueReference(value.source.original_ref) ||
@@ -915,6 +916,7 @@ export function createRendererBridge(invoke) {
         request: {
           document_ref: references.documentRef,
           version_ref: references.versionRef,
+          ...(references.dossierRef ? { dossier_ref: references.dossierRef } : {}),
           original_ref: references.originalRef,
           viewer_ref: references.viewerRef,
           capability_ref: references.capabilityRef,

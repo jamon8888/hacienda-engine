@@ -666,8 +666,7 @@ pub fn is_supported_document(file_name: &std::ffi::OsStr) -> bool {
         .and_then(std::ffi::OsStr::to_str)
         .is_some_and(|extension| {
             [
-                "pdf", "docx", "xlsx", "pptx", "txt", "md", "markdown", "csv", "json", "png",
-                "jpg", "jpeg",
+                "pdf", "docx", "xlsx", "pptx", "txt", "md", "markdown", "csv", "json",
             ]
             .iter()
             .any(|allowed| extension.eq_ignore_ascii_case(allowed))
@@ -965,14 +964,14 @@ mod tests {
         assert!(is_supported_document(
             Path::new("document.docx").as_os_str()
         ));
-        for extension in [
-            "xlsx", "pptx", "txt", "markdown", "csv", "json", "png", "jpg", "jpeg",
-        ] {
+        for extension in ["xlsx", "pptx", "txt", "markdown", "csv", "json"] {
             assert!(is_supported_document(
                 Path::new(&format!("document.{extension}")).as_os_str()
             ));
         }
-        for extension in ["eml", "msg", "zip", "gif", "webp", "svg"] {
+        for extension in [
+            "png", "jpg", "jpeg", "eml", "msg", "zip", "gif", "webp", "svg",
+        ] {
             assert!(!is_supported_document(
                 Path::new(&format!("document.{extension}")).as_os_str()
             ));

@@ -23,16 +23,19 @@ failures show a content-free fail-closed message.
 
 PII tokens are canonical Tiptap JSON with the `haciendaSensitive` mark and are
 presented with their category as visible text and an accessible label, plus
-distinct border patterns. `open-original` accepts five opaque references
-(`document_ref`, `version_ref`, `original_ref`, `viewer_ref`, `capability_ref`)
-and the MIME type. Native code requires the existing authorization and audit
-path before opening a single original-viewer session bound to that document and
-version. The session expires after five minutes and is revoked when its window
-closes. The main renderer receives only an opened status; the viewer reads the
-original through an opaque local URI, and provider commands receive neither the
-viewer capability nor original bytes. Embedded originals currently support
-PDF, DOCX, XLSX, PPTX, PNG, and JPEG; other formats are not rendered in this
-viewer. Tokenized provider responses can also open in the separate Tauri local
+distinct border patterns. `open-original-viewer` accepts five opaque references
+(`document_ref`, `version_ref`, `original_ref`, `viewer_ref`, `capability_ref`),
+an optional bound dossier reference, and the MIME type. Native code requires the
+existing authorization and audit path before opening a viewer session bound to
+that document and version. The session expires after 60 seconds and is revoked
+when its window closes. The main renderer receives only an opened status; the
+viewer reads the original through an opaque local URI, and provider commands
+receive neither the viewer capability nor original bytes.
+
+Embedded originals currently support PDF, DOCX, and XLSX. PPTX remains tokenized
+until a dedicated viewer passes its validation matrix; images remain excluded
+until OCR and viewer validation passes. EML and other formats are not rendered
+here. Tokenized provider responses can also open in the separate Tauri local
 viewer, which loads its own `?viewer=local` route and requests token-only content
 from `local-viewer-content`. A reveal requires an explicit click and calls
 `reveal-local-token` for that token alone; plaintext stays in ephemeral viewer
@@ -76,5 +79,5 @@ also checks the JavaScript bridge DTO annotations and the shared mark provenance
 union.
 
 The desktop provider runtime remains fail-closed if local detection is not
-complete. `open-original` also fails closed unless a native viewer session has
-registered and authorized the supplied references.
+complete. `open-original-viewer` also fails closed unless a native viewer
+session has registered and authorized the supplied references.

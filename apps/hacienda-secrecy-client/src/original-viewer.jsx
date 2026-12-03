@@ -1,12 +1,17 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { PDFViewer } from "./components/extend/pdf-viewer.jsx";
 import { DocxViewerPreview } from "./components/extend/docx-viewer.jsx";
 import { XlsxViewerPreview } from "./components/extend/xlsx-viewer.jsx";
-import { PptxViewerPreview } from "./components/extend/pptx-viewer.jsx";
 import "./original-viewer.css";
 
-const VIEWER_FORMATS = new Set(["pdf", "docx", "xlsx", "pptx", "image"]);
+const VIEWER_FORMATS = new Set(["pdf", "docx", "xlsx"]);
+
+function displayRef(value) {
+  return typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value)
+    ? value
+    : "non associé";
+}
 
 function resolveViewerSource(value) {
   if (!value) return null;
@@ -26,30 +31,43 @@ function OriginalDocumentViewer() {
   const source = resolveViewerSource(query.get("source"));
   const format = query.get("format");
   const supported = VIEWER_FORMATS.has(format);
+  const tenant = displayRef(query.get("tenant"));
+  const dossierRef = query.get("dossier");
+  const dossier = dossierRef === "unassigned" ? "non associé" : displayRef(dossierRef);
+  const document = displayRef(query.get("document"));
+  const version = displayRef(query.get("version"));
   const [isDark, setIsDark] = useState(false);
+  const [expired, setExpired] = useState(false);
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => setExpired(true), 60_000);
+    return () => window.clearTimeout(timeout);
+  }, []);
 
   return (
     <main className="original-viewer">
       <header className="original-viewer-header">
         <div>
           <h1>Document original · viewer local</h1>
-          <p>Fenêtre humaine dédiée · accès temporaire · fermé par les contrôles de fenêtre</p>
+          <p>Tenant {tenant} · dossier {dossier} · document {document} · version {version}</p>
         </div>
       </header>
       <section className="original-viewer-body" aria-label="Document original en lecture seule">
-        {!supported && <div className="original-viewer-message" role="status">
-          <h2>Format non pris en charge par le viewer intégré</h2>
-          <p>EML, documents hérités et autres formats restent disponibles uniquement via leur projection tokenisée quand Hacienda sait les extraire.</p>
+        {expired && <div className="original-viewer-message" role="status">
+          <h2>Session viewer expirée</h2>
+          <p>Fermez cette fenêtre puis rouvrez le document depuis Hacienda.</p>
         </div>}
-        {supported && !source && <div className="original-viewer-message" role="alert">
+        {!expired && !supported && <div className="original-viewer-message" role="status">
+          <h2>Format non pris en charge par le viewer intégré</h2>
+          <p>PPTX, images et EML restent exclus ou en aperçu tokenisé jusqu’à validation de leur matrice OCR et viewer.</p>
+        </div>}
+        {!expired && supported && !source && <div className="original-viewer-message" role="alert">
           <h2>Session viewer invalide</h2>
           <p>Fermez cette fenêtre puis rouvrez le document depuis Hacienda.</p>
         </div>}
-        {format === "pdf" && source && <PDFViewer src={source} showDownload={false} showUpload={false} className="h-full" />}
-        {format === "docx" && source && <DocxViewerPreview src={source} fileName="document.docx" isDark={isDark} onIsDarkChange={setIsDark} showDownload={false} showUpload={false} className="h-full" />}
-        {format === "xlsx" && source && <XlsxViewerPreview src={source} fileName="document.xlsx" isDark={isDark} onIsDarkChange={setIsDark} showDownload={false} showUpload={false} className="h-full" />}
-        {format === "pptx" && source && <PptxViewerPreview src={source} fileName="document.pptx" showDownload={false} showUpload={false} className="h-full" />}
-        {format === "image" && source && <div className="grid h-full place-items-center overflow-auto p-4"><img src={source} alt="Document image original" className="max-h-full max-w-full object-contain" onContextMenu={(event) => event.preventDefault()} /></div>}
+        {!expired && format === "pdf" && source && <PDFViewer src={source} showDownload={false} showUpload={false} className="h-full" />}
+        {!expired && format === "docx" && source && <DocxViewerPreview src={source} fileName="document.docx" isDark={isDark} onIsDarkChange={setIsDark} showDownload={false} showUpload={false} className="h-full" />}
+        {!expired && format === "xlsx" && source && <XlsxViewerPreview src={source} fileName="document.xlsx" isDark={isDark} onIsDarkChange={setIsDark} showDownload={false} showUpload={false} className="h-full" />}
       </section>
     </main>
   );

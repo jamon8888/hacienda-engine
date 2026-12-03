@@ -8,7 +8,7 @@ use std::{
 use tauri::http::{header, Method, Request, Response, StatusCode};
 use tokio::sync::Mutex as AsyncMutex;
 
-const SESSION_TTL: Duration = Duration::from_secs(5 * 60);
+pub const ORIGINAL_VIEWER_TTL: Duration = Duration::from_secs(60);
 const VIEWER_SCHEME: &str = "hacienda-viewer";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +17,7 @@ pub struct OriginalViewerSession {
     pub window_label: String,
     pub document_ref: String,
     pub version_ref: String,
+    pub dossier_ref: Option<String>,
     pub mime_type: String,
     expires_at: Instant,
 }
@@ -32,11 +33,15 @@ impl OriginalViewerSessionRegistry {
         window_label: String,
         document_ref: String,
         version_ref: String,
+        dossier_ref: Option<String>,
         mime_type: String,
     ) -> Result<OriginalViewerSession, String> {
         if !window_label.starts_with("original-viewer-")
             || !is_opaque_ref(&document_ref)
             || !is_opaque_ref(&version_ref)
+            || dossier_ref
+                .as_ref()
+                .is_some_and(|value| !is_opaque_ref(value))
             || mime_type.is_empty()
             || mime_type.len() > 128
         {
@@ -47,8 +52,9 @@ impl OriginalViewerSessionRegistry {
             window_label,
             document_ref,
             version_ref,
+            dossier_ref,
             mime_type,
-            expires_at: Instant::now() + SESSION_TTL,
+            expires_at: Instant::now() + ORIGINAL_VIEWER_TTL,
         };
         self.sessions
             .lock()
@@ -160,6 +166,9 @@ impl OriginalViewerSessions {
         if read_result.is_err() {
             return empty_response(StatusCode::NOT_FOUND);
         }
+        if let Err(status) = self.registry.resolve(window_label, token) {
+            return empty_response(status);
+        }
         response_for_bytes(&session, &request, &original)
     }
 }
@@ -169,8 +178,6 @@ pub fn viewer_format(mime: &str) -> Option<&'static str> {
         "application/pdf" => Some("pdf"),
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Some("docx"),
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some("xlsx"),
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => Some("pptx"),
-        "image/png" | "image/jpeg" => Some("image"),
         _ => None,
     }
 }
@@ -333,6 +340,7 @@ mod tests {
                 "original-viewer-test".into(),
                 "doc_123".into(),
                 "ver_456".into(),
+                Some("dossier_789".into()),
                 "application/pdf".into(),
             )
             .expect("session")
@@ -367,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn mime_routing_is_allowlisted_for_extend_viewers_and_raster_images() {
+    fn mime_routing_is_allowlisted_until_unvalidated_viewers_pass_their_proof_matrix() {
         assert_eq!(viewer_format("application/pdf"), Some("pdf"));
         assert_eq!(
             viewer_format(
@@ -383,10 +391,10 @@ mod tests {
             viewer_format(
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             ),
-            Some("pptx")
+            None
         );
-        assert_eq!(viewer_format("image/jpeg"), Some("image"));
-        assert_eq!(viewer_format("image/png"), Some("image"));
+        assert_eq!(viewer_format("image/jpeg"), None);
+        assert_eq!(viewer_format("image/png"), None);
         assert_eq!(viewer_format("image/gif"), None);
         assert_eq!(viewer_format("message/rfc822"), None);
         assert_eq!(viewer_format("image/svg+xml"), None);
