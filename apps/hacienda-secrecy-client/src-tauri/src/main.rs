@@ -213,6 +213,14 @@ const LOCAL_EMBEDDING_COLLECTION: &str = "documents-multilingual-v1";
 const DOSSIER_SOURCE_CHANGED_ERROR: &str =
     "Dossier source changed while it was processed; scan the folder again before retrying";
 
+fn commit_if_source_unchanged<T>(
+    validate: impl FnOnce() -> Result<(), String>,
+    commit: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    validate()?;
+    commit()
+}
+
 // The asset allowlist now lives in `model-assets/registry.json`, shared with
 // Studio's `model-digests.ts` and `hacienda-core`'s native loader through
 // `hacienda-model-assets`. Runtime validation deliberately does not trust a
@@ -1512,7 +1520,7 @@ impl LocalFullDocumentService {
         &mut self,
         filename: String,
         file: std::fs::File,
-        validate_before_commit: impl Fn() -> Result<(), String> + Send + Sync,
+        validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         if !is_supported_document(std::ffi::OsStr::new(&filename)) {
             return Err("Selected document format is outside the local v1 allowlist".to_owned());
@@ -1529,7 +1537,7 @@ impl LocalFullDocumentService {
         filename: String,
         expected_mime: String,
         bytes: Vec<u8>,
-        validate_before_commit: impl Fn() -> Result<(), String> + Send + Sync,
+        validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         let detected_mime = xberg::detect_mime_type_from_bytes(&bytes)
             .map_err(|_| "Selected document format could not be identified".to_owned())?;
@@ -1568,27 +1576,29 @@ impl LocalFullDocumentService {
         // Commit to vault if available
         if let Some(vault) = &self.vault {
             let guard = Arc::clone(vault).lock_owned().await;
-            validate_before_commit()?;
             let ingest_bytes = bytes.clone();
             let ingest_projection = projection_json.clone();
             let ingest_document_ref = document_ref.clone();
             let ingest_version_ref = version_ref.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 let mut guard = guard;
-                guard.ingest_document(crate::vault_integration::VaultIngest {
-                    document_bytes: &ingest_bytes,
-                    projection: &ingest_projection,
-                    document_ref: &ingest_document_ref,
-                    version_ref: &ingest_version_ref,
-                    parent_version: None,
-                    expected_active_version: None,
-                    review_required,
-                    index_collection: LOCAL_EMBEDDING_COLLECTION,
+                commit_if_source_unchanged(validate_before_commit, || {
+                    guard
+                        .ingest_document(crate::vault_integration::VaultIngest {
+                            document_bytes: &ingest_bytes,
+                            projection: &ingest_projection,
+                            document_ref: &ingest_document_ref,
+                            version_ref: &ingest_version_ref,
+                            parent_version: None,
+                            expected_active_version: None,
+                            review_required,
+                            index_collection: LOCAL_EMBEDDING_COLLECTION,
+                        })
+                        .map_err(|error| format!("Vault ingest failed: {error}"))
                 })
             })
             .await
-            .map_err(|_| "Local vault ingest worker failed".to_owned())?
-            .map_err(|error| format!("Vault ingest failed: {error}"))?;
+            .map_err(|_| "Local vault ingest worker failed".to_owned())??;
 
             // Verify the commit
             assert_eq!(outcome.document_ref, document_ref);
@@ -3925,9 +3935,12 @@ async fn ingest_dossier_entry(
         let service = service_guard
             .as_mut()
             .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
+        let source_state = (*dossiers).clone();
+        let dossier_ref = request.dossier_ref.clone();
+        let entry_ref = request.entry_ref.clone();
         service
-            .ingest_open_file(filename, file, || {
-                if dossiers.entry_unchanged(&request.dossier_ref, &request.entry_ref)? {
+            .ingest_open_file(filename, file, move || {
+                if source_state.entry_unchanged(&dossier_ref, &entry_ref)? {
                     Ok(())
                 } else {
                     Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned())
@@ -4532,6 +4545,21 @@ mod tests {
     use xberg::text::ner::NerBackend;
     use xberg::types::entity::{Entity, EntityCategory};
     use xberg::Result as XbergResult;
+
+    #[test]
+    fn changed_dossier_source_prevents_vault_commit() {
+        let committed = std::cell::Cell::new(false);
+        let result = commit_if_source_unchanged(
+            || Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned()),
+            || {
+                committed.set(true);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned()));
+        assert!(!committed.get());
+    }
 
     struct InjectedNerBackend;
 

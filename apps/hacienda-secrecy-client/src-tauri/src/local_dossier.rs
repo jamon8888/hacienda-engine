@@ -52,9 +52,9 @@ pub struct IndexedDossier {
     fingerprints: HashMap<String, FileFingerprint>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LocalDossierState {
-    dossier: Mutex<Option<IndexedDossier>>,
+    dossier: std::sync::Arc<Mutex<Option<IndexedDossier>>>,
     operations: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
