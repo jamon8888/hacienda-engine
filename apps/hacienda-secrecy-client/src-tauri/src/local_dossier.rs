@@ -7,7 +7,10 @@ use std::{
     fs,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 const MAX_DOSSIER_ENTRIES: usize = 20_000;
@@ -61,9 +64,18 @@ pub struct IndexedDossier {
 pub struct LocalDossierState {
     dossier: std::sync::Arc<Mutex<Option<IndexedDossier>>>,
     operations: std::sync::Arc<tokio::sync::Mutex<()>>,
+    recovery_required: Arc<AtomicBool>,
 }
 
 impl LocalDossierState {
+    pub fn mark_recovery_required(&self) {
+        self.recovery_required.store(true, Ordering::Release);
+    }
+
+    pub fn recovery_required(&self) -> bool {
+        self.recovery_required.load(Ordering::Acquire)
+    }
+
     pub async fn lock_operations(&self) -> tokio::sync::OwnedMutexGuard<()> {
         std::sync::Arc::clone(&self.operations).lock_owned().await
     }
@@ -1149,14 +1161,29 @@ mod tests {
     }
 
     #[test]
+    fn recovery_flag_records_that_the_session_needs_restart() {
+        let state = LocalDossierState::default();
+        assert!(!state.recovery_required());
+        state.mark_recovery_required();
+        assert!(state.recovery_required());
+    }
+
+    #[test]
     fn restore_keeps_refs_and_completed_states_but_marks_changed_or_interrupted_files() {
         let root = std::env::temp_dir().join(format!("hacienda-dossier-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).expect("create synthetic dossier");
         let source = root.join("brief.txt");
         fs::write(&source, b"first version").expect("create synthetic file");
+        fs::write(root.join("notes.md"), b"second file").expect("create second file");
 
         let (inventory, indexed) = scan(&root).expect("scan synthetic dossier");
-        let entry_ref = inventory.entries[0].reference.clone();
+        let entry_ref = inventory
+            .entries
+            .iter()
+            .find(|entry| entry.relative_path == "brief.txt")
+            .expect("active entry")
+            .reference
+            .clone();
         let dossier_ref = inventory.dossier_ref.clone();
         let state = LocalDossierState::default();
         state.replace(indexed).expect("store inventory");
@@ -1184,11 +1211,19 @@ mod tests {
             .expect("set in-progress state");
         let (interrupted, _) = restore(state.snapshot().expect("snapshot in-progress dossier"))
             .expect("restore interrupted dossier");
-        assert_eq!(interrupted.entries[0].status, "failed");
-        assert_eq!(
-            interrupted.entries[0].reason.as_deref(),
-            Some("outcome_uncertain")
-        );
+        let active = interrupted
+            .entries
+            .iter()
+            .find(|entry| entry.reference == changed_ref)
+            .expect("active entry");
+        let unprocessed = interrupted
+            .entries
+            .iter()
+            .find(|entry| entry.relative_path == "notes.md")
+            .expect("unprocessed entry");
+        assert_eq!(active.status, "failed");
+        assert_eq!(active.reason.as_deref(), Some("outcome_uncertain"));
+        assert_eq!(unprocessed.status, "discovered");
 
         drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");

@@ -969,6 +969,24 @@ impl SqliteVault {
         &mut self,
         commit: &VersionCommit<'_>,
     ) -> Result<CommitOutcome, VaultError> {
+        self.commit_version_inner(commit, None)
+    }
+
+    /// Commit a document version and its encrypted dossier snapshot atomically.
+    pub fn commit_version_with_dossier_state(
+        &mut self,
+        commit: &VersionCommit<'_>,
+        encrypted_dossier_state: &[u8],
+    ) -> Result<CommitOutcome, VaultError> {
+        validate_dossier_state(encrypted_dossier_state)?;
+        self.commit_version_inner(commit, Some(encrypted_dossier_state))
+    }
+
+    fn commit_version_inner(
+        &mut self,
+        commit: &VersionCommit<'_>,
+        encrypted_dossier_state: Option<&[u8]>,
+    ) -> Result<CommitOutcome, VaultError> {
         self.validate_commit(commit)?;
 
         let tx = self
@@ -1125,6 +1143,10 @@ impl SqliteVault {
                 commit.audit_entry.timestamp,
             ],
         )?;
+
+        if let Some(encrypted) = encrypted_dossier_state {
+            upsert_dossier_state(&tx, encrypted)?;
+        }
 
         tx.commit()?;
 
@@ -1344,23 +1366,11 @@ impl SqliteVault {
 
     /// Persist the encrypted, single active dossier snapshot.
     pub fn save_dossier_state(&mut self, encrypted: &[u8]) -> Result<(), VaultError> {
-        if encrypted.is_empty() || encrypted.len() > MAX_DOSSIER_STATE_BYTES {
-            return Err(VaultError::InvalidReference {
-                field: "dossier_state",
-                reason: "the encrypted dossier state is empty or exceeds its size limit",
-            });
-        }
+        validate_dossier_state(encrypted)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO dossier_state (id, encrypted_state, state_len, state_sha256, updated_at_ms)
-             VALUES (1, ?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET encrypted_state = excluded.encrypted_state,
-                 state_len = excluded.state_len, state_sha256 = excluded.state_sha256,
-                 updated_at_ms = excluded.updated_at_ms",
-            params![encrypted, encrypted.len() as i64, sha256_hex(encrypted), now_ms()],
-        )?;
+        upsert_dossier_state(&tx, encrypted)?;
         tx.commit()?;
         Ok(())
     }
@@ -1690,6 +1700,33 @@ fn verify_connection_settings(conn: &Connection) -> Result<(), VaultError> {
             found: foreign_keys.to_string(),
         });
     }
+    Ok(())
+}
+
+fn validate_dossier_state(encrypted: &[u8]) -> Result<(), VaultError> {
+    if encrypted.is_empty() || encrypted.len() > MAX_DOSSIER_STATE_BYTES {
+        return Err(VaultError::InvalidReference {
+            field: "dossier_state",
+            reason: "the encrypted dossier state is empty or exceeds its size limit",
+        });
+    }
+    Ok(())
+}
+
+fn upsert_dossier_state(tx: &Transaction<'_>, encrypted: &[u8]) -> Result<(), VaultError> {
+    tx.execute(
+        "INSERT INTO dossier_state (id, encrypted_state, state_len, state_sha256, updated_at_ms)
+         VALUES (1, ?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET encrypted_state = excluded.encrypted_state,
+             state_len = excluded.state_len, state_sha256 = excluded.state_sha256,
+             updated_at_ms = excluded.updated_at_ms",
+        params![
+            encrypted,
+            encrypted.len() as i64,
+            sha256_hex(encrypted),
+            now_ms()
+        ],
+    )?;
     Ok(())
 }
 

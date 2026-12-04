@@ -229,6 +229,35 @@ impl VaultIntegration {
         &mut self,
         input: VaultIngest<'_>,
     ) -> Result<CommitOutcome, VaultIntegrationError> {
+        self.ingest_document_inner(input, None)
+    }
+
+    pub fn ingest_document_with_dossier_state(
+        &mut self,
+        input: VaultIngest<'_>,
+        dossier_state: &[u8],
+    ) -> Result<CommitOutcome, VaultIntegrationError> {
+        if dossier_state.len() > MAX_LOCAL_DOSSIER_STATE_BYTES {
+            return Err(VaultIntegrationError::PlaintextTooLarge {
+                limit: MAX_LOCAL_DOSSIER_STATE_BYTES,
+                actual: dossier_state.len(),
+            });
+        }
+        let identity = self.dossier_state_identity();
+        let encrypted = encode_blob(
+            dossier_state,
+            &identity,
+            self.key_resolver.key(),
+            MAX_LOCAL_DOSSIER_STATE_BYTES,
+        )?;
+        self.ingest_document_inner(input, Some(&encrypted))
+    }
+
+    fn ingest_document_inner(
+        &mut self,
+        input: VaultIngest<'_>,
+        encrypted_dossier_state: Option<&[u8]>,
+    ) -> Result<CommitOutcome, VaultIntegrationError> {
         let VaultIngest {
             document_bytes,
             projection,
@@ -300,7 +329,12 @@ impl VaultIntegration {
             audit_entry: &audit_entry,
         };
 
-        let outcome = self.vault.commit_version(&commit)?;
+        let outcome = match encrypted_dossier_state {
+            Some(state) => self
+                .vault
+                .commit_version_with_dossier_state(&commit, state)?,
+            None => self.vault.commit_version(&commit)?,
+        };
 
         Ok(outcome)
     }
@@ -1412,6 +1446,85 @@ mod tests {
                 .unwrap()
                 .index_state,
             "indexed"
+        );
+    }
+
+    #[test]
+    fn dossier_snapshot_and_document_commit_atomically() {
+        let dir = tempdir().unwrap();
+        let snapshot = br#"{"status":"ready"}"#;
+        let mut integration = VaultIntegration::open(
+            dir.path(),
+            test_key_resolver(),
+            "install-test".to_string(),
+            "vault-test".to_string(),
+            "tenant-test".to_string(),
+            "test-config-hash".to_string(),
+            VaultLimits::default(),
+        )
+        .unwrap();
+
+        integration
+            .ingest_document_with_dossier_state(
+                VaultIngest {
+                    document_bytes: b"synthetic original",
+                    projection: "token-only projection",
+                    document_ref: "doc-test",
+                    version_ref: "ver-test",
+                    parent_version: None,
+                    expected_active_version: None,
+                    review_required: false,
+                    index_collection: "documents",
+                },
+                snapshot,
+            )
+            .unwrap();
+        assert_eq!(
+            integration.dossier_state().unwrap().unwrap().as_slice(),
+            snapshot
+        );
+
+        let failed = integration.ingest_document_with_dossier_state(
+            VaultIngest {
+                document_bytes: b"duplicate original",
+                projection: "other projection",
+                document_ref: "doc-duplicate",
+                version_ref: "ver-test",
+                parent_version: None,
+                expected_active_version: None,
+                review_required: false,
+                index_collection: "documents",
+            },
+            br#"{"status":"failed"}"#,
+        );
+        assert!(failed.is_err());
+        assert_eq!(
+            integration.dossier_state().unwrap().unwrap().as_slice(),
+            snapshot
+        );
+        assert_eq!(
+            integration.active_documents().unwrap(),
+            vec![("doc-test".to_owned(), "ver-test".to_owned())]
+        );
+        drop(integration);
+
+        let reopened = VaultIntegration::open(
+            dir.path(),
+            test_key_resolver(),
+            "install-test".to_string(),
+            "vault-test".to_string(),
+            "tenant-test".to_string(),
+            "test-config-hash".to_string(),
+            VaultLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.active_documents().unwrap(),
+            vec![("doc-test".to_owned(), "ver-test".to_owned())]
+        );
+        assert_eq!(
+            reopened.dossier_state().unwrap().unwrap().as_slice(),
+            snapshot
         );
     }
 
