@@ -167,6 +167,10 @@ jobs:
         working-directory: apps/hacienda-secrecy-client
         run: npm run build
 
+      - name: Check frontend and unit tests
+        working-directory: apps/hacienda-secrecy-client
+        run: npm run check
+
       # The Tauri host is a separate workspace, so root workspace tests do not cover it.
       - name: Test secrecy client (native runners)
         if: matrix.name == 'macos-arm64' || matrix.name == 'windows-x86_64'
