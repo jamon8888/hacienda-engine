@@ -1078,7 +1078,9 @@ mod tests {
                 Path::new(&format!("document.{extension}")).as_os_str()
             ));
         }
-        for extension in ["png", "jpg", "jpeg", "eml", "msg", "zip"] {
+        for extension in [
+            "png", "jpg", "jpeg", "eml", "msg", "zip", "gif", "webp", "svg",
+        ] {
             assert!(!is_supported_document(
                 Path::new(&format!("document.{extension}")).as_os_str()
             ));

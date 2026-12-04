@@ -6,11 +6,11 @@
 /** @typedef {{ text: string, references: OpaqueTokenReference[] }} TokenizedText */
 /** @typedef {{ conversation_id: string, context_id: string, sequence: number, content: TokenizedText }} ProviderStreamChunk */
 /** @typedef {{ conversation_id: string, context_id: string, chunks: ProviderStreamChunk[] }} ProviderResponse */
-/** @typedef {{ document_ref: string, version_ref: string, original_ref: string, viewer_ref: string, capability_ref: string }} OpenOriginalRequest */
-/** @typedef {{ documentRef: string, versionRef: string, originalRef: string, viewerRef: string, capabilityRef: string }} OpenOriginalReferences */
+/** @typedef {{ document_ref: string, version_ref: string, dossier_ref?: string, original_ref: string, viewer_ref: string, capability_ref: string, mime_type: string }} OpenOriginalRequest */
+/** @typedef {{ documentRef: string, versionRef: string, dossierRef?: string, originalRef: string, viewerRef: string, capabilityRef: string, mimeType: string }} OpenOriginalReferences */
 /** @typedef {{ tokenized: TokenizedText, references: OpaqueTokenReference[] }} OpenLocalViewerRequest */
 /** @typedef {{ provider_send_enabled: boolean, detector: "local_model" | "regex_only" }} LocalPiiStatus */
-/** @typedef {{ schema_version: string, document_id: string, version_id: string, source: { mime_type: string, original_ref: string, viewer_ref: string, capability_ref: string }, metadata_token_only: Record<string, unknown>, editor: Record<string, unknown>, search_projection: Record<string, unknown>, provenance: Record<string, unknown>, review_required?: boolean, rag_ready?: boolean }} DocumentProjection */
+/** @typedef {{ schema_version: string, document_id: string, version_id: string, dossier_ref?: string, source: { mime_type: string, original_ref: string, viewer_ref: string, capability_ref: string }, metadata_token_only: Record<string, unknown>, editor: Record<string, unknown>, search_projection: Record<string, unknown>, provenance: Record<string, unknown>, review_required?: boolean, rag_ready?: boolean }} DocumentProjection */
 /** @typedef {{ reference: string, relative_path: string, kind: "file" | "directory" | "link" | "special" | "unknown", status: "discovered" | "excluded" | "failed" | "processing" | "needs_review" | "ready", reason: string | null }} LocalDossierEntry */
 /** @typedef {{ dossier_ref: string, entries: LocalDossierEntry[], complete: boolean }} LocalDossierInventory */
 /** @typedef {{ source_ref: string, mailbox_ref: string, operation: { operation: string }, privacy_mode?: string, dossier_id?: string }} TeamIngestRequest */
@@ -20,7 +20,7 @@
 /** @typedef {{ capability_ref: string }} TeamViewerActionRequest */
 /** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | { dossier_ref: string, entry_ref: string } | { document_ref: string, version_ref: string } | { workspace_id: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
 /** @typedef {{ title_token_only: string, content_token_only: string, ordinal: number, score: number }} LocalSearchResult */
-/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "restore-local-dossier" | "ingest-dossier-entry" | "publish-tokenized-workspace" | "get-tokenized-workspace" | "revoke-tokenized-workspace" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
+/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original-viewer" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "restore-local-dossier" | "ingest-dossier-entry" | "publish-tokenized-workspace" | "get-tokenized-workspace" | "revoke-tokenized-workspace" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
 /** @typedef {{ workspace_id: string, path: string, document_count: number, excluded_count: number, partial: true, document_ref: string, version_ref: string }} TokenWorkspacePublication */
 /** @typedef {{ sequence: number, text: string, references: OpaqueTokenReference[] }} TokenizedChunk */
 /** @typedef {{ source_ref: string, mailbox_refs: string[] }} TeamEmailSource */
@@ -253,6 +253,7 @@ function isDocumentProjection(value) {
     typeof value.schema_version !== "string" ||
     !isOpaqueReference(value.document_id) ||
     !isOpaqueReference(value.version_id) ||
+    (value.dossier_ref !== undefined && !isOpaqueReference(value.dossier_ref)) ||
     !isRecord(value.source) ||
     typeof value.source.mime_type !== "string" ||
     !isOpaqueReference(value.source.original_ref) ||
@@ -354,7 +355,7 @@ function readLocalDossierInventory(response) {
     }
     return {
       reference: entry.reference,
-      relative_path: entry.relative_path,
+      relative_path: entry.relative_path.replace(/\\/g, "/"),
       kind: entry.kind,
       status: entry.status,
       reason: entry.reason,
@@ -365,6 +366,15 @@ function readLocalDossierInventory(response) {
     entries,
     complete: response.complete,
   };
+}
+
+/** @param {LocalDossierEntry[]} entries @param {string} folderPath */
+export function listDossierFolder(entries, folderPath = "") {
+  const prefix = folderPath ? `${folderPath}/` : "";
+  return entries.filter((entry) => {
+    if (!entry.relative_path.startsWith(prefix) || entry.relative_path === folderPath) return false;
+    return !entry.relative_path.slice(prefix.length).includes("/");
+  });
 }
 
 /**
@@ -902,13 +912,15 @@ export function createRendererBridge(invoke) {
       return response;
     },
     async openOriginal(references) {
-      await invoke("open-original", {
+      await invoke("open-original-viewer", {
         request: {
           document_ref: references.documentRef,
           version_ref: references.versionRef,
+          ...(references.dossierRef ? { dossier_ref: references.dossierRef } : {}),
           original_ref: references.originalRef,
           viewer_ref: references.viewerRef,
           capability_ref: references.capabilityRef,
+          mime_type: references.mimeType,
         },
       });
     },

@@ -393,6 +393,46 @@ pub fn decode_blob_into(
     Ok(())
 }
 
+/// Read the plaintext length after authenticating the header through the first
+/// chunk tag, without allocating or returning the complete plaintext.
+pub fn authenticated_blob_len(
+    blob: &[u8],
+    expected: &BlobIdentity<'_>,
+    key: &Zeroizing<[u8; 32]>,
+    maximum_plaintext: usize,
+) -> io::Result<usize> {
+    if blob.len() > ciphertext_ceiling(maximum_plaintext)? {
+        return Err(limit_error("vault ciphertext exceeds limit"));
+    }
+    let mut cursor = io::Cursor::new(blob);
+    let (header, length, count) = read_header(&mut cursor, expected)?;
+    let plaintext_len = usize::try_from(length).map_err(|_| invalid())?;
+    if plaintext_len > maximum_plaintext {
+        return Err(limit_error("vault plaintext exceeds limit"));
+    }
+    let size = chunk_len(length, 0);
+    let mut nonce = [0; NONCE_SIZE];
+    cursor.read_exact(&mut nonce).map_err(|_| invalid())?;
+    let mut encrypted = vec![0; size + TAG_SIZE];
+    cursor.read_exact(&mut encrypted).map_err(|_| invalid())?;
+    let associated = aad(&header, expected, 0, count, size)?;
+    let plaintext = Zeroizing::new(
+        new_cipher(key)?
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: &encrypted,
+                    aad: &associated,
+                },
+            )
+            .map_err(|_| invalid())?,
+    );
+    if plaintext.len() != size {
+        return Err(invalid());
+    }
+    Ok(plaintext_len)
+}
+
 /// Opaque, single-component blob name: no separators, no `..`, no hidden names.
 fn check_name(name: &str) -> io::Result<()> {
     let bytes = name.as_bytes();
@@ -1740,6 +1780,22 @@ mod memory_tests {
             decode_blob_into(&blob, &identity(), &key(), ceiling(), &mut output).unwrap();
             assert_eq!(output.as_slice(), plaintext.as_slice());
         }
+    }
+
+    #[test]
+    fn authenticated_length_checks_the_header_tag_without_decoding_the_body() {
+        let plaintext = vec![0x31; CHUNK_SIZE * 2 + 5];
+        let blob = encode_blob(&plaintext, &identity(), &key(), ceiling()).unwrap();
+        assert_eq!(
+            authenticated_blob_len(&blob, &identity(), &key(), ceiling()).unwrap(),
+            plaintext.len()
+        );
+
+        let mut cursor = io::Cursor::new(&blob);
+        let (header, _, _) = read_header(&mut cursor, &identity()).unwrap();
+        let mut damaged = blob;
+        damaged[header.len() + NONCE_SIZE] ^= 1;
+        assert!(authenticated_blob_len(&damaged, &identity(), &key(), ceiling()).is_err());
     }
 
     #[test]

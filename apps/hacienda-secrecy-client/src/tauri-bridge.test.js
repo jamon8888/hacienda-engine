@@ -7,6 +7,7 @@ import {
 import {
   createRendererBridge,
   createTurnRequest,
+  listDossierFolder,
   canSendToProvider,
   normalizePiiClass,
   readTokenizedChunks,
@@ -21,6 +22,35 @@ test("dossier capacity failures stay distinct from ingestion failures", () => {
     true,
   );
   assert.equal(isDossierCapacityError(new Error("Dossier entry is unavailable")), false);
+});
+
+test("local dossier folder navigation returns only direct children", () => {
+  const entries = [
+    { relative_path: "a", kind: "directory" },
+    { relative_path: "a/one.md", kind: "file" },
+    { relative_path: "a/nested", kind: "directory" },
+    { relative_path: "a/nested/two.md", kind: "file" },
+    { relative_path: "root.md", kind: "file" },
+  ];
+  assert.deepEqual(listDossierFolder(entries).map(({ relative_path }) => relative_path), ["a", "root.md"]);
+  assert.deepEqual(listDossierFolder(entries, "a").map(({ relative_path }) => relative_path), ["a/one.md", "a/nested"]);
+});
+
+test("local dossier folder navigation normalizes Windows separators", async () => {
+  const inventory = {
+    dossier_ref: "dossier_opaque",
+    complete: true,
+    entries: [
+      { reference: "entry_dir", relative_path: "a\\nested", kind: "directory", status: "discovered", reason: null },
+      { reference: "entry_file", relative_path: "a\\nested\\brief.pdf", kind: "file", status: "ready", reason: null },
+    ],
+  };
+  const bridge = createRendererBridge(async () => inventory);
+  const restored = await bridge.pickLocalDossier();
+  assert.deepEqual(
+    listDossierFolder(restored.entries, "a/nested").map(({ relative_path }) => relative_path),
+    ["a/nested/brief.pdf"],
+  );
 });
 
 test("dossier vault busy errors are distinct from entry failures", () => {
@@ -104,7 +134,7 @@ test("later turns carry prior messages in the Tauri context DTO", () => {
   );
 });
 
-test("open-original forwards opaque reference names without a reveal payload", async () => {
+test("open-original-viewer forwards opaque references and MIME without document bytes", async () => {
   let call;
   const bridge = createRendererBridge((...args) => {
     call = args;
@@ -113,20 +143,24 @@ test("open-original forwards opaque reference names without a reveal payload", a
   await bridge.openOriginal({
     documentRef: "doc-ref",
     versionRef: "version-ref",
+    dossierRef: "dossier-ref",
     originalRef: "original-ref",
     viewerRef: "viewer-ref",
     capabilityRef: "capability-ref",
+    mimeType: "application/pdf",
   });
 
   assert.deepEqual(call, [
-    "open-original",
+    "open-original-viewer",
     {
       request: {
         document_ref: "doc-ref",
         version_ref: "version-ref",
+        dossier_ref: "dossier-ref",
         original_ref: "original-ref",
         viewer_ref: "viewer-ref",
         capability_ref: "capability-ref",
+        mime_type: "application/pdf",
       },
     },
   ]);

@@ -13,6 +13,7 @@ import {
   canSendToProvider,
   createRendererBridge,
   createTurnRequest,
+  listDossierFolder,
   normalizePiiClass,
   readTokenizedChunks,
   tokenizedTextToDocument,
@@ -150,6 +151,25 @@ function TokenizedHistory({ turns, onOpenViewer, openingViewer }) {
   );
 }
 
+function ReadOnlyProjection({ content }) {
+  const editor = useEditor({
+    extensions: [StarterKit.configure({ history: false }), SensitiveMark],
+    content,
+    editable: false,
+    editorProps: {
+      attributes: {
+        class: "document-editor",
+        role: "document",
+        "aria-label": "Aperçu tokenisé en lecture seule",
+      },
+    },
+  });
+  useEffect(() => {
+    if (editor) editor.commands.setContent(content, false);
+  }, [content, editor]);
+  return <div className="document-editor-frame"><EditorContent editor={editor} /></div>;
+}
+
 function OriginalViewer() {
   return (
     <details className="original-panel">
@@ -207,8 +227,10 @@ function ManualPseudonymizationPanel({
 
 function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [projection, setProjection] = useState(null);
+  const [dossierPreview, setDossierPreview] = useState(false);
   const [savedDocuments, setSavedDocuments] = useState([]);
   const [inventory, setInventory] = useState(null);
+  const [dossierFolder, setDossierFolder] = useState("");
   const [busy, setBusy] = useState(false);
   const [dossierRecoveryRequired, setDossierRecoveryRequired] = useState(false);
   const [embeddingReady, setEmbeddingReady] = useState(false);
@@ -337,6 +359,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         versionRef: document.version_ref,
       });
       setProjection(next);
+      setDossierPreview(false);
       setEmbeddingReady(next.rag_ready);
       setStatus("Document restauré depuis le coffre local.");
     } catch {
@@ -354,6 +377,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     try {
       const next = await bridge.pickDocument();
       setProjection(next);
+      setDossierPreview(false);
       setEmbeddingReady(next.rag_ready);
       await refreshSavedDocuments();
       setStatus("Document tokenisé chargé localement.");
@@ -376,6 +400,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       const next = await bridge.pickLocalDossier();
       dossierSelectionRef.current += 1;
       setInventory(next);
+      setDossierFolder("");
       setStatus(
         next.complete
           ? `Inventaire terminé : ${next.entries.filter((entry) => entry.kind === "file").length} fichier(s).`
@@ -447,6 +472,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         entryRef: entry.reference,
       });
       setProjection(next);
+      setDossierPreview(true);
       setEmbeddingReady(next.rag_ready);
       await refreshSavedDocuments();
       setInventory(
@@ -571,6 +597,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     setBusy(true);
     cancelDossierBatch.current = false;
     setDossierProgress(null);
+    setDossierPreview(false);
     setStatus("Traitement Hacienda du dossier…");
     let ready = 0;
     let needsReview = 0;
@@ -607,6 +634,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           entryRef: entry.reference,
         });
         setProjection(next);
+        setDossierPreview(false);
         setEmbeddingReady(next.rag_ready);
         if (next.review_required) needsReview += 1;
         else ready += 1;
@@ -834,6 +862,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         versionRef: saved.version_id,
       });
       setProjection(next);
+      setDossierPreview(false);
       setEmbeddingReady(next.rag_ready);
       await refreshSavedDocuments();
       setStatus(
@@ -876,6 +905,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         versionRef: saved.version_id,
       });
       setProjection(next);
+      setDossierPreview(false);
       setEmbeddingReady(next.rag_ready);
       await refreshSavedDocuments();
       setStatus(
@@ -915,13 +945,29 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function openOriginal() {
     if (!projection || busy) return;
+    if (
+      ![
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      ].includes(projection.source.mime_type)
+    ) {
+      setStatus("Ce format reste disponible uniquement sous forme tokenisée.");
+      return;
+    }
     try {
-      await bridge.openOriginal({
+      const currentProjection = await bridge.loadDocument({
         documentRef: projection.document_id,
         versionRef: projection.version_id,
-        originalRef: projection.source.original_ref,
-        viewerRef: projection.source.viewer_ref,
-        capabilityRef: projection.source.capability_ref,
+      });
+      await bridge.openOriginal({
+        documentRef: currentProjection.document_id,
+        versionRef: currentProjection.version_id,
+        dossierRef: currentProjection.dossier_ref,
+        originalRef: currentProjection.source.original_ref,
+        viewerRef: currentProjection.source.viewer_ref,
+        capabilityRef: currentProjection.source.capability_ref,
+        mimeType: currentProjection.source.mime_type,
       });
       setStatus("Original ouvert dans le viewer natif autorisé.");
     } catch {
@@ -988,6 +1034,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             onClick={() => void save()}
             disabled={
               busy ||
+              dossierPreview ||
               dossierRecoveryRequired ||
               !workspaceStateReady ||
               !projection ||
@@ -1132,9 +1179,17 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                 </button>
               )}
           </div>
+          <nav className="dossier-breadcrumbs" aria-label="Emplacement du dossier">
+            <button type="button" onClick={() => setDossierFolder("")}>Dossier</button>
+            {dossierFolder.split("/").filter(Boolean).map((part, index, parts) => {
+              const path = parts.slice(0, index + 1).join("/");
+              return <React.Fragment key={path}><span aria-hidden="true">/</span><button type="button" onClick={() => setDossierFolder(path)}>{part}</button></React.Fragment>;
+            })}
+          </nav>
           <ul>
-            {inventory.entries.map((entry) => (
+            {listDossierFolder(inventory.entries, dossierFolder).map((entry) => (
               <li key={entry.reference}>
+                {entry.kind === "directory" && <button type="button" onClick={() => setDossierFolder(entry.relative_path)}>{entry.relative_path.split("/").at(-1)} /</button>}
                 <span className={`dossier-entry-status ${entry.status}`}>
                   {{
                     discovered: "À traiter",
@@ -1189,12 +1244,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       {projection && (
         <>
           <p className="document-meta">
-            {projection.source.mime_type} · version opaque{" "}
-            {projection.version_id}
+            {dossierPreview ? "Aperçu tokenisé en lecture seule" : "Projection tokenisée éditable"} · {projection.source.mime_type} · version opaque {projection.version_id}
           </p>
-          <div className="document-editor-frame">
-            <EditorContent editor={editor} />
-          </div>
+          {dossierPreview ? <ReadOnlyProjection content={projection.editor} /> : <div className="document-editor-frame"><EditorContent editor={editor} /></div>}
         </>
       )}
       <form
