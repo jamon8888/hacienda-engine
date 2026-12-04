@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
+import { isDossierCapacityError } from "./dossier-errors.js";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { Mark, mergeAttributes } from "@tiptap/core";
@@ -212,7 +213,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [workspacePublication, setWorkspacePublication] = useState(null);
   const [workspaceStateReady, setWorkspaceStateReady] = useState(false);
   const [workspaceRestoreBusy, setWorkspaceRestoreBusy] = useState(true);
+  const [workspaceRestoreError, setWorkspaceRestoreError] = useState("");
   const [status, setStatus] = useState("");
+  const dossierSelectionRef = useRef(0);
   const [editorRevision, setEditorRevision] = useState(0);
   const editor = useEditor({
     extensions: [StarterKit.configure({ history: true }), SensitiveMark],
@@ -250,17 +253,35 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         if (!cancelled) setSavedDocuments([]);
       });
     bridge
+      .restoreLocalDossier()
+      .then((restored) => {
+        if (cancelled || !restored || dossierSelectionRef.current !== 0) return;
+        setInventory(restored);
+        setStatus(
+          restored.complete
+            ? "Dernier dossier restauré depuis le coffre chiffré. Vérifiez l’inventaire avant de reprendre."
+            : "Dernier dossier restauré, mais son inventaire est incomplet; le traitement reste bloqué.",
+        );
+      })
+      .catch(() => {
+        if (!cancelled)
+          setStatus(
+            "Le dernier dossier ne peut pas être rouvert. Sélectionnez à nouveau sa source.",
+          );
+      });
+    bridge
       .getTokenizedWorkspace()
       .then((publication) => {
         if (!cancelled) {
           setWorkspacePublication(publication);
           setWorkspaceStateReady(true);
+          setWorkspaceRestoreError("");
         }
       })
       .catch((error) => {
         if (!cancelled) {
           const detail = typeof error === "string" ? error : error?.message;
-          setStatus(
+          setWorkspaceRestoreError(
             detail
               ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
               : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
@@ -343,6 +364,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     setStatus("");
     try {
       const next = await bridge.pickLocalDossier();
+      dossierSelectionRef.current += 1;
       setInventory(next);
       setStatus(
         next.complete
@@ -358,6 +380,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           "Impossible d’ouvrir le dossier sélectionné.",
         "Selected path is not a directory":
           "La sélection n’est pas un dossier.",
+        "Dossier root path must use UTF-8 characters":
+          "Le chemin du dossier doit utiliser uniquement des caractères UTF-8.",
         "Dossier inventory is unavailable":
           "L’inventaire local est indisponible.",
         "Invalid local dossier inventory": "L’inventaire reçu est invalide.",
@@ -366,6 +390,10 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       };
       setStatus(
         messages[reason] ||
+          (isDossierCapacityError(reason) ||
+          reason?.startsWith("Dossier inventory exceeds the supported encrypted size")
+            ? "Ce dossier dépasse la taille maximale prise en charge. Sélectionnez un sous-dossier plus petit."
+            : null) ||
           "Impossible d’inventorier ce dossier local. Vérifiez l’accès au dossier et réessayez.",
       );
     } finally {
@@ -374,10 +402,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function ingestDossierEntry(entry) {
+    const retryable =
+      entry.status === "failed" &&
+      ["processing_failed", "interrupted"].includes(entry.reason);
     if (
       busy ||
       !inventory?.complete ||
-      entry.status !== "discovered" ||
+      (entry.status !== "discovered" && !retryable) ||
       entry.kind !== "file"
     )
       return;
@@ -423,19 +454,41 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           ? `Revue requise pour ${entry.relative_path}.`
           : `Projection tokenisée chargée : ${entry.relative_path}${next.rag_ready ? "" : " (recherche RAG indisponible)"}.`,
       );
-    } catch {
+    } catch (error) {
+      if (isDossierCapacityError(error)) {
+        setInventory(
+          (current) =>
+            current && {
+              ...current,
+              entries: current.entries.map((item) =>
+                item.reference === entry.reference
+                  ? { ...item, status: entry.status, reason: entry.reason }
+                  : item,
+              ),
+            },
+        );
+        setStatus(
+          "Dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.",
+        );
+        return;
+      }
+      const reason = dossierFailureReason(error);
       setInventory(
         (current) =>
           current && {
             ...current,
             entries: current.entries.map((item) =>
               item.reference === entry.reference
-                ? { ...item, status: "failed", reason: "processing_failed" }
+                ? { ...item, status: "failed", reason }
                 : item,
             ),
           },
       );
-      setStatus(`Échec fermé pour ${entry.relative_path}.`);
+      setStatus({
+        source_changed: `Source modifiée pendant le traitement : ${entry.relative_path}. Scannez à nouveau le dossier.`,
+        outcome_uncertain: `Résultat incertain pour ${entry.relative_path}. Vérifiez les documents enregistrés. Cette version ne peut pas être relancée; modifiez le fichier puis rescanez le dossier.`,
+        processing_failed: `Échec fermé pour ${entry.relative_path}.`,
+      }[reason]);
     } finally {
       setBusy(false);
     }
@@ -449,7 +502,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       return;
     }
     const entries = inventory.entries.filter(
-      (entry) => entry.kind === "file" && entry.status === "discovered",
+      (entry) =>
+        entry.kind === "file" &&
+        (entry.status === "discovered" ||
+          (entry.status === "failed" &&
+            ["processing_failed", "interrupted"].includes(entry.reason))),
     );
     if (!entries.length) {
       setStatus("Aucun fichier pris en charge à traiter.");
@@ -460,6 +517,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     let ready = 0;
     let needsReview = 0;
     let failed = 0;
+    let uncertain = 0;
+    let capacityBlocked = 0;
     for (const [index, entry] of entries.entries()) {
       setStatus(
         `Pipeline Hacienda locale · ${index + 1}/${entries.length} · ${entry.relative_path}`,
@@ -499,15 +558,32 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
               ),
             },
         );
-      } catch {
+      } catch (error) {
+        if (isDossierCapacityError(error)) {
+          capacityBlocked = entries.length - index;
+          setInventory(
+            (current) =>
+              current && {
+                ...current,
+                entries: current.entries.map((item) =>
+                  item.reference === entry.reference
+                    ? { ...item, status: entry.status, reason: entry.reason }
+                    : item,
+                ),
+              },
+          );
+          break;
+        }
         failed += 1;
+        const reason = dossierFailureReason(error);
+        if (reason === "outcome_uncertain") uncertain += 1;
         setInventory(
           (current) =>
             current && {
               ...current,
               entries: current.entries.map((item) =>
                 item.reference === entry.reference
-                  ? { ...item, status: "failed", reason: "processing_failed" }
+                  ? { ...item, status: "failed", reason }
                   : item,
               ),
             },
@@ -515,7 +591,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       }
     }
     setStatus(
-      `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Recherche RAG facultative.`,
+      `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s)${uncertain ? ` dont ${uncertain} résultat(s) incertain(s) à vérifier avant toute relance` : ""}${capacityBlocked ? `. ${capacityBlocked} fichier(s) non traité(s) : dossier trop volumineux pour garantir la sauvegarde des états. Réduisez le dossier puis rescanez.` : ". Recherche RAG facultative."}`,
     );
     await refreshSavedDocuments();
     setBusy(false);
@@ -802,6 +878,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           </button>
         </div>
       </div>
+      <p className="status">
+        Limites avant scan : 20 000 entrées, 128 niveaux et un état local chiffré
+        d’environ 8 Mio. Une limite atteinte bloque le traitement complet;
+        choisissez un sous-dossier si nécessaire.
+      </p>
       {workspacePublication && (
         <aside className="status" aria-live="polite">
           <strong>Copie tokenisée partielle</strong>
@@ -859,18 +940,28 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             {inventory.complete &&
               inventory.entries.some(
                 (entry) =>
-                  entry.kind === "file" && entry.status === "discovered",
+                  entry.kind === "file" &&
+                  (entry.status === "discovered" ||
+                    (entry.status === "failed" &&
+                      ["processing_failed", "interrupted"].includes(
+                        entry.reason,
+                      ))),
               ) && (
                 <button
                   type="button"
                   onClick={() => void ingestWholeDossier()}
                   disabled={busy}
                 >
-                  Traiter tout le dossier (
+                  Reprendre le traitement (
                   {
                     inventory.entries.filter(
                       (entry) =>
-                        entry.kind === "file" && entry.status === "discovered",
+                        entry.kind === "file" &&
+                        (entry.status === "discovered" ||
+                          (entry.status === "failed" &&
+                            ["processing_failed", "interrupted"].includes(
+                              entry.reason,
+                            ))),
                     ).length
                   }{" "}
                   fichiers)
@@ -896,18 +987,26 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                   <small>
                     {entry.reason === "processing_failed"
                       ? "Extraction, pseudonymisation ou stockage en échec. Le texte du document n’est pas affiché ici."
+                      : entry.reason === "outcome_uncertain"
+                        ? "Le document a peut-être été enregistré. Cette version ne peut pas être relancée; modifiez le fichier puis rescanez le dossier."
+                        : entry.reason === "source_changed"
+                          ? "La source a changé. Scannez à nouveau le dossier avant de traiter cette version."
                       : entry.reason}
                   </small>
                 )}
                 {inventory.complete &&
                   entry.kind === "file" &&
-                  entry.status === "discovered" && (
+                  (entry.status === "discovered" ||
+                    (entry.status === "failed" &&
+                      ["processing_failed", "interrupted"].includes(
+                        entry.reason,
+                      ))) && (
                     <button
                       type="button"
                       onClick={() => void ingestDossierEntry(entry)}
                       disabled={busy}
                     >
-                      Traiter
+                      {entry.status === "failed" ? "Réessayer" : "Traiter"}
                     </button>
                   )}
               </li>
@@ -988,6 +1087,11 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           {status}
         </p>
       )}
+      {workspaceRestoreError && (
+        <p className="status" role="alert">
+          {workspaceRestoreError}
+        </p>
+      )}
       {!workspaceStateReady && (
         <button
           type="button"
@@ -999,12 +1103,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
               .then((publication) => {
                 setWorkspacePublication(publication);
                 setWorkspaceStateReady(true);
+                setWorkspaceRestoreError("");
                 setStatus("");
               })
               .catch((error) => {
                 const detail =
                   typeof error === "string" ? error : error?.message;
-                setStatus(
+                setWorkspaceRestoreError(
                   detail
                     ? `${detail}. Enregistrement et publication bloqués jusqu’à la restauration de l’état de la copie précédente.`
                     : "Impossible de restaurer l’état de la copie tokenisée; enregistrement et publication bloqués.",
@@ -1025,6 +1130,13 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       )}
     </section>
   );
+}
+
+function dossierFailureReason(error) {
+  const detail = typeof error === "string" ? error : error?.message;
+  if (detail?.startsWith("Dossier source changed")) return "source_changed";
+  if (detail?.startsWith("Dossier outcome is uncertain")) return "outcome_uncertain";
+  return "processing_failed";
 }
 
 const VIEWER_TTL_MS = 59_000;

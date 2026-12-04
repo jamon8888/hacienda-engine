@@ -47,7 +47,8 @@ mod token_workspace;
 mod vault_integration;
 mod vault_key;
 use local_dossier::{
-    is_supported_document, scan as scan_local_dossier, LocalDossierInventory, LocalDossierState,
+    is_supported_document, restore as restore_local_dossier, scan as scan_local_dossier,
+    LocalDossierInventory, LocalDossierSnapshot, LocalDossierState,
 };
 use team_email::{
     TeamAcceptedJob, TeamAuditResponse, TeamEmailClient, TeamEmailError, TeamIngestRequest,
@@ -55,7 +56,7 @@ use team_email::{
     TeamViewerActionRequest, TeamViewerCapabilityDto, TeamViewerCapabilityRequest,
     TeamViewerProjectionDto, TeamViewerRevealResultDto,
 };
-use vault_integration::VaultIntegration;
+use vault_integration::{VaultIntegration, MAX_LOCAL_DOSSIER_STATE_BYTES};
 
 use hacienda_client_core::{
     ClaudeDesktopRequest, ClaudeDesktopResponse, ClientError, CodexRequest, CodexResponse,
@@ -231,6 +232,16 @@ const ONNXRUNTIME_LIBRARY_FILE: &str = "libonnxruntime.so";
 #[cfg(target_os = "windows")]
 const ONNXRUNTIME_LIBRARY_FILE: &str = "onnxruntime.dll";
 const LOCAL_EMBEDDING_COLLECTION: &str = "documents-multilingual-v1";
+const DOSSIER_SOURCE_CHANGED_ERROR: &str =
+    "Dossier source changed while it was processed; scan the folder again before retrying";
+
+fn commit_if_source_unchanged<T>(
+    validate: impl FnOnce() -> Result<(), String>,
+    commit: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    validate()?;
+    commit()
+}
 
 // The asset allowlist now lives in `model-assets/registry.json`, shared with
 // Studio's `model-digests.ts` and `hacienda-core`'s native loader through
@@ -1523,13 +1534,16 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_document(&path).await?;
-        self.ingest_bytes(filename, expected_mime, bytes).await
+        self.ingest_bytes(filename, expected_mime, bytes, || Ok(()))
+            .await
     }
 
     async fn ingest_open_file(
         &mut self,
         filename: String,
         file: std::fs::File,
+        expected_content_hash: String,
+        validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         if !is_supported_document(std::ffi::OsStr::new(&filename)) {
             return Err("Selected document format is outside the local v1 allowlist".to_owned());
@@ -1537,7 +1551,11 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_file(file).await?;
-        self.ingest_bytes(filename, expected_mime, bytes).await
+        if blake3::hash(&bytes).to_hex().as_str() != expected_content_hash {
+            return Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned());
+        }
+        self.ingest_bytes(filename, expected_mime, bytes, validate_before_commit)
+            .await
     }
 
     async fn ingest_bytes(
@@ -1545,6 +1563,7 @@ impl LocalFullDocumentService {
         filename: String,
         expected_mime: String,
         bytes: Vec<u8>,
+        validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         let detected_mime = xberg::detect_mime_type_from_bytes(&bytes)
             .map_err(|_| "Selected document format could not be identified".to_owned())?;
@@ -1589,24 +1608,29 @@ impl LocalFullDocumentService {
             let ingest_version_ref = version_ref.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 let mut guard = guard;
-                guard.ingest_document(crate::vault_integration::VaultIngest {
-                    document_bytes: &ingest_bytes,
-                    projection: &ingest_projection,
-                    document_ref: &ingest_document_ref,
-                    version_ref: &ingest_version_ref,
-                    parent_version: None,
-                    expected_active_version: None,
-                    review_required,
-                    index_collection: LOCAL_EMBEDDING_COLLECTION,
+                commit_if_source_unchanged(validate_before_commit, || {
+                    guard
+                        .ingest_document(crate::vault_integration::VaultIngest {
+                            document_bytes: &ingest_bytes,
+                            projection: &ingest_projection,
+                            document_ref: &ingest_document_ref,
+                            version_ref: &ingest_version_ref,
+                            parent_version: None,
+                            expected_active_version: None,
+                            review_required,
+                            index_collection: LOCAL_EMBEDDING_COLLECTION,
+                        })
+                        .map_err(|error| format!("Vault ingest failed: {error}"))
                 })
             })
             .await
-            .map_err(|_| "Local vault ingest worker failed".to_owned())?
-            .map_err(|error| format!("Vault ingest failed: {error}"))?;
+            .map_err(|_| "Local vault ingest worker failed".to_owned())??;
 
             // Verify the commit
             assert_eq!(outcome.document_ref, document_ref);
             assert_eq!(outcome.version_ref, version_ref);
+        } else {
+            validate_before_commit()?;
         }
 
         if self.embedding_ready && !review_required {
@@ -3804,14 +3828,176 @@ async fn pick_document(
 async fn pick_local_dossier(
     window: WebviewWindow,
     state: tauri::State<'_, LocalDossierState>,
+    documents: tauri::State<'_, LocalFullDocumentState>,
 ) -> Result<LocalDossierInventory, String> {
     require_main_window(&window)?;
+    let _operation = state.lock_operations().await;
     let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await else {
         return Err("Dossier selection was cancelled".to_owned());
     };
-    let (inventory, indexed) = scan_local_dossier(folder.path())?;
+    let folder_path = folder.path().to_path_buf();
+    let previous = usable_local_dossier_snapshot(load_local_dossier_snapshot(&documents).await)?;
+    let canonical_root = folder_path
+        .canonicalize()
+        .map_err(|_| "Selected dossier cannot be opened".to_owned())?;
+    let same_root = previous
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.root == canonical_root);
+    let (inventory, indexed) = tokio::task::spawn_blocking(move || {
+        match previous.filter(|snapshot| snapshot.root == canonical_root) {
+            Some(snapshot) => restore_local_dossier(snapshot),
+            None => scan_local_dossier(&folder_path),
+        }
+    })
+    .await
+    .map_err(|_| "Dossier scan worker failed".to_owned())??;
+    if inventory.complete || !same_root {
+        persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+    } else {
+        tracing::warn!("Incomplete dossier rescan was not persisted over the previous snapshot");
+    }
     state.replace(indexed)?;
     Ok(inventory)
+}
+
+#[tauri::command(rename = "restore-local-dossier")]
+async fn restore_local_dossier_command(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalDossierState>,
+    documents: tauri::State<'_, LocalFullDocumentState>,
+) -> Result<Option<LocalDossierInventory>, String> {
+    require_main_window(&window)?;
+    let _operation = state.lock_operations().await;
+    if let Some(inventory) = state.current_inventory()? {
+        return Ok(Some(inventory));
+    }
+    let Some(snapshot) =
+        usable_local_dossier_snapshot(load_local_dossier_snapshot(&documents).await)?
+    else {
+        return Ok(None);
+    };
+    let (inventory, indexed) = tokio::task::spawn_blocking(move || restore_local_dossier(snapshot))
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Dossier restore worker failed");
+            "Saved dossier source cannot be restored".to_owned()
+        })?
+        .map_err(|error| {
+            tracing::error!(%error, "Saved dossier source cannot be restored");
+            error
+        })?;
+    if inventory.complete {
+        persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+    } else {
+        tracing::warn!(
+            "Incomplete restored dossier was not persisted over the last complete snapshot"
+        );
+    }
+    state.replace(indexed)?;
+    Ok(Some(inventory))
+}
+
+#[derive(Debug)]
+enum LocalDossierSnapshotLoadError {
+    Corrupt,
+    Unavailable(String),
+}
+
+fn is_proven_dossier_state_corruption(error: &vault_integration::VaultIntegrationError) -> bool {
+    matches!(
+        error,
+        vault_integration::VaultIntegrationError::SqliteVault(
+            crate::sqlite_vault::VaultError::InvalidReference {
+                field: "dossier_state",
+                reason: "the stored encrypted dossier state is empty or exceeds its size limit"
+                    | "the stored encrypted dossier state failed integrity checks",
+            }
+        )
+    )
+}
+
+fn usable_local_dossier_snapshot(
+    loaded: Result<Option<LocalDossierSnapshot>, LocalDossierSnapshotLoadError>,
+) -> Result<Option<LocalDossierSnapshot>, String> {
+    match loaded {
+        Ok(snapshot) => Ok(snapshot),
+        Err(LocalDossierSnapshotLoadError::Corrupt) => {
+            tracing::warn!("Discarding a proven-corrupt saved dossier snapshot");
+            Ok(None)
+        }
+        Err(LocalDossierSnapshotLoadError::Unavailable(error)) => Err(error),
+    }
+}
+
+async fn load_local_dossier_snapshot(
+    documents: &LocalFullDocumentState,
+) -> Result<Option<LocalDossierSnapshot>, LocalDossierSnapshotLoadError> {
+    let vault = documents.vault.as_ref().ok_or_else(|| {
+        LocalDossierSnapshotLoadError::Unavailable("Durable local vault is unavailable".to_owned())
+    })?;
+    let vault = Arc::clone(vault);
+    let snapshot_bytes = tokio::task::spawn_blocking(move || vault.blocking_lock().dossier_state())
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Dossier restore read worker failed");
+            LocalDossierSnapshotLoadError::Unavailable(
+                "Saved dossier state cannot be opened".to_owned(),
+            )
+        })?
+        .map_err(|error| {
+            if is_proven_dossier_state_corruption(&error) {
+                return LocalDossierSnapshotLoadError::Corrupt;
+            }
+            tracing::error!(%error, "Could not authenticate or read encrypted dossier state");
+            LocalDossierSnapshotLoadError::Unavailable(
+                "Saved dossier state cannot be opened".to_owned(),
+            )
+        })?;
+    snapshot_bytes
+        .map(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|error| {
+                tracing::error!(%error, "Saved dossier state could not be decoded");
+                LocalDossierSnapshotLoadError::Corrupt
+            })
+        })
+        .transpose()
+}
+
+async fn persist_local_dossier_snapshot(
+    documents: &LocalFullDocumentState,
+    snapshot: &LocalDossierSnapshot,
+) -> Result<(), String> {
+    // shortcut: each entry transition rewrites the bounded snapshot; move to encrypted per-entry state if large real dossiers make batch time excessive.
+    let vault = documents
+        .vault
+        .as_ref()
+        .ok_or_else(|| "Durable local vault is unavailable".to_owned())?;
+    let vault = Arc::clone(vault);
+    let snapshot = snapshot.clone();
+    tokio::task::spawn_blocking(move || {
+        let bytes = Zeroizing::new(serde_json::to_vec(&snapshot).map_err(|error| {
+            tracing::error!(%error, "Dossier state serialization failed");
+            "Dossier state cannot be serialized".to_owned()
+        })?);
+        if bytes.len() > MAX_LOCAL_DOSSIER_STATE_BYTES {
+            return Err(
+                "Dossier inventory exceeds the supported encrypted size; narrow the folder and scan again"
+                    .to_owned(),
+            );
+        }
+        vault
+            .blocking_lock()
+            .save_dossier_state(&bytes)
+            .map_err(|error| {
+                tracing::error!(%error, "Dossier state encryption or persistence failed");
+                "Dossier state cannot be saved".to_owned()
+            })
+    })
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Dossier snapshot worker failed");
+            "Dossier state cannot be saved".to_owned()
+        })?
 }
 
 #[tauri::command(rename = "ingest-dossier-entry")]
@@ -3823,16 +4009,87 @@ async fn ingest_dossier_entry(
     request: IngestDossierEntryRequest,
 ) -> Result<DocumentProjectionResponse, String> {
     require_main_window(&window)?;
-    let (filename, file) = dossiers
+    let _operation = dossiers.lock_operations().await;
+    let (filename, file, expected_content_hash) = dossiers
         .open_entry(&request.dossier_ref, &request.entry_ref)
         .await?;
-    let mut service = state.service().await?;
-    let service = service
-        .as_mut()
-        .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
-    let (projection, binding) = service.ingest_open_file(filename, file).await?;
-    originals.register_original(binding);
-    Ok(projection)
+    let previous = dossiers.begin_processing(&request.dossier_ref, &request.entry_ref)?;
+    if let Err(error) = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await {
+        let _ = dossiers.update_status(
+            &request.dossier_ref,
+            &request.entry_ref,
+            &previous.status,
+            previous.reason.as_deref(),
+        );
+        tracing::error!(%error, "Could not persist dossier processing state");
+        return Err(error);
+    }
+    let result = async {
+        let mut service_guard = state.service().await?;
+        let service = service_guard
+            .as_mut()
+            .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
+        let source_state = (*dossiers).clone();
+        let dossier_ref = request.dossier_ref.clone();
+        let entry_ref = request.entry_ref.clone();
+        service
+            .ingest_open_file(filename, file, expected_content_hash, move || {
+                if source_state.entry_unchanged(&dossier_ref, &entry_ref)? {
+                    Ok(())
+                } else {
+                    Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned())
+                }
+            })
+            .await
+    }
+    .await;
+    match result {
+        Ok((projection, binding)) => {
+            dossiers.update_status(
+                &request.dossier_ref,
+                &request.entry_ref,
+                if projection.review_required {
+                    "needs_review"
+                } else {
+                    "ready"
+                },
+                None,
+            )?;
+            if let Err(error) = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
+            {
+                tracing::error!(%error, "Ingestion committed but terminal dossier state could not be saved; automatic retry is disabled");
+                dossiers.update_status(
+                    &request.dossier_ref,
+                    &request.entry_ref,
+                    "failed",
+                    Some("outcome_uncertain"),
+                )?;
+                let _ = persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await;
+                return Err("Dossier outcome is uncertain; check saved documents before rescanning or retrying".to_owned());
+            }
+            originals.register_original(binding);
+            Ok(projection)
+        }
+        Err(error) => {
+            let reason = if error == DOSSIER_SOURCE_CHANGED_ERROR {
+                "source_changed"
+            } else {
+                "processing_failed"
+            };
+            dossiers.update_status(
+                &request.dossier_ref,
+                &request.entry_ref,
+                "failed",
+                Some(reason),
+            )?;
+            if let Err(persist_error) =
+                persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await
+            {
+                tracing::error!(%error, %persist_error, "Ingestion failed and failure state could not be saved");
+            }
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command(rename = "publish-tokenized-workspace")]
@@ -4479,6 +4736,7 @@ fn main() {
             local_pii_status,
             pick_document,
             pick_local_dossier,
+            restore_local_dossier_command,
             ingest_dossier_entry,
             publish_tokenized_workspace,
             get_tokenized_workspace,
@@ -4519,6 +4777,50 @@ mod tests {
     use xberg::text::ner::NerBackend;
     use xberg::types::entity::{Entity, EntityCategory};
     use xberg::Result as XbergResult;
+
+    #[test]
+    fn changed_dossier_source_prevents_vault_commit() {
+        let committed = std::cell::Cell::new(false);
+        let result = commit_if_source_unchanged(
+            || Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned()),
+            || {
+                committed.set(true);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Err(DOSSIER_SOURCE_CHANGED_ERROR.to_owned()));
+        assert!(!committed.get());
+    }
+
+    #[test]
+    fn only_proven_dossier_corruption_is_recoverable() {
+        assert!(is_proven_dossier_state_corruption(
+            &vault_integration::VaultIntegrationError::SqliteVault(
+                crate::sqlite_vault::VaultError::InvalidReference {
+                    field: "dossier_state",
+                    reason: "the stored encrypted dossier state failed integrity checks",
+                }
+            )
+        ));
+        assert!(!is_proven_dossier_state_corruption(
+            &vault_integration::VaultIntegrationError::Codec(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid or unauthenticated vault blob",
+            ))
+        ));
+        assert!(
+            usable_local_dossier_snapshot(Err(LocalDossierSnapshotLoadError::Corrupt))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            usable_local_dossier_snapshot(Err(LocalDossierSnapshotLoadError::Unavailable(
+                "vault read failed".to_owned()
+            )))
+            .is_err()
+        );
+    }
 
     struct InjectedNerBackend;
 

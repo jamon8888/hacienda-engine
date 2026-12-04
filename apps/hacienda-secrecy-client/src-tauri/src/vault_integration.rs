@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 const PROJECTION_BLOB_OVERHEAD_RESERVE: usize = 64 * 1024;
 /// Maximum plaintext size for vault blobs (64 MiB default, matches SQLite vault default).
 pub const DEFAULT_MAX_PLAINTEXT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_LOCAL_DOSSIER_STATE_BYTES: usize = 8 * 1024 * 1024 - 16 * 1024;
 
 pub struct VaultIngest<'a> {
     pub document_bytes: &'a [u8],
@@ -178,7 +179,7 @@ impl VaultIntegration {
             VaultIntegrationError::SqliteVault(crate::sqlite_vault::VaultError::Io(error))
         })?;
 
-        let integration = Self {
+        let mut integration = Self {
             vault,
             key_resolver: Arc::new(key_resolver),
             installation_id,
@@ -187,6 +188,7 @@ impl VaultIntegration {
             audit_config_hash,
         };
         integration.verify_vault_key()?;
+        integration.vault.migrate_dossier_state_schema()?;
         Ok(integration)
     }
 
@@ -395,6 +397,55 @@ impl VaultIntegration {
     /// Verify the audit chain integrity.
     pub fn verify_audit_chain(&self) -> Result<(), VaultIntegrationError> {
         self.vault.verify_audit_chain().map_err(Into::into)
+    }
+
+    /// Encrypt and persist the current dossier inventory and source bindings.
+    pub fn save_dossier_state(&mut self, plaintext: &[u8]) -> Result<(), VaultIntegrationError> {
+        if plaintext.len() > MAX_LOCAL_DOSSIER_STATE_BYTES {
+            return Err(VaultIntegrationError::PlaintextTooLarge {
+                limit: MAX_LOCAL_DOSSIER_STATE_BYTES,
+                actual: plaintext.len(),
+            });
+        }
+        let identity = self.dossier_state_identity();
+        let encrypted = encode_blob(
+            plaintext,
+            &identity,
+            self.key_resolver.key(),
+            MAX_LOCAL_DOSSIER_STATE_BYTES,
+        )?;
+        self.vault.save_dossier_state(&encrypted)?;
+        Ok(())
+    }
+
+    /// Decrypt the saved dossier inventory only after its vault identity authenticates.
+    pub fn dossier_state(&self) -> Result<Option<Zeroizing<Vec<u8>>>, VaultIntegrationError> {
+        let Some(encrypted) = self.vault.dossier_state()? else {
+            return Ok(None);
+        };
+        let identity = self.dossier_state_identity();
+        let mut plaintext = Zeroizing::new(Vec::new());
+        decode_blob_into(
+            &encrypted,
+            &identity,
+            self.key_resolver.key(),
+            MAX_LOCAL_DOSSIER_STATE_BYTES,
+            &mut plaintext,
+        )?;
+        Ok(Some(plaintext))
+    }
+
+    fn dossier_state_identity(&self) -> BlobIdentity<'_> {
+        BlobIdentity {
+            installation_id: &self.installation_id,
+            vault_id: &self.vault_id,
+            tenant: &self.tenant,
+            document_ref: "local-dossier-catalog",
+            version_ref: "active-snapshot-v1",
+            key_id: "vault-v1",
+            keyring_ref: "local-full-vault-key-v1",
+            blob_type: BlobType::Catalog,
+        }
     }
 
     /// Commit a revision (editor save) to the vault.
@@ -691,7 +742,7 @@ fn migrate_projection_catalogue(
     }
     tx.execute(
         "UPDATE vault_meta SET schema_version = ?1 WHERE id = 1",
-        [crate::sqlite_vault::SCHEMA_VERSION],
+        [crate::sqlite_vault::ENCRYPTED_CATALOGUE_SCHEMA_VERSION],
     )
     .map_err(crate::sqlite_vault::VaultError::from)?;
     tx.commit().map_err(crate::sqlite_vault::VaultError::from)?;
@@ -939,6 +990,114 @@ mod tests {
 
     fn test_key_resolver() -> VaultKeyResolver {
         VaultKeyResolver(Zeroizing::new([0x42; VAULT_KEY_BYTES]))
+    }
+
+    #[test]
+    fn dossier_state_is_encrypted_and_survives_vault_reopen() {
+        let dir = tempdir().unwrap();
+        let snapshot = br#"{"root":"/synthetic/private/client","relative_path":"Client-Name.pdf"}"#;
+        {
+            let mut integration = VaultIntegration::open(
+                dir.path(),
+                test_key_resolver(),
+                "install-test".to_string(),
+                "vault-test".to_string(),
+                "tenant-test".to_string(),
+                "test-config-hash".to_string(),
+                VaultLimits::default(),
+            )
+            .unwrap();
+            integration.save_dossier_state(snapshot).unwrap();
+            let encrypted = integration.vault.dossier_state().unwrap().unwrap();
+            assert!(!encrypted
+                .windows(b"Client-Name.pdf".len())
+                .any(|window| window == b"Client-Name.pdf"));
+        }
+
+        let integration = VaultIntegration::open(
+            dir.path(),
+            test_key_resolver(),
+            "install-test".to_string(),
+            "vault-test".to_string(),
+            "tenant-test".to_string(),
+            "test-config-hash".to_string(),
+            VaultLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            integration.dossier_state().unwrap().unwrap().as_slice(),
+            snapshot
+        );
+
+        assert!(VaultIntegration::open(
+            dir.path(),
+            VaultKeyResolver(Zeroizing::new([0x24; VAULT_KEY_BYTES])),
+            "install-test".to_string(),
+            "vault-test".to_string(),
+            "tenant-test".to_string(),
+            "test-config-hash".to_string(),
+            VaultLimits::default(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn wrong_key_does_not_migrate_a_v2_vault() {
+        let dir = tempdir().unwrap();
+        let open = |resolver| {
+            VaultIntegration::open(
+                dir.path(),
+                resolver,
+                "install-test".to_string(),
+                "vault-test".to_string(),
+                "tenant-test".to_string(),
+                "test-config-hash".to_string(),
+                VaultLimits::default(),
+            )
+        };
+        drop(open(test_key_resolver()).unwrap());
+
+        let db_path = dir.path().join("vault.sqlite");
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE dossier_state;
+             UPDATE vault_meta SET schema_version = 2 WHERE id = 1;",
+            )
+            .unwrap();
+        drop(connection);
+
+        assert!(open(VaultKeyResolver(Zeroizing::new([0x24; VAULT_KEY_BYTES]))).is_err());
+
+        let connection = Connection::open(&db_path).unwrap();
+        let version: i64 = connection
+            .query_row(
+                "SELECT schema_version FROM vault_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let table_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'dossier_state'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(table_count, 0);
+        drop(connection);
+
+        drop(open(test_key_resolver()).unwrap());
+        let connection = Connection::open(&db_path).unwrap();
+        let version: i64 = connection
+            .query_row(
+                "SELECT schema_version FROM vault_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, crate::sqlite_vault::SCHEMA_VERSION);
     }
 
     #[cfg(unix)]

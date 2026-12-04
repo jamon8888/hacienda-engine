@@ -169,7 +169,11 @@ use std::{
 ///
 /// A change to the DDL below must bump this value; `open_existing` refuses a
 /// database whose schema version it does not know, instead of guessing.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
+/// Schema version of the encrypted catalogue before the dossier-state migration.
+pub const ENCRYPTED_CATALOGUE_SCHEMA_VERSION: i64 = 2;
+const PREVIOUS_SCHEMA_VERSION: i64 = ENCRYPTED_CATALOGUE_SCHEMA_VERSION;
+const MAX_DOSSIER_STATE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum length, in bytes, of an opaque reference (document, version, key id).
 pub const MAX_REF_BYTES: usize = 128;
@@ -807,7 +811,8 @@ impl SqliteVault {
     ///
     /// Returns [`VaultError::NotInitialized`] when there is no vault at
     /// `path`, [`VaultError::IdentityMismatch`] when the identity differs and
-    /// [`VaultError::SchemaVersionMismatch`] when the schema is unknown.
+    /// [`VaultError::SchemaVersionMismatch`] when the schema is unknown. It
+    /// validates an existing schema without migrating it.
     pub fn open_existing(
         path: &Path,
         expected_identity: Option<&VaultIdentity>,
@@ -864,7 +869,7 @@ impl SqliteVault {
             stored_max_payload,
             stored_max_projection,
         ) = meta;
-        if schema_version != SCHEMA_VERSION {
+        if schema_version != SCHEMA_VERSION && schema_version != PREVIOUS_SCHEMA_VERSION {
             return Err(VaultError::SchemaVersionMismatch {
                 expected: SCHEMA_VERSION,
                 found: schema_version,
@@ -905,6 +910,23 @@ impl SqliteVault {
             limits,
             identity,
         })
+    }
+
+    pub(crate) fn migrate_dossier_state_schema(&mut self) -> Result<(), VaultError> {
+        let schema_version: i64 = self.conn.query_row(
+            "SELECT schema_version FROM vault_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        if schema_version == PREVIOUS_SCHEMA_VERSION {
+            migrate_v2_to_v3(&mut self.conn)?;
+        } else if schema_version != SCHEMA_VERSION {
+            return Err(VaultError::SchemaVersionMismatch {
+                expected: SCHEMA_VERSION,
+                found: schema_version,
+            });
+        }
+        Ok(())
     }
 
     /// The identity this vault is bound to.
@@ -1320,6 +1342,66 @@ impl SqliteVault {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Persist the encrypted, single active dossier snapshot.
+    pub fn save_dossier_state(&mut self, encrypted: &[u8]) -> Result<(), VaultError> {
+        if encrypted.is_empty() || encrypted.len() > MAX_DOSSIER_STATE_BYTES {
+            return Err(VaultError::InvalidReference {
+                field: "dossier_state",
+                reason: "the encrypted dossier state is empty or exceeds its size limit",
+            });
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO dossier_state (id, encrypted_state, state_len, state_sha256, updated_at_ms)
+             VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET encrypted_state = excluded.encrypted_state,
+                 state_len = excluded.state_len, state_sha256 = excluded.state_sha256,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![encrypted, encrypted.len() as i64, sha256_hex(encrypted), now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read the encrypted dossier snapshot after checking its stored length and digest.
+    pub fn dossier_state(&self) -> Result<Option<Vec<u8>>, VaultError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let row: Option<(i64, i64, String)> = tx
+            .query_row(
+                "SELECT id, state_len, state_sha256 FROM dossier_state WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, expected_len, expected_digest)) = row else {
+            return Ok(None);
+        };
+        let mut blob = tx.blob_open("main", "dossier_state", "encrypted_state", id, true)?;
+        let size = blob.len();
+        if size == 0 || size > MAX_DOSSIER_STATE_BYTES {
+            return Err(VaultError::InvalidReference {
+                field: "dossier_state",
+                reason: "the stored encrypted dossier state is empty or exceeds its size limit",
+            });
+        }
+        let mut encrypted = Vec::with_capacity(size);
+        blob.read_to_end(&mut encrypted)?;
+        drop(blob);
+        if encrypted.is_empty()
+            || encrypted.len() as i64 != expected_len
+            || sha256_hex(&encrypted) != expected_digest
+        {
+            return Err(VaultError::InvalidReference {
+                field: "dossier_state",
+                reason: "the stored encrypted dossier state failed integrity checks",
+            });
+        }
+        tx.rollback()?;
+        Ok(Some(encrypted))
+    }
+
     /// Acknowledge a successfully replayed, derived LanceDB index write.
     pub fn mark_indexed(&mut self, version_ref: &str) -> Result<(), VaultError> {
         let tx = self
@@ -1511,10 +1593,57 @@ CREATE TABLE audit (
     entry_json      TEXT NOT NULL,
     created_at      TEXT NOT NULL
 ) STRICT;
+
+CREATE TABLE dossier_state (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    encrypted_state BLOB NOT NULL CHECK (length(encrypted_state) BETWEEN 1 AND {max_dossier_state}),
+    state_len       INTEGER NOT NULL CHECK (state_len = length(encrypted_state)),
+    state_sha256    TEXT NOT NULL,
+    updated_at_ms   INTEGER NOT NULL
+) STRICT;
 "#,
         max_payload = limits.max_payload_bytes,
         max_projection = limits.max_projection_bytes,
+        max_dossier_state = MAX_DOSSIER_STATE_BYTES,
     )
+}
+
+fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), VaultError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let schema_version: i64 = tx.query_row(
+        "SELECT schema_version FROM vault_meta WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    if schema_version == PREVIOUS_SCHEMA_VERSION {
+        tx.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS dossier_state (
+                 id              INTEGER PRIMARY KEY CHECK (id = 1),
+                 encrypted_state BLOB NOT NULL CHECK (length(encrypted_state) BETWEEN 1 AND {max_dossier_state}),
+                 state_len       INTEGER NOT NULL CHECK (state_len = length(encrypted_state)),
+                 state_sha256    TEXT NOT NULL,
+                 updated_at_ms   INTEGER NOT NULL
+             ) STRICT;",
+            max_dossier_state = MAX_DOSSIER_STATE_BYTES,
+        ))?;
+        let changed = tx.execute(
+            "UPDATE vault_meta SET schema_version = ?1 WHERE id = 1 AND schema_version = ?2",
+            params![SCHEMA_VERSION, PREVIOUS_SCHEMA_VERSION],
+        )?;
+        if changed != 1 {
+            return Err(VaultError::SchemaVersionMismatch {
+                expected: PREVIOUS_SCHEMA_VERSION,
+                found: schema_version,
+            });
+        }
+    } else if schema_version != SCHEMA_VERSION {
+        return Err(VaultError::SchemaVersionMismatch {
+            expected: SCHEMA_VERSION,
+            found: schema_version,
+        });
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Apply the required settings to a connection and check them.
@@ -1681,4 +1810,125 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+#[cfg(test)]
+mod dossier_state_tests {
+    use super::{SqliteVault, VaultIdentity, VaultLimits, SCHEMA_VERSION};
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    fn identity() -> VaultIdentity {
+        VaultIdentity {
+            installation_id: "test-installation".to_owned(),
+            vault_id: "test-vault".to_owned(),
+            tenant: "local-full".to_owned(),
+            audit_config_hash: "test-audit-config".to_owned(),
+        }
+    }
+
+    #[test]
+    fn encrypted_dossier_state_round_trips_and_detects_storage_corruption() {
+        let directory = tempdir().expect("temporary vault directory");
+        let path = directory.path().join("vault.sqlite");
+        let mut vault = SqliteVault::init(&path, &identity(), VaultLimits::default())
+            .expect("initialize vault");
+        let encrypted = b"opaque ciphertext";
+        vault
+            .save_dossier_state(encrypted)
+            .expect("persist encrypted state");
+        assert_eq!(
+            vault.dossier_state().expect("read state"),
+            Some(encrypted.to_vec())
+        );
+
+        vault
+            .conn
+            .execute(
+                "UPDATE dossier_state SET encrypted_state = x'00', state_len = 1 WHERE id = 1",
+                [],
+            )
+            .expect("corrupt test state");
+        assert!(vault.dossier_state().is_err());
+    }
+
+    #[test]
+    fn schema_v2_dossier_migration_is_explicit_and_transactional() {
+        let directory = tempdir().expect("temporary vault directory");
+        let path = directory.path().join("vault.sqlite");
+        let old = identity();
+        let connection = Connection::open(&path).expect("create v1 database");
+        connection
+            .execute_batch(
+                "CREATE TABLE vault_meta (
+                     id INTEGER PRIMARY KEY,
+                     schema_version INTEGER NOT NULL,
+                     installation_id TEXT NOT NULL,
+                     vault_id TEXT NOT NULL,
+                     tenant TEXT NOT NULL,
+                     audit_config_hash TEXT NOT NULL,
+                     max_payload_bytes INTEGER NOT NULL,
+                     max_projection_bytes INTEGER NOT NULL,
+                     created_at_ms INTEGER NOT NULL
+                 );",
+            )
+            .expect("create legacy metadata table");
+        connection
+            .execute(
+                "INSERT INTO vault_meta VALUES (1, 2, ?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                rusqlite::params![
+                    old.installation_id,
+                    old.vault_id,
+                    old.tenant,
+                    old.audit_config_hash,
+                    VaultLimits::default().max_payload_bytes as i64,
+                    VaultLimits::default().max_projection_bytes as i64,
+                ],
+            )
+            .expect("write v2 metadata");
+        drop(connection);
+
+        let mut vault = SqliteVault::open_existing(&path, Some(&old), VaultLimits::default())
+            .expect("open v2 vault without mutation");
+        let version: i64 = vault
+            .conn
+            .query_row(
+                "SELECT schema_version FROM vault_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read migrated schema version");
+        let table_count: i64 = vault
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'dossier_state'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check migrated table");
+        assert_eq!(version, super::PREVIOUS_SCHEMA_VERSION);
+        assert_eq!(table_count, 0);
+
+        vault
+            .migrate_dossier_state_schema()
+            .expect("migrate authenticated v2 vault");
+        let version: i64 = vault
+            .conn
+            .query_row(
+                "SELECT schema_version FROM vault_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read migrated schema version");
+        let table_count: i64 = vault
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'dossier_state'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check migrated table");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(table_count, 1);
+    }
 }
