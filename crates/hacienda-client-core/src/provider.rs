@@ -887,6 +887,7 @@ impl ReqwestHttpClient {
     pub fn new() -> Result<Self, TransportError> {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| TransportError::Failed)?;
         Ok(Self { client })
@@ -2052,6 +2053,25 @@ mod tests {
     // without placing realistic PII in a provider fixture.
     const PERSON: &str = "<person-fixture>";
     const EMAIL: &str = "<email-fixture>";
+
+    fn consume_request_headers(reader: &mut impl BufRead) -> std::io::Result<()> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                return Ok(());
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_fixture_stops_reading_headers_at_eof() {
+        let mut request = std::io::Cursor::new(b"Host: localhost\r\n".as_slice());
+
+        consume_request_headers(&mut request).expect("consume incomplete request headers");
+
+        assert_eq!(request.position(), request.get_ref().len() as u64);
+    }
     const PERSON_TOKEN: &str = "[PERSON:opaque-1]";
 
     #[derive(Default)]
@@ -2547,6 +2567,38 @@ mod tests {
                 _ => panic!("gateway returned the wrong provider response variant"),
             }
         }
+    }
+
+    #[test]
+    fn gateway_http_client_does_not_follow_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind gateway fixture");
+        let address = listener.local_addr().expect("fixture address");
+        let redirect_target = TcpListener::bind("127.0.0.1:0")
+            .expect("bind redirect target fixture")
+            .local_addr()
+            .expect("redirect target address");
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept gateway request");
+            let mut request = BufReader::new(socket.try_clone().expect("clone socket"));
+            consume_request_headers(&mut request).expect("read request headers");
+            socket
+                .write_all(
+                    format!("HTTP/1.1 302 Found\r\nLocation: http://{redirect_target}/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+                )
+                .expect("write redirect");
+        });
+
+        let mut client = ReqwestHttpClient::new().expect("build gateway client");
+        let response = client
+            .send(ProviderHttpRequest::new(
+                "POST",
+                format!("http://{address}/v1/messages"),
+                vec![("authorization".into(), "Bearer gateway-secret".into())],
+                b"token-only".to_vec(),
+            ))
+            .expect("receive gateway redirect without following it");
+        server.join().expect("gateway fixture thread");
+        assert_eq!(response.status, 302);
     }
 
     #[test]
