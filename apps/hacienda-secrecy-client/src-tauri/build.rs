@@ -1,5 +1,8 @@
 const APP_COMMANDS: &[&str] = &[
     "open-original-viewer",
+    "publish-tokenized-workspace",
+    "get-tokenized-workspace",
+    "revoke-tokenized-workspace",
     "stream-claude",
     "stream-codex",
     "open-local-viewer",

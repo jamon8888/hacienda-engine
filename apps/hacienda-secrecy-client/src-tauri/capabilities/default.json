@@ -6,6 +6,9 @@
   "permissions": [
     "core:default",
     "allow-open-original-viewer",
+    "allow-publish-tokenized-workspace",
+    "allow-get-tokenized-workspace",
+    "allow-revoke-tokenized-workspace",
     "allow-stream-claude",
     "allow-stream-codex",
     "allow-open-local-viewer",

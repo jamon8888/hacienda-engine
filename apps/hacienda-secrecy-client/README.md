@@ -79,5 +79,6 @@ also checks the JavaScript bridge DTO annotations and the shared mark provenance
 union.
 
 The desktop provider runtime remains fail-closed if local detection is not
-complete. `open-original-viewer` also fails closed unless a native viewer
-session has registered and authorized the supplied references.
+complete. `open-original-viewer` also fails closed unless the supplied references
+match a registered original binding that passes authorization. The command then
+consumes that one-shot binding and issues the native viewer session.

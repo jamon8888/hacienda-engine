@@ -3,13 +3,20 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::http::{header, Method, Request, Response, StatusCode};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use zeroize::Zeroizing;
 
 pub const ORIGINAL_VIEWER_TTL: Duration = Duration::from_secs(60);
 const VIEWER_SCHEME: &str = "hacienda-viewer";
+const MAX_VIEWER_REQUESTS: usize = 4;
+const MAX_CACHED_ORIGINALS: usize = 4;
+
+fn try_acquire_request_slot(slots: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+    Arc::clone(slots).try_acquire_owned().ok()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OriginalViewerSession {
@@ -20,6 +27,7 @@ pub struct OriginalViewerSession {
     pub dossier_ref: Option<String>,
     pub mime_type: String,
     expires_at: Instant,
+    pub expires_at_unix_ms: u64,
 }
 
 #[derive(Clone, Default)]
@@ -47,6 +55,11 @@ impl OriginalViewerSessionRegistry {
         {
             return Err("Invalid original viewer session metadata".into());
         }
+        let expires_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+            + ORIGINAL_VIEWER_TTL.as_millis() as u64;
         let session = OriginalViewerSession {
             token: uuid::Uuid::new_v4().to_string(),
             window_label,
@@ -55,6 +68,7 @@ impl OriginalViewerSessionRegistry {
             dossier_ref,
             mime_type,
             expires_at: Instant::now() + ORIGINAL_VIEWER_TTL,
+            expires_at_unix_ms,
         };
         self.sessions
             .lock()
@@ -105,6 +119,14 @@ impl OriginalViewerSessionRegistry {
 pub struct OriginalViewerSessions {
     pub registry: OriginalViewerSessionRegistry,
     vault: Arc<AsyncMutex<VaultIntegration>>,
+    request_slots: Arc<Semaphore>,
+    originals: Arc<Mutex<HashMap<String, CachedOriginal>>>,
+}
+
+struct CachedOriginal {
+    window_label: String,
+    expires_at: Instant,
+    bytes: Zeroizing<Vec<u8>>,
 }
 
 impl OriginalViewerSessions {
@@ -112,6 +134,19 @@ impl OriginalViewerSessions {
         Self {
             registry: OriginalViewerSessionRegistry::default(),
             vault,
+            request_slots: Arc::new(Semaphore::new(MAX_VIEWER_REQUESTS)),
+            originals: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn try_admit_request(&self) -> Option<OwnedSemaphorePermit> {
+        try_acquire_request_slot(&self.request_slots)
+    }
+
+    pub fn revoke_window(&self, window_label: &str) {
+        self.registry.revoke_window(window_label);
+        if let Ok(mut originals) = self.originals.lock() {
+            originals.retain(|_, original| original.window_label != window_label);
         }
     }
 
@@ -158,18 +193,62 @@ impl OriginalViewerSessions {
             return empty_response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
 
-        let mut original = zeroize::Zeroizing::new(Vec::new());
-        let read_result = self
-            .vault
-            .blocking_lock()
-            .read_original(&session.version_ref, &mut original);
-        if read_result.is_err() {
-            return empty_response(StatusCode::NOT_FOUND);
+        let mut originals = match self.originals.lock() {
+            Ok(originals) => originals,
+            Err(_) => return empty_response(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        originals.retain(|_, original| original.expires_at > Instant::now());
+        if request.method() == Method::HEAD && !originals.contains_key(token) {
+            let vault = self.vault.blocking_lock();
+            if let Err(status) = self.registry.resolve(window_label, token) {
+                return empty_response(status);
+            }
+            let length = match vault.original_length(&session.version_ref) {
+                Ok(length) => length,
+                Err(_) => return empty_response(StatusCode::NOT_FOUND),
+            };
+            drop(vault);
+            if let Err(status) = self.registry.resolve(window_label, token) {
+                return empty_response(status);
+            }
+            return response_for_length(&session, &request, length);
+        }
+        if !originals.contains_key(token) {
+            let mut bytes = Zeroizing::new(Vec::new());
+            let vault = self.vault.blocking_lock();
+            if let Err(status) = self.registry.resolve(window_label, token) {
+                return empty_response(status);
+            }
+            if let Err(error) = vault.read_original(&session.version_ref, &mut bytes) {
+                tracing::error!(%error, "Original viewer could not read the authorized vault version");
+                return empty_response(StatusCode::NOT_FOUND);
+            }
+            drop(vault);
+            if originals.len() >= MAX_CACHED_ORIGINALS {
+                if let Some(oldest) = originals
+                    .iter()
+                    .min_by_key(|(_, original)| original.expires_at)
+                    .map(|(token, _)| token.clone())
+                {
+                    originals.remove(&oldest);
+                }
+            }
+            originals.insert(
+                token.to_owned(),
+                CachedOriginal {
+                    window_label: window_label.to_owned(),
+                    expires_at: session.expires_at,
+                    bytes,
+                },
+            );
         }
         if let Err(status) = self.registry.resolve(window_label, token) {
             return empty_response(status);
         }
-        response_for_bytes(&session, &request, &original)
+        let Some(original) = originals.get(token) else {
+            return empty_response(StatusCode::NOT_FOUND);
+        };
+        response_for_bytes(&session, &request, &original.bytes)
     }
 }
 
@@ -195,13 +274,13 @@ pub fn permits_viewer_navigation(value: &str, dev_url: Option<&str>) -> bool {
         return false;
     };
     let path_is_viewer = url.path() == "/original-viewer.html";
-    if !path_is_viewer {
+    if !path_is_viewer || !url.username().is_empty() || url.password().is_some() {
         return false;
     }
     if (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
         || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
     {
-        return true;
+        return url.port().is_none();
     }
     dev_url.is_some_and(|origin| {
         tauri::Url::parse(origin).ok().is_some_and(|allowed| {
@@ -218,14 +297,15 @@ fn response_for_bytes(
     request: &Request<Vec<u8>>,
     bytes: &[u8],
 ) -> Response<Cow<'static, [u8]>> {
-    let origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok());
-    let range = request
-        .headers()
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok());
+    let range = if request.method() == Method::HEAD {
+        None
+    } else {
+        request
+            .headers()
+            .get(header::RANGE)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| value.starts_with("bytes="))
+    };
     let (status, body, content_range) = match range {
         Some(value) => match parse_byte_range(value, bytes.len()) {
             Some((start, end)) => (
@@ -234,8 +314,10 @@ fn response_for_bytes(
                 Some(format!("bytes {start}-{end}/{}", bytes.len())),
             ),
             None => {
-                return response_builder(StatusCode::RANGE_NOT_SATISFIABLE, &session.mime_type)
-                    .header(header::CONTENT_RANGE, format!("bytes */{}", bytes.len()))
+                let builder =
+                    response_builder(StatusCode::RANGE_NOT_SATISFIABLE, &session.mime_type)
+                        .header(header::CONTENT_RANGE, format!("bytes */{}", bytes.len()));
+                return with_cors_headers(builder, request)
                     .body(Cow::Borrowed(&[]))
                     .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR));
             }
@@ -251,7 +333,37 @@ fn response_for_bytes(
     let mut builder = response_builder(status, &session.mime_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, selected_length);
-    if let Some(origin) = origin {
+    builder = with_cors_headers(builder, request);
+    if let Some(content_range) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, content_range);
+    }
+    builder
+        .body(Cow::Owned(body.to_vec()))
+        .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+fn response_for_length(
+    session: &OriginalViewerSession,
+    request: &Request<Vec<u8>>,
+    length: usize,
+) -> Response<Cow<'static, [u8]>> {
+    let builder = response_builder(StatusCode::OK, &session.mime_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, length);
+    with_cors_headers(builder, request)
+        .body(Cow::Borrowed(&[]))
+        .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+fn with_cors_headers(
+    mut builder: tauri::http::response::Builder,
+    request: &Request<Vec<u8>>,
+) -> tauri::http::response::Builder {
+    if let Some(origin) = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    {
         builder = builder
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
             .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
@@ -261,12 +373,7 @@ fn response_for_bytes(
                 "Accept-Ranges, Content-Length, Content-Range, Content-Type",
             );
     }
-    if let Some(content_range) = content_range {
-        builder = builder.header(header::CONTENT_RANGE, content_range);
-    }
     builder
-        .body(Cow::Owned(body.to_vec()))
-        .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
 fn response_builder(status: StatusCode, mime: &str) -> tauri::http::response::Builder {
@@ -375,6 +482,17 @@ mod tests {
     }
 
     #[test]
+    fn viewer_request_admission_is_bounded_and_reusable() {
+        let slots = Arc::new(Semaphore::new(MAX_VIEWER_REQUESTS));
+        let permits = (0..MAX_VIEWER_REQUESTS)
+            .map(|_| try_acquire_request_slot(&slots).expect("admitted request"))
+            .collect::<Vec<_>>();
+        assert!(try_acquire_request_slot(&slots).is_none());
+        drop(permits);
+        assert!(try_acquire_request_slot(&slots).is_some());
+    }
+
+    #[test]
     fn mime_routing_is_allowlisted_until_unvalidated_viewers_pass_their_proof_matrix() {
         assert_eq!(viewer_format("application/pdf"), Some("pdf"));
         assert_eq!(
@@ -431,6 +549,18 @@ mod tests {
             "no-store, no-cache, must-revalidate"
         );
         assert_eq!(response.body().as_ref(), b"PD");
+
+        let head = Request::builder()
+            .method(Method::HEAD)
+            .uri(format!("/{}/document", session.token))
+            .header(header::ORIGIN, "tauri://localhost")
+            .header(header::RANGE, "bytes=1-2")
+            .body(Vec::new())
+            .unwrap();
+        let response = response_for_bytes(&session, &head, body);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "4");
+        assert!(response.body().is_empty());
         assert!(is_local_origin(None));
         assert!(!is_local_origin(Some("https://attacker.invalid")));
         assert_eq!(

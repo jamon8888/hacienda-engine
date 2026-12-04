@@ -17,7 +17,10 @@ export function loadSharedPdfEngine() {
   sharedEnginePromise ??= import("@embedpdf/engines/pdfium-worker-engine").then(
     ({ createPdfiumEngine }) =>
       createPdfiumEngine(PDFIUM_WASM_URL, { fontFallback: null })
-  )
+  ).catch((error) => {
+    sharedEnginePromise = null
+    throw error
+  })
 
   return sharedEnginePromise
 }
@@ -33,7 +36,12 @@ export async function loadPdfDocument(url) {
           { mode: url.startsWith("blob:") ? "full-fetch" : "auto" }
         )
         .toPromise()
-    )
+    ).catch((error) => {
+      if (pdfDocumentCache.get(url) === documentPromise) {
+        pdfDocumentCache.delete(url)
+      }
+      throw error
+    })
     pdfDocumentCache.set(url, documentPromise)
   }
 
@@ -73,7 +81,12 @@ export function renderPdfThumbnailUrl({
         .toPromise()
 
       return URL.createObjectURL(blob)
-    })()
+    })().catch((error) => {
+      if (thumbnailUrlCache.get(cacheKey) === thumbnailPromise) {
+        thumbnailUrlCache.delete(cacheKey)
+      }
+      throw error
+    })
     thumbnailUrlCache.set(cacheKey, thumbnailPromise)
   }
 

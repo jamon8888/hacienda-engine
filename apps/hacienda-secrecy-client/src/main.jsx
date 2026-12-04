@@ -945,15 +945,29 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function openOriginal() {
     if (!projection || busy) return;
+    if (
+      ![
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      ].includes(projection.source.mime_type)
+    ) {
+      setStatus("Ce format reste disponible uniquement sous forme tokenisée.");
+      return;
+    }
     try {
-      await bridge.openOriginal({
+      const currentProjection = await bridge.loadDocument({
         documentRef: projection.document_id,
         versionRef: projection.version_id,
-        dossierRef: projection.dossier_ref,
-        originalRef: projection.source.original_ref,
-        viewerRef: projection.source.viewer_ref,
-        capabilityRef: projection.source.capability_ref,
-        mimeType: projection.source.mime_type,
+      });
+      await bridge.openOriginal({
+        documentRef: currentProjection.document_id,
+        versionRef: currentProjection.version_id,
+        dossierRef: currentProjection.dossier_ref,
+        originalRef: currentProjection.source.original_ref,
+        viewerRef: currentProjection.source.viewer_ref,
+        capabilityRef: currentProjection.source.capability_ref,
+        mimeType: currentProjection.source.mime_type,
       });
       setStatus("Original ouvert dans le viewer natif autorisé.");
     } catch {

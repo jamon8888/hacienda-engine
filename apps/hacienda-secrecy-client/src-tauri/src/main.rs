@@ -3144,8 +3144,11 @@ impl NativeOriginalViewer {
         }
     }
 
-    fn register(&self, binding: OriginalBinding) {
-        let mut bindings = self.bindings.lock().expect("binding lock");
+    fn register(&self, binding: OriginalBinding) -> Result<(), OriginalViewerError> {
+        let mut bindings = self
+            .bindings
+            .lock()
+            .map_err(|_| OriginalViewerError::Unavailable)?;
         let now = Instant::now();
         bindings.retain(|_, entry| entry.expires_at > now);
         if bindings.len() >= MAX_PENDING_ORIGINAL_BINDINGS {
@@ -3163,13 +3166,14 @@ impl NativeOriginalViewer {
                 expires_at: now + ORIGINAL_VIEWER_TTL,
             },
         );
+        Ok(())
     }
 }
 
 trait OriginalViewerAdapter: Send + Sync {
     fn authorize_original(&self, request: &OpenOriginalRequest) -> Result<(), OriginalViewerError>;
     fn consume_original(&self, request: &OpenOriginalRequest) -> Result<(), OriginalViewerError>;
-    fn register_original(&self, binding: OriginalBinding);
+    fn register_original(&self, binding: OriginalBinding) -> Result<(), OriginalViewerError>;
 }
 
 impl OriginalViewerAdapter for NativeOriginalViewer {
@@ -3231,8 +3235,8 @@ impl OriginalViewerAdapter for NativeOriginalViewer {
         Ok(())
     }
 
-    fn register_original(&self, binding: OriginalBinding) {
-        self.register(binding);
+    fn register_original(&self, binding: OriginalBinding) -> Result<(), OriginalViewerError> {
+        self.register(binding)
     }
 }
 
@@ -3250,7 +3254,9 @@ impl OriginalViewerAdapter for FailClosedOriginalViewer {
         Err(OriginalViewerError::Unavailable)
     }
 
-    fn register_original(&self, _binding: OriginalBinding) {}
+    fn register_original(&self, _binding: OriginalBinding) -> Result<(), OriginalViewerError> {
+        Err(OriginalViewerError::Unavailable)
+    }
 }
 
 struct OriginalViewerCommandState {
@@ -3273,8 +3279,10 @@ impl OriginalViewerCommandState {
         }
     }
 
-    fn register_original(&self, binding: OriginalBinding) {
-        self.adapter.register_original(binding);
+    fn register_original(&self, binding: OriginalBinding) -> Result<(), String> {
+        self.adapter
+            .register_original(binding)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -3324,7 +3332,11 @@ async fn authorize_and_audit_original(
             }],
         )
         .await
-        .map_err(|_| "Original viewer audit failed closed".to_owned())
+        .map_err(|error| {
+            tracing::error!(%error, "Original viewer audit failed closed");
+            "Original viewer audit failed closed".to_owned()
+        })?;
+    Ok(())
 }
 
 #[tauri::command(rename = "open-original-viewer")]
@@ -3357,10 +3369,11 @@ async fn open_original_viewer(
     )?;
     let format = viewer_format(&session.mime_type).unwrap_or("unsupported");
     let route = format!(
-        "original-viewer.html?session={}&format={}&source={}&tenant=local-full&dossier={}&document={}&version={}",
+        "original-viewer.html?session={}&format={}&source={}&expiresAt={}&tenant=local-full&dossier={}&document={}&version={}",
         session.token,
         format,
         source_uri(&session.token, cfg!(target_os = "windows")),
+        session.expires_at_unix_ms,
         session.dossier_ref.as_deref().unwrap_or("unassigned"),
         session.document_ref,
         session.version_ref,
@@ -3824,7 +3837,7 @@ async fn pick_document(
         .as_mut()
         .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
     let (projection, binding) = service.ingest_path(path).await?;
-    originals.register_original(binding);
+    originals.register_original(binding)?;
     Ok(projection)
 }
 
@@ -4179,7 +4192,7 @@ async fn ingest_dossier_entry(
                 },
                 None,
             )?;
-            originals.register_original(binding);
+            originals.register_original(binding)?;
             Ok(projection)
         }
         Err(failure) => {
@@ -4380,7 +4393,7 @@ async fn load_document(
         .as_mut()
         .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?
         .load(&request)?;
-    originals.register_original(binding);
+    originals.register_original(binding)?;
     Ok(projection)
 }
 
@@ -4444,7 +4457,7 @@ async fn save_document(
             )
         }
     };
-    originals.register_original(binding?);
+    originals.register_original(binding?)?;
     Ok(SaveDocumentCommandResponse {
         saved,
         workspace_revoked,
@@ -4800,8 +4813,28 @@ fn main() {
                 let label = context.webview_label().to_owned();
                 if let Some(sessions) = context.app_handle().try_state::<OriginalViewerSessions>() {
                     let sessions = sessions.inner().clone();
-                    std::thread::spawn(move || {
-                        responder.respond(sessions.respond(&label, request))
+                    let Some(permit) = sessions.try_admit_request() else {
+                        responder.respond(
+                            tauri::http::Response::builder()
+                                .status(tauri::http::StatusCode::SERVICE_UNAVAILABLE)
+                                .body(std::borrow::Cow::Borrowed(&[]))
+                                .expect("valid static protocol error response"),
+                        );
+                        return;
+                    };
+                    let _ = tauri::async_runtime::spawn(async move {
+                        let _permit = permit;
+                        let response = tauri::async_runtime::spawn_blocking(move || {
+                            sessions.respond(&label, request)
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            tauri::http::Response::builder()
+                                .status(tauri::http::StatusCode::SERVICE_UNAVAILABLE)
+                                .body(std::borrow::Cow::Borrowed(&[]))
+                                .expect("valid static protocol error response")
+                        });
+                        responder.respond(response);
                     });
                 } else {
                     responder.respond(
@@ -4921,7 +4954,7 @@ fn main() {
                 && window.label().starts_with("original-viewer-")
             {
                 if let Some(sessions) = window.app_handle().try_state::<OriginalViewerSessions>() {
-                    sessions.registry.revoke_window(window.label());
+                    sessions.revoke_window(window.label());
                 }
             }
         })
@@ -5617,7 +5650,9 @@ mod tests {
     #[test]
     fn native_viewer_requires_exact_document_version_and_capability_binding() {
         let viewer = NativeOriginalViewer::new();
-        viewer.register(OriginalBinding::from(&request()));
+        viewer
+            .register(OriginalBinding::from(&request()))
+            .expect("binding registry");
 
         let mut wrong_version = request();
         wrong_version.version_ref = "version-other".into();
@@ -5655,7 +5690,9 @@ mod tests {
     #[test]
     fn opening_an_original_session_consumes_its_capability_once() {
         let viewer = NativeOriginalViewer::new();
-        viewer.register(OriginalBinding::from(&request()));
+        viewer
+            .register(OriginalBinding::from(&request()))
+            .expect("binding registry");
 
         viewer.authorize_original(&request()).expect("authorized");
         viewer.consume_original(&request()).expect("consumed");
@@ -5672,7 +5709,9 @@ mod tests {
         for index in 0..=MAX_PENDING_ORIGINAL_BINDINGS {
             let mut request = request();
             request.capability_ref = format!("capability-{index}");
-            viewer.register(OriginalBinding::from(&request));
+            viewer
+                .register(OriginalBinding::from(&request))
+                .expect("binding registry");
         }
         assert_eq!(
             viewer.bindings.lock().expect("binding lock").len(),

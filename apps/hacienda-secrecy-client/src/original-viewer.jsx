@@ -30,6 +30,7 @@ function OriginalDocumentViewer() {
   const query = useMemo(() => new URLSearchParams(window.location.search), []);
   const source = resolveViewerSource(query.get("source"));
   const format = query.get("format");
+  const expiresAt = Number(query.get("expiresAt"));
   const supported = VIEWER_FORMATS.has(format);
   const tenant = displayRef(query.get("tenant"));
   const dossierRef = query.get("dossier");
@@ -40,9 +41,10 @@ function OriginalDocumentViewer() {
   const [expired, setExpired] = useState(false);
 
   useEffect(() => {
-    const timeout = window.setTimeout(() => setExpired(true), 60_000);
+    const remaining = Math.max(0, expiresAt - Date.now());
+    const timeout = window.setTimeout(() => setExpired(true), remaining);
     return () => window.clearTimeout(timeout);
-  }, []);
+  }, [expiresAt]);
 
   return (
     <main className="original-viewer">

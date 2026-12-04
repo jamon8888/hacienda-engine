@@ -73,6 +73,40 @@ const XLSX_SEARCH_DEBOUNCE_MS = 300
 const XLSX_GRID_HEADER_HEIGHT = 24
 const XLSX_GRID_ROW_HEADER_WIDTH = 40
 const XLSX_MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
+
+async function readBoundedWorkbook(response) {
+  const contentLength = response.headers.get("content-length")
+  if (contentLength && Number(contentLength) > XLSX_MAX_FILE_SIZE_BYTES) {
+    throw new Error("Workbook exceeds the 50 MiB display limit")
+  }
+  const reader = response.body?.getReader()
+  if (!reader) throw new Error("Workbook response cannot be streamed safely")
+
+  const chunks = []
+  let length = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      length += value.byteLength
+      if (length > XLSX_MAX_FILE_SIZE_BYTES) {
+        await reader.cancel()
+        throw new Error("Workbook exceeds the 50 MiB display limit")
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  const bytes = new Uint8Array(length)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return bytes.buffer
+}
 const ZOOM_OPTIONS = [10, 25, 50, 75, 100, 125, 150, 175, 200, 400]
 // Stable reference so the thumbnails memo isn't invalidated on every render
 // (e.g. by selection changes), which would recompute every sheet thumbnail.
@@ -527,8 +561,8 @@ function WorkbookSearchPopover({
     appliedResultKeyRef.current = ""
     setSearchQuery(nextQuery)
     setActiveResultIndex(0)
+    setSearchResults([])
     if (!nextQuery) {
-      setSearchResults([])
       setIsSearching(false)
       return
     }
@@ -557,6 +591,9 @@ function WorkbookSearchPopover({
   const handleSearchDraftChange = (nextDraft) => {
     searchRequestIdRef.current += 1
     setSearchDraft(nextDraft)
+    setSearchResults([])
+    setActiveResultIndex(0)
+    appliedResultKeyRef.current = ""
     if (!nextDraft.trim()) {
       runSearch("")
       return
@@ -955,17 +992,16 @@ const WorkbookSheetTabsInner = React.memo(function WorkbookSheetTabsInner({
   }, [clearCloseTimeout, clearOpenTimeout])
   React.useEffect(() => {
     thumbnails.forEach((thumbnail) => {
-      setThumbnailUrls((current) => {
-        if (current[thumbnail.sheetIndex]) return current
-        const canvas = document.createElement("canvas")
-        canvas.width = thumbnail.width
-        canvas.height = thumbnail.height
-        if (!thumbnail.paint(canvas)) return current
-        return {
-          ...current,
-          [thumbnail.sheetIndex]: canvas.toDataURL("image/png"),
-        }
-      })
+      const canvas = document.createElement("canvas")
+      canvas.width = thumbnail.width
+      canvas.height = thumbnail.height
+      if (!thumbnail.paint(canvas)) return
+      const nextUrl = canvas.toDataURL("image/png")
+      setThumbnailUrls((current) =>
+        current[thumbnail.sheetIndex] === nextUrl
+          ? current
+          : { ...current, [thumbnail.sheetIndex]: nextUrl }
+      )
     })
   }, [thumbnails])
   React.useEffect(() => {
@@ -1146,8 +1182,9 @@ export function XlsxWorkbookSurface({
                 <div className="max-w-sm rounded-lg border bg-background p-4 text-sm">
                   <p className="font-medium">File too large</p>
                   <p className="mt-1 text-muted-foreground">
-                    This workbook exceeds the display limit. Download it to view
-                    the full file.
+                    {showDownloadButton
+                      ? "This workbook exceeds the display limit. Download it to view the full file."
+                      : "This workbook exceeds the display limit and cannot be opened here."}
                   </p>
                 </div>
               </div>
@@ -1221,6 +1258,7 @@ function XlsxViewerContent({
   url
 }) {
   const fileInputRef = React.useRef(null)
+  const uploadRequestIdRef = React.useRef(0)
   const [uploadedWorkbook, setUploadedWorkbook] =
     React.useState(null)
   const sourceFileName = React.useMemo(
@@ -1245,14 +1283,16 @@ function XlsxViewerContent({
   )
   React.useEffect(() => {
     let isCurrent = true
+    const controller = new AbortController()
     async function loadWorkbook() {
       if (!url) return
       try {
-        const response = await fetch(url)
+        const response = await fetch(url, { signal: controller.signal })
+        if (!isCurrent) return
         if (!response.ok) {
           throw new Error(`Failed to fetch XLSX (${response.status})`)
         }
-        const nextWorkbookBuffer = await response.arrayBuffer()
+        const nextWorkbookBuffer = await readBoundedWorkbook(response)
         if (!isCurrent) return
         setWorkbookBuffer(nextWorkbookBuffer)
       } catch (error) {
@@ -1265,19 +1305,33 @@ function XlsxViewerContent({
     void loadWorkbook()
     return () => {
       isCurrent = false
+      controller.abort()
     }
   }, [url])
   async function handleUpload(event) {
     const file = event.target.files?.[0]
     event.target.value = ""
     if (!file) return
-    const buffer = await file.arrayBuffer()
+    const requestId = ++uploadRequestIdRef.current
     setLoadError(undefined)
-    setUploadedWorkbook({
-      buffer,
-      fileName: file.name,
-      identity: `${file.name}-${file.size}-${file.lastModified}`,
-    })
+    if (file.size > XLSX_MAX_FILE_SIZE_BYTES) {
+      setUploadedWorkbook(null)
+      setLoadError("Workbook exceeds the 50 MiB display limit")
+      return
+    }
+    try {
+      const buffer = await file.arrayBuffer()
+      if (requestId !== uploadRequestIdRef.current) return
+      setUploadedWorkbook({
+        buffer,
+        fileName: file.name,
+        identity: `${file.name}-${file.size}-${file.lastModified}`,
+      })
+    } catch {
+      if (requestId === uploadRequestIdRef.current) {
+        setLoadError("Unable to read the selected workbook")
+      }
+    }
   }
   const activeBuffer = uploadedWorkbook?.buffer ?? workbookBuffer
   const activeFileName = uploadedWorkbook?.fileName ?? displayFileName
@@ -1290,13 +1344,13 @@ function XlsxViewerContent({
           className
         )}
       >
-        <input
+        {showUpload && <input
           ref={fileInputRef}
           type="file"
           accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
           className="hidden"
           onChange={handleUpload}
-        />
+        />}
         <WorkbookStandaloneToolbar
           onUploadClick={() => fileInputRef.current?.click()}
           showUploadButton={showUpload}
@@ -1305,19 +1359,23 @@ function XlsxViewerContent({
         <div className="grid min-h-0 flex-1 place-items-center bg-muted/30 p-4">
           <div className="max-w-md rounded-lg border bg-background p-4 text-center text-sm shadow-xs">
             <p className="font-medium">Upload a workbook to preview</p>
-            <p className="mt-1 text-muted-foreground">
-              Pass an XLSX URL with the <code>src</code> prop or upload a file.
-            </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="mt-4"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Upload className="size-4" />
-              Upload XLSX
-            </Button>
+            {showUpload && (
+              <>
+                <p className="mt-1 text-muted-foreground">
+                  Pass an XLSX URL with the <code>src</code> prop or upload a file.
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="mt-4"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Upload className="size-4" />
+                  Upload XLSX
+                </Button>
+              </>
+            )}
           </div>
         </div>
       </div>
@@ -1331,13 +1389,13 @@ function XlsxViewerContent({
           className
         )}
       >
-        <input
+        {showUpload && <input
           ref={fileInputRef}
           type="file"
           accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
           className="hidden"
           onChange={handleUpload}
-        />
+        />}
         <WorkbookStandaloneToolbar
           onUploadClick={() => fileInputRef.current?.click()}
           showUploadButton={showUpload}
@@ -1347,7 +1405,7 @@ function XlsxViewerContent({
           <div className="max-w-md rounded-lg border bg-background p-4 text-sm">
             <p className="font-medium">Unable to display workbook</p>
             <p className="mt-1 text-muted-foreground">{loadError}</p>
-            <Button
+            {showUpload && <Button
               type="button"
               variant="outline"
               size="sm"
@@ -1356,7 +1414,7 @@ function XlsxViewerContent({
             >
               <Upload className="size-4" />
               Upload XLSX
-            </Button>
+            </Button>}
           </div>
         </div>
       </div>
@@ -1370,13 +1428,13 @@ function XlsxViewerContent({
           className
         )}
       >
-        <input
+        {showUpload && <input
           ref={fileInputRef}
           type="file"
           accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
           className="hidden"
           onChange={handleUpload}
-        />
+        />}
         <WorkbookStandaloneToolbar
           onUploadClick={() => fileInputRef.current?.click()}
           showUploadButton={showUpload}
@@ -1388,13 +1446,13 @@ function XlsxViewerContent({
   }
   return (
     <div className={cn("overflow-hidden", className)}>
-      <input
+      {showUpload && <input
         ref={fileInputRef}
         type="file"
         accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
         className="hidden"
         onChange={handleUpload}
-      />
+      />}
       <XlsxWorkbookLoadedViewer
         className={className}
         fileName={activeFileName}
