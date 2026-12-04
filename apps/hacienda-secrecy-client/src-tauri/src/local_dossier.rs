@@ -1289,6 +1289,8 @@ mod tests {
             Some("outcome_uncertain")
         );
 
+        drop(_indexed);
+        drop(indexed);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
@@ -1317,7 +1319,7 @@ mod tests {
         );
         assert!(ensure_terminal_status_reserve(&oversized)
             .expect_err("oversized snapshot must fail closed")
-            .contains("supported encrypted size"));
+            .contains("insufficient encrypted space"));
         drop(oversized);
         fs::remove_dir_all(root).expect("remove synthetic directory");
     }
