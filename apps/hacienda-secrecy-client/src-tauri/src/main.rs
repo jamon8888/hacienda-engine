@@ -1540,7 +1540,7 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_document(&path).await?;
-        self.ingest_bytes(filename, expected_mime, bytes, || Ok(()), None)
+        self.ingest_bytes(filename, expected_mime, bytes, || Ok(()), None, None)
             .await
     }
 
@@ -1549,6 +1549,8 @@ impl LocalFullDocumentService {
         filename: String,
         file: std::fs::File,
         expected_content_hash: String,
+        dossier_snapshot: LocalDossierSnapshot,
+        dossier_entry_ref: String,
         validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
         ingestion_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
@@ -1566,6 +1568,7 @@ impl LocalFullDocumentService {
             expected_mime,
             bytes,
             validate_before_commit,
+            Some((dossier_snapshot, dossier_entry_ref)),
             Some(ingestion_permit),
         )
         .await
@@ -1577,6 +1580,7 @@ impl LocalFullDocumentService {
         expected_mime: String,
         bytes: Vec<u8>,
         validate_before_commit: impl FnOnce() -> Result<(), String> + Send + 'static,
+        dossier_snapshot: Option<(LocalDossierSnapshot, String)>,
         ingestion_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         let detected_mime = xberg::detect_mime_type_from_bytes(&bytes)
@@ -1595,6 +1599,31 @@ impl LocalFullDocumentService {
             .map_err(|_| "LocalFull extraction or redaction failed closed".to_owned())?;
         ensure_complete_local_extraction(&result.extraction)?;
         let review_required = result.review_submitted > 0;
+        let dossier_state = dossier_snapshot
+            .map(|(mut snapshot, entry_ref)| {
+                let entry = snapshot
+                    .inventory
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.reference == entry_ref && entry.kind == "file")
+                    .ok_or_else(|| "Dossier entry disappeared before commit".to_owned())?;
+                entry.status = if review_required {
+                    "needs_review"
+                } else {
+                    "ready"
+                }
+                .to_owned();
+                entry.reason = None;
+                let bytes =
+                    Zeroizing::new(serde_json::to_vec(&snapshot).map_err(|_| {
+                        "Could not serialize the final dossier snapshot".to_owned()
+                    })?);
+                if bytes.len() > MAX_LOCAL_DOSSIER_STATE_BYTES {
+                    return Err("Dossier inventory exceeds the supported encrypted size".to_owned());
+                }
+                Ok(bytes)
+            })
+            .transpose()?;
         let redacted = RedactedXbergDocument::from_hacienda_result(&result, 0)
             .map_err(|_| "LocalFull extraction did not produce a redacted document".to_owned())?;
         let document_ref = opaque_reference("doc");
@@ -1620,22 +1649,26 @@ impl LocalFullDocumentService {
             let ingest_projection = projection_json.clone();
             let ingest_document_ref = document_ref.clone();
             let ingest_version_ref = version_ref.clone();
+            let ingest_dossier_state = dossier_state;
             let outcome = tokio::task::spawn_blocking(move || {
                 let _ingestion_permit = ingestion_permit;
                 let mut guard = guard;
                 commit_if_source_unchanged(validate_before_commit, || {
-                    guard
-                        .ingest_document(crate::vault_integration::VaultIngest {
-                            document_bytes: &ingest_bytes,
-                            projection: &ingest_projection,
-                            document_ref: &ingest_document_ref,
-                            version_ref: &ingest_version_ref,
-                            parent_version: None,
-                            expected_active_version: None,
-                            review_required,
-                            index_collection: LOCAL_EMBEDDING_COLLECTION,
-                        })
-                        .map_err(|error| format!("Vault ingest failed: {error}"))
+                    let input = crate::vault_integration::VaultIngest {
+                        document_bytes: &ingest_bytes,
+                        projection: &ingest_projection,
+                        document_ref: &ingest_document_ref,
+                        version_ref: &ingest_version_ref,
+                        parent_version: None,
+                        expected_active_version: None,
+                        review_required,
+                        index_collection: LOCAL_EMBEDDING_COLLECTION,
+                    };
+                    match ingest_dossier_state.as_deref() {
+                        Some(snapshot) => guard.ingest_document_with_dossier_state(input, snapshot),
+                        None => guard.ingest_document(input),
+                    }
+                    .map_err(|error| format!("Vault ingest failed: {error}"))
                 })
             })
             .await
@@ -4162,19 +4195,7 @@ async fn ingest_dossier_entry(
     let (filename, file, expected_content_hash) = dossiers
         .open_entry(&request.dossier_ref, &request.entry_ref)
         .await?;
-    let previous = dossiers.begin_processing(&request.dossier_ref, &request.entry_ref)?;
-    if let Err(error) =
-        persist_local_dossier_snapshot(&state, &dossiers, dossiers.snapshot()?).await
-    {
-        let _ = dossiers.update_status(
-            &request.dossier_ref,
-            &request.entry_ref,
-            &previous.status,
-            previous.reason.as_deref(),
-        );
-        tracing::error!(%error, "Could not persist dossier processing state");
-        return Err(error);
-    }
+    dossiers.begin_processing(&request.dossier_ref, &request.entry_ref)?;
     let result = await_dossier_ingestion(LOCAL_DOSSIER_INGESTION_TIMEOUT, async {
         let mut service_guard = state.service().await?;
         let service = service_guard
@@ -4188,6 +4209,8 @@ async fn ingest_dossier_entry(
                 filename,
                 file,
                 expected_content_hash,
+                dossiers.snapshot()?,
+                request.entry_ref.clone(),
                 move || {
                     if source_state.entry_unchanged(&dossier_ref, &entry_ref)? {
                         Ok(())
@@ -4212,20 +4235,6 @@ async fn ingest_dossier_entry(
                 },
                 None,
             )?;
-            if let Err(error) =
-                persist_local_dossier_snapshot(&state, &dossiers, dossiers.snapshot()?).await
-            {
-                tracing::error!(%error, "Ingestion committed but terminal dossier state could not be saved; automatic retry is disabled");
-                dossiers.update_status(
-                    &request.dossier_ref,
-                    &request.entry_ref,
-                    "failed",
-                    Some("outcome_uncertain"),
-                )?;
-                let _ =
-                    persist_local_dossier_snapshot(&state, &dossiers, dossiers.snapshot()?).await;
-                return Err("Dossier recovery requires an application restart: ingestion outcome is uncertain; check saved documents before rescanning or retrying".to_owned());
-            }
             originals.register_original(binding);
             Ok(projection)
         }
@@ -4239,7 +4248,7 @@ async fn ingest_dossier_entry(
                 DossierIngestFailure::Processing(error) => ("processing_failed", error, false),
                 DossierIngestFailure::TimedOut => (
                     "ingestion_timeout",
-                    "Dossier ingestion timed out after 30 minutes; its outcome is uncertain. Restart Hacienda to reconcile the vault, then verify saved documents before retrying".to_owned(),
+                    "Dossier ingestion timed out after 30 minutes; restart Hacienda to reconcile the vault before retrying".to_owned(),
                     true,
                 ),
             };
