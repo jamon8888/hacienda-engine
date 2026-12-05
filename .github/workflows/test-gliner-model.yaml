@@ -3,8 +3,10 @@ name: Test pinned GLiNER model
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main]
     paths:
+      - "hacienda-core/src/pii/**"
+      - "model-assets/registry.json"
+      - "vendor/xberg-gliner/**"
       - "apps/hacienda-secrecy-client/src-tauri/Cargo.toml"
       - "apps/hacienda-secrecy-client/src-tauri/Cargo.lock"
       - "apps/hacienda-secrecy-client/src-tauri/src/**"
