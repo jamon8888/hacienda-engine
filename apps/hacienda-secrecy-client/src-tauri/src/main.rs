@@ -4,6 +4,7 @@
 // Those items are live in the shipped app; only the test-harness build sees them as dead.
 #![cfg_attr(test, allow(dead_code))]
 
+use crate::backup_durability;
 use crate::pseudonym_key_backup::{self, BackupError, RestoredKeySet};
 use crate::sqlite_vault::VaultLimits;
 #[cfg(not(test))]
@@ -40,6 +41,7 @@ use tauri::{WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tokio::io::AsyncReadExt;
 use zeroize::{Zeroize, Zeroizing};
 
+mod backup_durability;
 mod local_dossier;
 mod local_vault;
 mod pseudonym_key_backup;
@@ -624,15 +626,14 @@ impl OsCredentialKeyStore {
             .map_err(|_| KeyLifecycleError::Unavailable)?;
         entry
             .set_secret(&serialized)
-            .map_err(|_| KeyLifecycleError::Unavailable)?;
-        let committed: LocalKeyManifest = serde_json::from_slice(
-            &entry
-                .get_secret()
-                .map_err(|_| KeyLifecycleError::Unavailable)?,
-        )
-        .map_err(|_| KeyLifecycleError::Unavailable)?;
+            .map_err(|_| KeyLifecycleError::ManifestUncertain)?;
+        let raw = entry
+            .get_secret()
+            .map_err(|_| KeyLifecycleError::ManifestUncertain)?;
+        let committed: LocalKeyManifest =
+            serde_json::from_slice(&raw).map_err(|_| KeyLifecycleError::ManifestUncertain)?;
         if committed.active != manifest.active || committed.keys != manifest.keys {
-            return Err(KeyLifecycleError::Unavailable);
+            return Err(KeyLifecycleError::ManifestUncertain);
         }
         Ok(())
     }
@@ -700,6 +701,7 @@ enum KeyLifecycleError {
     CorruptBackup,
     AlreadyConfigured,
     StateChanged,
+    ManifestUncertain,
     Unavailable,
 }
 
@@ -707,6 +709,16 @@ fn map_key_lifecycle_vault_error(error: VaultError) -> KeyLifecycleError {
     match error {
         VaultError::ExistingDataWithoutKey => KeyLifecycleError::Missing,
         _ => KeyLifecycleError::Unavailable,
+    }
+}
+
+fn restore_error_message(error: KeyLifecycleError) -> &'static str {
+    match error {
+        KeyLifecycleError::AlreadyConfigured => "Backup key material conflicts with an existing key. No existing key was overwritten.",
+        KeyLifecycleError::Missing => "The backup does not contain every key required by the current manifest. No active key was changed.",
+        KeyLifecycleError::StateChanged => "The backup has a different active key ID than the current keyring. Restore was refused to prevent rollback.",
+        KeyLifecycleError::ManifestUncertain => "The keyring may have committed the restored active key, but readback could not confirm it. Restart Hacienda and verify key state before retrying.",
+        _ => "The key backup was verified but could not be committed to the OS keyring. No active key was changed.",
     }
 }
 
@@ -1040,6 +1052,13 @@ mod local_key_store_tests {
             pseudonym_key_backup::decrypt(&encrypted, "synthetic recovery passphrase").unwrap();
         assert!(backup_matches_keyset(&backup, "synthetic-vault", &pending));
         assert!(!backup_matches_keyset(&backup, "different-vault", &pending));
+    }
+
+    #[test]
+    fn restore_manifest_readback_failure_is_reported_as_uncertain() {
+        let message = restore_error_message(KeyLifecycleError::ManifestUncertain);
+        assert!(message.contains("may have committed"));
+        assert!(!message.contains("No active key was changed"));
     }
 
     #[test]
@@ -4246,6 +4265,9 @@ async fn rotate_local_pseudonym_key(
     request: KeyPassphraseRequest,
 ) -> Result<String, String> {
     require_main_window(&window)?;
+    if !cfg!(unix) {
+        return Err("Key rotation is disabled because durable backup directory synchronization is unavailable on this platform.".to_owned());
+    }
     let passphrase = Zeroizing::new(request.passphrase);
     if !(12..=1024).contains(&passphrase.chars().count()) {
         return Err("Use a backup passphrase between 12 and 1024 characters.".to_owned());
@@ -4303,11 +4325,23 @@ async fn rotate_local_pseudonym_key(
     if !backup_matches_keyset(&verified, &vault_id, &next) {
         return Err("The written backup does not match the pending key set; the active key was not changed.".to_owned());
     }
-    match store.commit_rotation(&next, &keys.active, &expected_ids) {
+    let result = backup_durability::commit_after_sync(&path, || {
+        store.commit_rotation(&next, &keys.active, &expected_ids)
+    })
+    .map_err(|_| {
+        "The backup file could not be durably recorded in its directory; rotation was not applied. Choose a local disk destination and retry.".to_owned()
+    })?;
+    match result {
         Ok(()) => Ok(format!("Encrypted backup created. Key {} is active after you restart Hacienda.", next.active)),
         Err(KeyLifecycleError::StateChanged) => Err("Another process changed the key set. The encrypted backup was created, but rotation was not applied; restart and retry.".to_owned()),
+        Err(KeyLifecycleError::ManifestUncertain) => Err("The backup is durable, but the keyring may have committed the new active key. Restart Hacienda and verify the active key state before retrying.".to_owned()),
         Err(_) => Err("The encrypted backup was created, but key rotation did not complete. The previous active key remains in use unless the keyring committed the update; restart Hacienda before continuing.".to_owned()),
     }
+}
+
+#[tauri::command(rename = "pseudonym-key-rotation-supported")]
+fn pseudonym_key_rotation_supported() -> bool {
+    cfg!(unix)
 }
 
 #[tauri::command(rename = "restore-local-pseudonym-key-backup")]
@@ -4366,12 +4400,7 @@ async fn restore_local_pseudonym_key_backup(
     }
     OsCredentialKeyStore(Some(state.root.clone()))
         .restore(restored)
-        .map_err(|error| match error {
-            KeyLifecycleError::AlreadyConfigured => "Backup key material conflicts with an existing key. No existing key was overwritten.".to_owned(),
-            KeyLifecycleError::Missing => "The backup does not contain every key required by the current manifest. No active key was changed.".to_owned(),
-            KeyLifecycleError::StateChanged => "The backup has a different active key ID than the current keyring. Restore was refused to prevent rollback.".to_owned(),
-            _ => "The key backup was verified but could not be committed to the OS keyring. No active key was changed.".to_owned(),
-        })?;
+        .map_err(|error| restore_error_message(error).to_owned())?;
     Ok("Pseudonym keys restored to the OS keyring. Restart Hacienda to use them; the SQLite vault key is separate and was not restored.".to_owned())
 }
 
@@ -5086,6 +5115,7 @@ fn main() {
             pseudonymize_selection,
             local_pii_status,
             rotate_local_pseudonym_key,
+            pseudonym_key_rotation_supported,
             restore_local_pseudonym_key_backup,
             pick_document,
             pick_local_dossier,

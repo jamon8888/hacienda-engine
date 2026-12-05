@@ -1190,6 +1190,13 @@ function PseudonymKeyLifecycle() {
   const [passphrase, setPassphrase] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+  const [rotationSupported, setRotationSupported] = useState(false);
+
+  useEffect(() => {
+    void invoke<boolean>("pseudonym-key-rotation-supported")
+      .then(setRotationSupported)
+      .catch(() => setRotationSupported(false));
+  }, []);
 
   async function rotate(event) {
     event.preventDefault();
@@ -1238,13 +1245,18 @@ function PseudonymKeyLifecycle() {
           maxLength={1024}
           disabled={busy}
         />
-        <button type="submit" disabled={busy || passphrase.length < 12}>
+        <button type="submit" disabled={busy || !rotationSupported || passphrase.length < 12}>
           Sauvegarder et tourner la clé
         </button>
         <button type="button" disabled={busy || !passphrase} onClick={() => void restore()}>
           Restaurer une sauvegarde
         </button>
       </form>
+      {!rotationSupported && (
+        <p className="status" role="status">
+          La rotation est désactivée sur cette plateforme car Hacienda ne peut pas garantir la synchronisation durable du dossier de sauvegarde.
+        </p>
+      )}
       {status && <p className="status" role="status">{status}</p>}
       <p className="status">
         Cette sauvegarde concerne uniquement les clés de pseudonymisation. Elle ne restaure pas les originaux chiffrés du coffre local.
