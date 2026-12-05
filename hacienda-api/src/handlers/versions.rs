@@ -50,7 +50,7 @@ fn entities_from_json(entities_json: &Value) -> Vec<EntityDto> {
     serde_json::from_value::<Vec<hacienda_core::pii::MergedEntity>>(entities_json.clone())
         .unwrap_or_default()
         .into_iter()
-        .map(EntityDto::from)
+        .map(EntityDto::without_text)
         .collect()
 }
 
@@ -367,4 +367,27 @@ pub async fn get_diff_job(
         lines,
         error: job.error,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::entities_from_json;
+
+    #[test]
+    fn legacy_version_entities_do_not_reveal_span_text() {
+        let stored = serde_json::json!([{
+            "category": "person",
+            "text": "PRIVATE_CANARY_PERSON",
+            "start": 0,
+            "end": 20,
+            "confidence": 0.99,
+            "source": "model",
+            "format_preserving": false,
+            "redact_template": "[PERSON]"
+        }]);
+
+        let json = serde_json::to_string(&entities_from_json(&stored)).unwrap();
+
+        assert!(!json.contains("PRIVATE_CANARY_PERSON"), "{json}");
+    }
 }

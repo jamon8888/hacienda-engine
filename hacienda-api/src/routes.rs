@@ -101,6 +101,16 @@ pub static ROUTE_TABLE: &[RouteSpec] = &[
         make_router: || post(documents::process_documents_async),
     },
     RouteSpec {
+        path: "/v1/documents/protected",
+        access: Access::Capability(Capability::DocumentsProcess),
+        make_router: || post(documents::process_documents_protected),
+    },
+    RouteSpec {
+        path: "/v1/documents/protected/async",
+        access: Access::Capability(Capability::DocumentsProcess),
+        make_router: || post(documents::process_documents_protected_async),
+    },
+    RouteSpec {
         path: "/v1/jobs",
         access: Access::Capability(Capability::DocumentsProcess),
         make_router: || get(jobs::list_jobs),
@@ -1063,6 +1073,39 @@ pub(crate) mod tests {
         assert_eq!(documents[0]["structured"]["mime_type"], "text/plain");
         assert_eq!(documents[0]["structured"]["counts"]["pages"], 0);
         assert!(documents[0]["structured"]["tables"].is_array());
+    }
+
+    #[tokio::test]
+    async fn protected_document_routes_refuse_when_pii_profile_is_missing() {
+        use data_encoding::BASE64;
+
+        let body_content = BASE64.encode(b"PRIVATE_CANARY_PROTECTED");
+        let request_body = format!(
+            r#"{{"documents":[{{"filename":"a.txt","mime_type":"text/plain","content_base64":"{body_content}"}}]}}"#
+        );
+
+        for path in ["/v1/documents/protected", "/v1/documents/protected/async"] {
+            let response = build_router(test_state_no_auth())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(request_body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status().as_u16(), 400, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("PRIVATE_CANARY_PROTECTED"),
+                "protected error echoed the document"
+            );
+        }
     }
 
     /// `GET /v1/review` and `POST /v1/review/{id}/decide` are declared under two

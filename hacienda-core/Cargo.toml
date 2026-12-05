@@ -9,6 +9,9 @@ license.workspace = true
 default = ["jobs"]
 # Enables the Candle GLiNER2 NER backend (with LoRA adapter support) through xberg.
 ner-candle = ["xberg/ner-candle"]
+# Enables Xberg's native Tesseract OCR backend. Keep it opt-in because it builds
+# vendored native dependencies; protected PDF/image processing fails closed without it.
+tesseract-ocr = ["xberg/ocr"]
 # wasm32 sibling of `ner-candle`: loads the same Candle GLiNER2 backend from in-memory
 # bytes (`NerDetector::from_candle_bytes`) instead of a filesystem model directory —
 # there's no disk to read from in a browser.
