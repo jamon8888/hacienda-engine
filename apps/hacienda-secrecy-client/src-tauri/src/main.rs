@@ -4,8 +4,7 @@
 // Those items are live in the shipped app; only the test-harness build sees them as dead.
 #![cfg_attr(test, allow(dead_code))]
 
-use crate::backup_durability;
-use crate::pseudonym_key_backup::{self, BackupError, RestoredKeySet};
+use crate::pseudonym_key_backup::{BackupError, RestoredKeySet};
 use crate::sqlite_vault::VaultLimits;
 #[cfg(not(test))]
 use crate::vault_key::VaultKeyResolver;
@@ -476,7 +475,7 @@ impl LocalPseudonymKeyStore for OsCredentialKeyStore {
             }
             let mut keys = HashMap::new();
             for id in &manifest.keys {
-                let entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, keyring_user_for_key(id))
+                let entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, &keyring_user_for_key(id))
                     .map_err(|_| VaultError::Locked)?;
                 let secret = match entry.get_secret() {
                     Ok(secret) => secret,
@@ -528,7 +527,8 @@ impl OsCredentialKeyStore {
         {
             return Err(KeyLifecycleError::CorruptBackup);
         }
-        let entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, keyring_user_for_key(&next.active))
+        let entry =
+            keyring::Entry::new(LOCAL_KEYRING_SERVICE, &keyring_user_for_key(&next.active))
             .map_err(|_| KeyLifecycleError::Unavailable)?;
         match entry.get_secret() {
             Ok(_) => return Err(KeyLifecycleError::StateChanged),
@@ -566,7 +566,7 @@ impl OsCredentialKeyStore {
         let mut current = HashMap::new();
         if let Some(manifest) = &current_manifest {
             for id in &manifest.keys {
-                let entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, keyring_user_for_key(id))
+                let entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, &keyring_user_for_key(id))
                     .map_err(|_| KeyLifecycleError::Unavailable)?;
                 match entry.get_secret() {
                     Ok(secret) => {
@@ -595,7 +595,7 @@ impl OsCredentialKeyStore {
         }
         let keys = merge_restored_keys(current, current_manifest.as_ref(), restored)?;
         for (id, key) in &keys.keys {
-            let entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, keyring_user_for_key(id))
+            let entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, &keyring_user_for_key(id))
                 .map_err(|_| KeyLifecycleError::Unavailable)?;
             match entry.get_secret() {
                 Ok(existing) if existing.as_slice() == key.as_ref() => continue,
