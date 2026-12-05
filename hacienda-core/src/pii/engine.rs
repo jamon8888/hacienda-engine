@@ -46,7 +46,8 @@ impl RegexEngine {
     /// Find every non-overlapping PII span in `text`, ordered by start offset.
     ///
     /// When two patterns match overlapping spans the earlier-starting match wins;
-    /// ties are broken by the pattern order in [`builtin_patterns`].
+    /// ties at the same start prefer the longer span, then the pattern order in
+    /// [`builtin_patterns`].
     ///
     /// A pattern with a [`PatternMeta::validator`] has its matched text checked before
     /// being kept: `Some(false)` drops the match entirely (e.g. a 16-digit run that fails
@@ -109,7 +110,7 @@ impl RegexEngine {
             }
         }
 
-        entities.sort_by(|a, b| a.start.cmp(&b.start).then(a.end.cmp(&b.end)));
+        entities.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
 
         let mut deduped: Vec<RegexEntity> = Vec::with_capacity(entities.len());
         for entity in entities {
@@ -142,6 +143,22 @@ mod tests {
         assert_eq!(
             categories("write to alice@example.com now"),
             vec![PiiCategory::Email]
+        );
+    }
+
+    #[test]
+    fn should_match_a_complete_french_phone_number() {
+        let text = "Phone: +33 6 12 34 56 78";
+        let entity = RegexEngine::new()
+            .unwrap()
+            .find_all(text)
+            .into_iter()
+            .find(|entity| entity.category == PiiCategory::PhoneNumber)
+            .unwrap();
+
+        assert_eq!(
+            &text[entity.start as usize..entity.end as usize],
+            "+33 6 12 34 56 78"
         );
     }
 
