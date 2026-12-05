@@ -1,0 +1,26 @@
+{
+  "name": "hacienda-win32-x64-msvc",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jamon8888/hacienda-engine.git"
+  },
+  "author": "Hacienda contributors",
+  "main": "hacienda-node.win32-x64-msvc.node",
+  "files": [
+    "hacienda-node.win32-x64-msvc.node"
+  ],
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "engines": {
+    "node": ">= 22"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
