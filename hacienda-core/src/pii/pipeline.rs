@@ -4,13 +4,13 @@
 //! `let model_entities = Vec::new();`, so only regex spans were ever detected and the
 //! configured model was never consulted.
 
+use crate::pii::PiiError;
 use crate::pii::config::PipelineConfig;
 use crate::pii::context;
 use crate::pii::engine::RegexEngine;
-use crate::pii::merge::{merge_entities, MergedEntity};
-use crate::pii::ner::{to_pii_category, NerDetector};
+use crate::pii::merge::{MergedEntity, merge_entities};
+use crate::pii::ner::{NerDetector, to_pii_category};
 use crate::pii::types::{MergeConfig, MergePriority, ModelEntity, RegexEntity};
-use crate::pii::PiiError;
 use crate::redaction::pseudonym::category_label;
 use crate::redaction::{Pseudonymiser, RedactionAuditEntry, RedactionEngine, RedactionMode};
 use serde::{Deserialize, Serialize};
@@ -508,9 +508,9 @@ mod tests {
     use crate::redaction::RedactionMode;
     use crate::tenancy::TenantId;
     use std::sync::Arc;
+    use xberg::Result as XbergResult;
     use xberg::text::ner::NerBackend;
     use xberg::types::entity::{Entity, EntityCategory};
-    use xberg::Result as XbergResult;
 
     struct StubBackend(Vec<Entity>);
 
@@ -781,10 +781,10 @@ mod tests {
     }
 
     #[test]
-    fn should_refuse_to_build_when_a_custom_entity_category_label_contains_a_token_delimiter_and_mode_is_pseudonymize(
-    ) {
+    fn should_refuse_to_build_when_a_custom_entity_category_label_contains_a_token_delimiter_and_mode_is_pseudonymize()
+     {
         use crate::pii::types::PiiCategory;
-        use crate::redaction::pseudonym::{EnvKeyResolver, ACTIVE_KEY_VAR, KEY_BYTES};
+        use crate::redaction::pseudonym::{ACTIVE_KEY_VAR, EnvKeyResolver, KEY_BYTES};
 
         let pseudonymiser = {
             let resolver = EnvKeyResolver::with_lookup(|name| match name {
@@ -831,7 +831,7 @@ mod tests {
 
     #[test]
     fn should_accept_a_custom_entity_category_with_a_valid_label_in_pseudonymize_mode() {
-        use crate::redaction::pseudonym::{EnvKeyResolver, ACTIVE_KEY_VAR, KEY_BYTES};
+        use crate::redaction::pseudonym::{ACTIVE_KEY_VAR, EnvKeyResolver, KEY_BYTES};
 
         let pseudonymiser = {
             let resolver = EnvKeyResolver::with_lookup(|name| match name {
@@ -888,7 +888,7 @@ mod tests {
     }
 
     fn env_pseudonymiser() -> Arc<crate::redaction::Pseudonymiser> {
-        use crate::redaction::pseudonym::{EnvKeyResolver, ACTIVE_KEY_VAR, KEY_BYTES};
+        use crate::redaction::pseudonym::{ACTIVE_KEY_VAR, EnvKeyResolver, KEY_BYTES};
         let resolver = EnvKeyResolver::with_lookup(|name| match name {
             ACTIVE_KEY_VAR => Some("k1".to_string()),
             "HACIENDA_PSEUDONYM_KEY_K1" => Some("07".repeat(KEY_BYTES)),
@@ -1074,8 +1074,14 @@ mod tests {
         assert_eq!(pipeline.config().model.model_id.as_deref(), Some(MODEL_ID));
 
         let cases = [
-            ("fr", "Maître Élodie Martin habite à Paris ; contact elodie.martin@example.fr ou +33 6 12 34 56 78. Son IBAN est FR7630006000011234567890189."),
-            ("en", "Dr Alice Smith can be reached at alice.smith@example.com or +1 415 555 0199. Her SSN is 078-05-1120 and card 4111111111111111."),
+            (
+                "fr",
+                "Maître Élodie Martin habite à Paris ; contact elodie.martin@example.fr ou +33 6 12 34 56 78. Son IBAN est FR7630006000011234567890189.",
+            ),
+            (
+                "en",
+                "Dr Alice Smith can be reached at alice.smith@example.com or +1 415 555 0199. Her SSN is 078-05-1120 and card 4111111111111111.",
+            ),
         ];
         for (lang, text) in cases {
             let started = std::time::Instant::now();
@@ -1115,6 +1121,101 @@ mod tests {
             assert!(
                 result.metrics.entities_detected > 0,
                 "[{lang}] no spans detected at all"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "ner-candle", not(target_arch = "wasm32")))]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "loads the local GLiNER2 checkpoint; set HACIENDA_NER_MODEL_DIR"]
+    async fn gliner2_bounded_windows_cover_long_synthetic_en_fr_inputs() {
+        use crate::pii::ModelConfig;
+        use std::path::PathBuf;
+
+        let model_dir = PathBuf::from(
+            std::env::var("HACIENDA_NER_MODEL_DIR")
+                .expect("HACIENDA_NER_MODEL_DIR must point at the local checkpoint"),
+        );
+        let config = PipelineConfig {
+            model: ModelConfig {
+                enabled: true,
+                model_dir: Some(model_dir),
+                model_id: None,
+                ..Default::default()
+            },
+            redaction: crate::redaction::RedactionConfig {
+                mode: RedactionMode::Mask,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pipeline = PiiPipeline::new(config).expect("local Candle model must load");
+        let english = format!(
+            "Alice Smith alice.start@example.test {} Bob Jones bob.middle@example.test {} Carol King carol.boundary@example.test Jane Doe jane.end@example.test",
+            "context ".repeat(480),
+            "context ".repeat(30),
+        );
+        let french = format!(
+            "Maître Élodie Martin elodie.start@example.test {} André Bernard andre.middle@example.test {} Claire Dubois claire.boundary@example.test Jean Dupont jean.end@example.test",
+            "contexte ".repeat(480),
+            "contexte ".repeat(30),
+        );
+
+        for (language, text, tail_name, raw_values) in [
+            (
+                "en",
+                english.as_str(),
+                "Jane Doe",
+                [
+                    "Alice Smith",
+                    "Bob Jones",
+                    "Carol King",
+                    "Jane Doe",
+                    "alice.start@example.test",
+                    "bob.middle@example.test",
+                    "carol.boundary@example.test",
+                    "jane.end@example.test",
+                ],
+            ),
+            (
+                "fr",
+                french.as_str(),
+                "Jean Dupont",
+                [
+                    "Élodie Martin",
+                    "André Bernard",
+                    "Claire Dubois",
+                    "Jean Dupont",
+                    "elodie.start@example.test",
+                    "andre.middle@example.test",
+                    "claire.boundary@example.test",
+                    "jean.end@example.test",
+                ],
+            ),
+        ] {
+            let result = pipeline
+                .process(text)
+                .await
+                .unwrap_or_else(|error| panic!("{language} bounded inference failed: {error}"));
+            for raw in raw_values {
+                assert!(
+                    !result.redacted_text.contains(raw),
+                    "{language} raw canary leaked: {raw}"
+                );
+            }
+            assert!(
+                result
+                    .entities
+                    .iter()
+                    .any(|entity| entity.text == tail_name),
+                "{language} trailing name was not evaluated"
+            );
+            assert!(
+                result
+                    .entities
+                    .windows(2)
+                    .all(|pair| pair[0].end <= pair[1].start),
+                "{language} overlapping-window merge returned duplicate/overlapping spans"
             );
         }
     }
