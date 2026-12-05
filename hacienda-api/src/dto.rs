@@ -187,6 +187,14 @@ impl From<MergedEntity> for EntityDto {
     }
 }
 
+impl EntityDto {
+    /// Project a detection for a document response that must never reveal the span value.
+    pub(crate) fn without_text(mut entity: MergedEntity) -> Self {
+        entity.text.clear();
+        Self::from(entity)
+    }
+}
+
 /// Response from `POST /v1/pii/scan`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ScanTextResponse {
@@ -316,6 +324,35 @@ impl StructuredExtractionDto {
             form_fields: json(&document.form_fields)?,
             uris: document.uris.as_ref().map(json).transpose()?,
             revisions: document.revisions.as_ref().map(json).transpose()?,
+        })
+    }
+
+    /// Build a protected projection without document-derived text fields.
+    ///
+    /// Hacienda's main content redaction does not cover every nested Xberg surface
+    /// (for example page hierarchy, table cells, annotations, and form fields).
+    /// Keep only MIME/extraction metadata, counts, and detected language labels until
+    /// those nested values can be redacted with the same per-dossier pseudonymiser.
+    pub fn protected_metadata_from_document(
+        document: &xberg::ExtractedDocument,
+    ) -> Result<Self, serde_json::Error> {
+        fn json<T: Serialize>(value: &T) -> Result<serde_json::Value, serde_json::Error> {
+            serde_json::to_value(value)
+        }
+
+        Ok(Self {
+            mime_type: document.mime_type.to_string(),
+            extraction_method: document.extraction_method.as_ref().map(json).transpose()?,
+            counts: json(&document.counts)?,
+            tables: Vec::new(),
+            detected_languages: document.detected_languages.clone(),
+            pages: None,
+            extracted_keywords: None,
+            summary: None,
+            annotations: None,
+            form_fields: serde_json::Value::Array(Vec::new()),
+            uris: None,
+            revisions: None,
         })
     }
 }
@@ -1575,4 +1612,56 @@ pub struct UsageResponse {
     pub since: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_entity_dto_does_not_serialize_detected_text() {
+        let entity = MergedEntity {
+            category: PiiCategory::Person,
+            text: "PRIVATE_CANARY_PERSON".to_string(),
+            start: 0,
+            end: 20,
+            confidence: 0.99,
+            source: EntitySource::Model,
+            format_preserving: false,
+            redact_template: "[PERSON]".to_string(),
+        };
+
+        let json = serde_json::to_string(&EntityDto::without_text(entity)).unwrap();
+
+        assert!(!json.contains("PRIVATE_CANARY_PERSON"), "{json}");
+    }
+
+    #[test]
+    fn protected_structured_dto_omits_nested_document_text() {
+        let mut document = xberg::ExtractedDocument::default();
+        document.pages = Some(
+            serde_json::from_value(serde_json::json!([{
+                "page_number": 1,
+                "content": "PRIVATE_CANARY_PERSON",
+                "hierarchy": {
+                    "block_count": 1,
+                    "blocks": [{
+                        "text": "PRIVATE_CANARY_PERSON",
+                        "font_size": 12.0,
+                        "level": "body"
+                    }]
+                }
+            }]))
+            .unwrap(),
+        );
+
+        let json = serde_json::to_string(
+            &StructuredExtractionDto::protected_metadata_from_document(&document).unwrap(),
+        )
+        .unwrap();
+
+        assert!(!json.contains("PRIVATE_CANARY_PERSON"), "{json}");
+        assert!(!json.contains("\"hierarchy\""), "{json}");
+        assert!(json.contains("\"tables\":[]"), "{json}");
+    }
 }

@@ -131,3 +131,29 @@ provider events are forwarded only when their payload satisfies the token-only c
 events fail closed. A provider error before streaming begins returns a generic API error; a
 validation failure after the stream begins terminates the stream without exposing the rejected
 payload. This bounded block relay can add latency until a content block closes.
+
+## Document extraction routes
+
+`POST /v1/documents` and `/v1/documents/async` are generic extraction routes. They can return
+source text when the configured PII pipeline is disabled; they are not anonymity boundaries and
+must not be used when a caller requires pseudonymization as a precondition.
+
+`POST /v1/documents/protected` and `/v1/documents/protected/async` fail before extraction unless
+the PII pipeline uses pseudonymization, a model is enabled and loaded, and image/PDF inputs have
+the native Tesseract feature compiled and enabled. The document `content` field is the pipeline's
+pseudonymized output; detected entity values and nested structured extraction text are omitted.
+This is a protected projection, not a guarantee that all identifying facts were detected or that
+the document is anonymous.
+
+The API crate's `tesseract-ocr` Cargo feature compiles the backend; it does not bundle traineddata.
+The server operator must provide every configured `.traineddata` file to Tesseract at runtime.
+The supported Hacienda Secrecy Client package currently configures and packages exactly `eng` and
+`fra`; its staging script pins and checks both files, startup refuses if either is missing, and a
+synthetic offline OCR test covers the pair. Other language codes are not in that package's
+supported set. API deployments with missing language data fail the OCR operation with a generic
+error and expose no source text, but must package and verify their own configured language set.
+The Cargo feature alone is not evidence that a server package includes OCR data.
+
+Migration `0012` does not classify legacy `document_versions.content`; follow the count-only
+audit and purge procedure in [`hacienda-core/migrations/README.md`](../hacienda-core/migrations/README.md)
+before enabling document ingestion on an upgraded database.

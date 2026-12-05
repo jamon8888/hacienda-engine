@@ -21,6 +21,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Fail-closed pseudonymized document routes.** `POST /v1/documents/protected` and
+  `/v1/documents/protected/async` refuse requests unless pseudonymization and a loaded
+  NER model are configured; image/PDF inputs also require the `tesseract-ocr` build feature
+  and an enabled Tesseract configuration. Content sniffing rejects a declared MIME that
+  would route detected image/PDF bytes around OCR. These routes omit detected span text and
+  nested structured extraction text, retaining only metadata/counts in structured DTOs.
+  The generic `/v1/documents` routes remain extraction APIs and can return source text when
+  PII processing is disabled; neither route family guarantees anonymity. The API feature
+  compiles Tesseract but bundles no language data. Hacienda Secrecy Client packages and checks
+  exactly `eng` and `fra`; other package support is not claimed. Migration `0012` clears legacy
+  entity spans and invalidates old document-job results that could contain raw spans but cannot
+  classify `document_versions.content`; see the migration guide for its audit/purge procedure.
+  Document versioning refuses extraction-only results.
 - **GLiNER2 privacy taxonomy alignment** — hybrid 12-variant `PiiCategory` extension, 42-label alias table, comprehensive vertical with per-category thresholds, build-time model selection with digest pinning, and audit provenance `model` field with tagged-length chain hashing.
   - Added 12 new `PiiCategory` variants: `FirstName`, `MiddleName`, `LastName`, `StreetAddress`, `City`, `StateOrRegion`, `PostalCode`, `Country`, `GovernmentId`, `PaymentCard`, `CardExpiry`, `CardCvv`.
   - `to_pii_category` now maps 42 GLiNER2 wire labels to the 45 hybrid taxonomy variants.

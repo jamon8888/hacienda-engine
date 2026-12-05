@@ -4,6 +4,8 @@
 //! `ExtractInput::from_uri` must never appear in this crate.
 
 use axum::{extract::State, http::request::Parts, http::StatusCode, Json};
+use hacienda_core::pii::MergedEntity;
+use hacienda_core::{redaction::RedactionMode, HaciendaConfig, HaciendaResult};
 use std::sync::Arc;
 use std::time::Instant;
 use xberg::ExtractInput;
@@ -51,7 +53,7 @@ fn check_batch_size(count: usize, max: usize) -> Result<(), ApiError> {
     security(("bearerAuth" = [])),
     request_body = ProcessDocumentsRequest,
     responses(
-        (status = 200, description = "Redacted extraction result for each document", body = ProcessDocumentsResponse),
+        (status = 200, description = "Generic extraction result for each document. This route does not require a pseudonymization profile and can return source text when PII processing is disabled; it is not an anonymity boundary.", body = ProcessDocumentsResponse),
         (status = 400, description = "Invalid request (bad base64, too many documents, unconfigured versioning)"),
         (status = 401, description = "Missing or invalid credentials"),
         (status = 403, description = "Caller lacks documents:process")
@@ -62,10 +64,49 @@ pub async fn process_documents(
     parts: Parts,
     SafeJson(body): SafeJson<ProcessDocumentsRequest>,
 ) -> Result<Json<ProcessDocumentsResponse>, ApiError> {
+    process_documents_with_policy(state, parts, body, false).await
+}
+
+/// `POST /v1/documents/protected` — redacted extraction requiring the protected profile.
+#[utoipa::path(
+    post,
+    path = "/v1/documents/protected",
+    tag = "documents",
+    operation_id = "processDocumentsProtected",
+    security(("bearerAuth" = [])),
+    request_body = ProcessDocumentsRequest,
+    responses(
+        (status = 200, description = "Pseudonymized extraction; requires a loaded NER model and pseudonymization key. Detection can miss identifiers and does not anonymize document facts.", body = ProcessDocumentsResponse),
+        (status = 400, description = "Protected profile is not ready or input is invalid"),
+        (status = 401, description = "Missing or invalid credentials"),
+        (status = 403, description = "Caller lacks documents:process")
+    )
+)]
+pub async fn process_documents_protected(
+    State(state): State<ApiState>,
+    parts: Parts,
+    SafeJson(body): SafeJson<ProcessDocumentsRequest>,
+) -> Result<Json<ProcessDocumentsResponse>, ApiError> {
+    process_documents_with_policy(state, parts, body, true).await
+}
+
+async fn process_documents_with_policy(
+    state: ApiState,
+    parts: Parts,
+    body: ProcessDocumentsRequest,
+    protected: bool,
+) -> Result<Json<ProcessDocumentsResponse>, ApiError> {
     let start = Instant::now();
 
     // Enforce document count limit before decoding content.
     check_batch_size(body.documents.len(), state.limits.max_documents)?;
+    if protected {
+        require_protected_profile(
+            state.facade.config(),
+            state.facade.ner_runtime_state().model_loaded,
+            &body.documents,
+        )?;
+    }
 
     // Fail fast: a `document_id` on any input requires a configured version store,
     // checked before any extraction work runs rather than partway through the batch.
@@ -90,6 +131,12 @@ pub async fn process_documents(
         .process_batch_with_auth(caller, inputs)
         .await
         .map_err(ApiError::from)?;
+    require_redacted_versioning(result.metadata.pii_enabled, &body.documents)?;
+    if protected && !result.metadata.pii_enabled {
+        return Err(ApiError::invalid_request(
+            "Protected document processing is unavailable.",
+        ));
+    }
 
     let audit_chain_tip = state.facade.audit_tip().await.map_err(ApiError::from)?;
 
@@ -125,7 +172,7 @@ pub async fn process_documents(
             // /v1/documents/{id}` would then serve empty entities for a document that
             // actually had some. Fail the request instead of writing a version that
             // lies about its own content.
-            let entities_json = serde_json::to_value(&entities).map_err(|error| {
+            let entities_json = entities_for_versioning(&entities).map_err(|error| {
                 tracing::error!(
                     %error,
                     %document_id,
@@ -148,11 +195,15 @@ pub async fn process_documents(
             (None, None)
         };
 
-        let structured =
-            StructuredExtractionDto::from_document(&doc).map_err(|_| ApiError::internal())?;
+        let structured = if protected {
+            StructuredExtractionDto::protected_metadata_from_document(&doc)
+        } else {
+            StructuredExtractionDto::from_document(&doc)
+        }
+        .map_err(|_| ApiError::internal())?;
         documents.push(DocumentResult {
             content: doc.content,
-            entities: entities.into_iter().map(EntityDto::from).collect(),
+            entities: entities.into_iter().map(EntityDto::without_text).collect(),
             document_id,
             version_sequence,
             structured,
@@ -166,7 +217,145 @@ pub async fn process_documents(
     }))
 }
 
-/// `POST /v1/documents/async` — returns immediately with a job id.
+fn require_protected_profile(
+    config: &HaciendaConfig,
+    model_loaded: bool,
+    documents: &[DocumentInput],
+) -> Result<(), ApiError> {
+    let Some(pii) = config.pii.as_ref() else {
+        return Err(ApiError::invalid_request(
+            "Protected document processing is unavailable.",
+        ));
+    };
+    if pii.redaction.mode != RedactionMode::Pseudonymize || !pii.model.enabled || !model_loaded {
+        return Err(ApiError::invalid_request(
+            "Protected document processing is unavailable.",
+        ));
+    }
+    let mut requires_ocr = false;
+    for document in documents {
+        let bytes = document.decode_bytes().map_err(|_| {
+            ApiError::invalid_request("Protected document processing is unavailable.")
+        })?;
+        let detected_mime = xberg::detect_mime_type_from_bytes(&bytes).map_err(|_| {
+            ApiError::invalid_request("Protected document processing is unavailable.")
+        })?;
+        let declared_mime = document
+            .mime_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let detected_requires_ocr = mime_requires_ocr(&detected_mime);
+        let declared_requires_ocr = mime_requires_ocr(&declared_mime);
+        if (declared_requires_ocr && !detected_requires_ocr)
+            || (detected_requires_ocr
+                && declared_mime != detected_mime
+                && declared_mime != "application/octet-stream")
+        {
+            return Err(ApiError::invalid_request(
+                "Protected document processing is unavailable.",
+            ));
+        }
+        requires_ocr |= detected_requires_ocr;
+    }
+    let ocr_configured = config
+        .extraction
+        .ocr
+        .as_ref()
+        .is_some_and(|ocr| ocr.enabled && ocr.backend.eq_ignore_ascii_case("tesseract"));
+    if requires_ocr && (!cfg!(feature = "tesseract-ocr") || !ocr_configured) {
+        return Err(ApiError::invalid_request(
+            "Protected document processing is unavailable.",
+        ));
+    }
+    Ok(())
+}
+
+fn mime_requires_ocr(mime_type: &str) -> bool {
+    mime_type.starts_with("image/") || mime_type.eq_ignore_ascii_case("application/pdf")
+}
+
+fn require_redacted_versioning(
+    pii_enabled: bool,
+    documents: &[DocumentInput],
+) -> Result<(), ApiError> {
+    if !pii_enabled
+        && documents
+            .iter()
+            .any(|document| document.document_id.is_some())
+    {
+        return Err(ApiError::invalid_request(
+            "Document versioning requires an active PII redaction pipeline.",
+        ));
+    }
+    Ok(())
+}
+
+fn async_result_response(
+    result: HaciendaResult,
+    audit_chain_tip: Option<String>,
+    protected: bool,
+) -> Result<ProcessDocumentsResponse, ApiError> {
+    let document_count = result.extraction.results.len();
+    if (protected && !result.metadata.pii_enabled)
+        || (result.metadata.pii_enabled && result.pii.len() != document_count)
+        || (!result.metadata.pii_enabled && !result.pii.is_empty())
+    {
+        return Err(ApiError::internal());
+    }
+
+    let mut pii_results = result.pii.into_iter();
+    let mut documents = Vec::with_capacity(document_count);
+    for doc in result.extraction.results {
+        let entities = pii_results
+            .next()
+            .map(|pii| {
+                pii.entities
+                    .into_iter()
+                    .map(EntityDto::without_text)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let structured = if protected {
+            StructuredExtractionDto::protected_metadata_from_document(&doc)
+        } else {
+            StructuredExtractionDto::from_document(&doc)
+        }
+        .map_err(|_| ApiError::internal())?;
+        documents.push(DocumentResult {
+            content: doc.content,
+            entities,
+            document_id: None,
+            version_sequence: None,
+            structured,
+        });
+    }
+
+    Ok(ProcessDocumentsResponse {
+        documents,
+        processing_time_ms: result.metadata.processing_time_ms,
+        audit_chain_tip,
+    })
+}
+
+fn entities_for_versioning(
+    entities: &[MergedEntity],
+) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::to_value(
+        entities
+            .iter()
+            .cloned()
+            .map(|mut entity| {
+                entity.text.clear();
+                entity
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// `POST /v1/documents/async` — generic extraction; returns immediately with a job id.
 ///
 /// The job runs in a detached tokio task. Jobs die with the process because the
 /// store is in-memory only. A durable backend is Phase 6.
@@ -178,7 +367,7 @@ pub async fn process_documents(
     security(("bearerAuth" = [])),
     request_body = ProcessDocumentsRequest,
     responses(
-        (status = 202, description = "Job accepted; poll GET /v1/jobs/{id}", body = AsyncJobResponse),
+        (status = 202, description = "Generic extraction job accepted; poll GET /v1/jobs/{id}. This route does not require a pseudonymization profile and is not an anonymity boundary.", body = AsyncJobResponse),
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Missing or invalid credentials"),
         (status = 403, description = "Caller lacks documents:process")
@@ -189,7 +378,46 @@ pub async fn process_documents_async(
     parts: Parts,
     SafeJson(body): SafeJson<ProcessDocumentsRequest>,
 ) -> Result<(StatusCode, Json<AsyncJobResponse>), ApiError> {
+    process_documents_async_with_policy(state, parts, body, false).await
+}
+
+/// `POST /v1/documents/protected/async` — async extraction requiring the protected profile.
+#[utoipa::path(
+    post,
+    path = "/v1/documents/protected/async",
+    tag = "documents",
+    operation_id = "processDocumentsProtectedAsync",
+    security(("bearerAuth" = [])),
+    request_body = ProcessDocumentsRequest,
+    responses(
+        (status = 202, description = "Protected job accepted; poll GET /v1/jobs/{id}", body = AsyncJobResponse),
+        (status = 400, description = "Protected profile is not ready or input is invalid"),
+        (status = 401, description = "Missing or invalid credentials"),
+        (status = 403, description = "Caller lacks documents:process")
+    )
+)]
+pub async fn process_documents_protected_async(
+    State(state): State<ApiState>,
+    parts: Parts,
+    SafeJson(body): SafeJson<ProcessDocumentsRequest>,
+) -> Result<(StatusCode, Json<AsyncJobResponse>), ApiError> {
+    process_documents_async_with_policy(state, parts, body, true).await
+}
+
+async fn process_documents_async_with_policy(
+    state: ApiState,
+    parts: Parts,
+    body: ProcessDocumentsRequest,
+    protected: bool,
+) -> Result<(StatusCode, Json<AsyncJobResponse>), ApiError> {
     check_batch_size(body.documents.len(), state.limits.max_documents)?;
+    if protected {
+        require_protected_profile(
+            state.facade.config(),
+            state.facade.ner_runtime_state().model_loaded,
+            &body.documents,
+        )?;
+    }
 
     let ctx = extract_auth_context(&parts);
     let caller = caller_from_arc(&ctx);
@@ -219,6 +447,7 @@ pub async fn process_documents_async(
     let task_facade = state.facade.clone();
     let task_job_id = job_id.clone();
     let task_tenant = tenant.clone();
+    let task_protected = protected;
 
     tokio::spawn(async move {
         use hacienda_core::jobs::JobStatus;
@@ -244,30 +473,39 @@ pub async fn process_documents_async(
         };
 
         match result {
-            Ok(res) => match serde_json::to_string(&res) {
-                Ok(json) => {
-                    if let Err(e) = task_jobs.finish(&task_tenant, &task_job_id, json).await {
+            Ok(res) => {
+                let response = task_facade
+                    .audit_tip()
+                    .await
+                    .map_err(|_| ApiError::internal())
+                    .and_then(|tip| async_result_response(res, tip, task_protected));
+                let response = response.and_then(|response| {
+                    serde_json::to_string(&response).map_err(|_| ApiError::internal())
+                });
+                match response {
+                    Ok(json) => {
+                        if let Err(e) = task_jobs.finish(&task_tenant, &task_job_id, json).await {
+                            tracing::error!(
+                                job_id = %task_job_id, error = %e,
+                                "failed to mark job as succeeded"
+                            );
+                        }
+                    }
+                    Err(_) => {
                         tracing::error!(
-                            job_id = %task_job_id, error = %e,
-                            "failed to mark job as succeeded"
+                            job_id = %task_job_id,
+                            "failed to build safe document job result"
                         );
+                        let _ = task_jobs
+                            .fail(
+                                &task_tenant,
+                                &task_job_id,
+                                "document processing failed".to_string(),
+                            )
+                            .await;
                     }
                 }
-                Err(e) => {
-                    tracing::error!(
-                        job_id = %task_job_id, error = %e,
-                        "failed to serialise job result"
-                    );
-                    // Do not write the result content to the store.
-                    let _ = task_jobs
-                        .fail(
-                            &task_tenant,
-                            &task_job_id,
-                            "result serialisation failed".to_string(),
-                        )
-                        .await;
-                }
-            },
+            }
             Err(e) => {
                 tracing::error!(job_id = %task_job_id, error = %e, "async job failed");
                 let _ = task_jobs
@@ -286,6 +524,220 @@ pub async fn process_documents_async(
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        async_result_response, entities_for_versioning, require_protected_profile,
+        require_redacted_versioning,
+    };
+    use hacienda_core::pii::{EntitySource, MergedEntity, PiiCategory, PipelineResult};
+    use hacienda_core::{
+        pii::PipelineConfig,
+        redaction::{RedactionConfig, RedactionMode},
+        HaciendaConfig, HaciendaMetadata, HaciendaResult,
+    };
+    use xberg::{ExtractedDocument, ExtractionResult};
+
+    #[test]
+    fn async_document_job_result_omits_original_entity_text() {
+        let mut document = ExtractedDocument::default();
+        document.content = "[PERSON]".to_string();
+        let result = HaciendaResult {
+            extraction: ExtractionResult::single(document),
+            pii: vec![PipelineResult {
+                redacted_text: "[PERSON]".to_string(),
+                entities: vec![MergedEntity {
+                    category: PiiCategory::Person,
+                    text: "PRIVATE_CANARY_PERSON".to_string(),
+                    start: 0,
+                    end: 20,
+                    confidence: 0.99,
+                    source: EntitySource::Model,
+                    format_preserving: false,
+                    redact_template: "[PERSON]".to_string(),
+                }],
+                ..Default::default()
+            }],
+            compliance: None,
+            audit_entries: Vec::new(),
+            review_submitted: 0,
+            glossary: Vec::new(),
+            metadata: HaciendaMetadata {
+                processing_time_ms: 1,
+                pii_enabled: true,
+                documents: 1,
+            },
+        };
+
+        let response = async_result_response(result, None, true).unwrap();
+        let json = serde_json::to_string(&response).unwrap();
+
+        assert!(!json.contains("PRIVATE_CANARY_PERSON"), "{json}");
+        assert!(json.contains("[PERSON]"), "{json}");
+    }
+
+    #[test]
+    fn protected_async_projection_refuses_extraction_only_results() {
+        let mut document = ExtractedDocument::default();
+        document.content = "PRIVATE_CANARY_UNREDACTED".to_string();
+        let result = HaciendaResult {
+            extraction: ExtractionResult::single(document),
+            pii: Vec::new(),
+            compliance: None,
+            audit_entries: Vec::new(),
+            review_submitted: 0,
+            glossary: Vec::new(),
+            metadata: HaciendaMetadata {
+                processing_time_ms: 1,
+                pii_enabled: false,
+                documents: 1,
+            },
+        };
+
+        assert!(async_result_response(result, None, true).is_err());
+    }
+
+    #[test]
+    fn version_entity_json_omits_original_entity_text() {
+        let entities = [MergedEntity {
+            category: PiiCategory::Person,
+            text: "PRIVATE_CANARY_PERSON".to_string(),
+            start: 0,
+            end: 20,
+            confidence: 0.99,
+            source: EntitySource::Model,
+            format_preserving: false,
+            redact_template: "[PERSON]".to_string(),
+        }];
+
+        let json = serde_json::to_string(&entities_for_versioning(&entities).unwrap()).unwrap();
+
+        assert!(!json.contains("PRIVATE_CANARY_PERSON"), "{json}");
+    }
+
+    #[test]
+    fn protected_preflight_requires_pseudonymization_loaded_ner_and_ocr_when_needed() {
+        let mut pii = PipelineConfig::default();
+        pii.model.enabled = true;
+        pii.redaction = RedactionConfig {
+            mode: RedactionMode::Pseudonymize,
+            ..Default::default()
+        };
+        let config = HaciendaConfig::default().with_pii(pii);
+        let text = super::DocumentInput {
+            filename: None,
+            mime_type: "text/plain".to_string(),
+            content_base64: "aGVsbG8=".to_string(),
+            document_id: None,
+        };
+        let image = super::DocumentInput {
+            filename: None,
+            mime_type: "image/png".to_string(),
+            content_base64:
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+                    .to_string(),
+            document_id: None,
+        };
+        let mislabeled_pdf = super::DocumentInput {
+            filename: None,
+            mime_type: "text/plain".to_string(),
+            content_base64: "JVBERi0xLjQK".to_string(),
+            document_id: None,
+        };
+        let generic_pdf = super::DocumentInput {
+            filename: None,
+            mime_type: "application/octet-stream".to_string(),
+            content_base64: "JVBERi0xLjQK".to_string(),
+            document_id: None,
+        };
+        let misdeclared_image_pdf = super::DocumentInput {
+            filename: None,
+            mime_type: "image/png".to_string(),
+            content_base64: "JVBERi0xLjQK".to_string(),
+            document_id: None,
+        };
+        let configured_pii = || {
+            let mut pii = PipelineConfig::default();
+            pii.model.enabled = true;
+            pii.redaction = RedactionConfig {
+                mode: RedactionMode::Pseudonymize,
+                ..Default::default()
+            };
+            pii
+        };
+        let mut ocr_config = HaciendaConfig::default().with_pii(configured_pii());
+        let mut enabled_ocr = xberg::OcrConfig::default();
+        enabled_ocr.enabled = true;
+        enabled_ocr.backend = "tesseract".to_string();
+        ocr_config.extraction.ocr = Some(enabled_ocr);
+        let mut disabled_ocr_config = HaciendaConfig::default().with_pii(configured_pii());
+        let mut disabled_ocr = xberg::OcrConfig::default();
+        disabled_ocr.enabled = false;
+        disabled_ocr_config.extraction.ocr = Some(disabled_ocr);
+
+        assert!(require_protected_profile(&config, true, std::slice::from_ref(&text)).is_ok());
+        assert!(require_protected_profile(&config, false, std::slice::from_ref(&text)).is_err());
+        assert!(require_protected_profile(&config, true, std::slice::from_ref(&image)).is_err());
+        assert!(
+            require_protected_profile(&config, true, std::slice::from_ref(&mislabeled_pdf))
+                .is_err()
+        );
+        assert_eq!(
+            require_protected_profile(&ocr_config, true, std::slice::from_ref(&image)).is_ok(),
+            cfg!(feature = "tesseract-ocr")
+        );
+        assert!(require_protected_profile(
+            &ocr_config,
+            true,
+            std::slice::from_ref(&misdeclared_image_pdf)
+        )
+        .is_err());
+        assert_eq!(
+            require_protected_profile(&ocr_config, true, std::slice::from_ref(&generic_pdf))
+                .is_ok(),
+            cfg!(feature = "tesseract-ocr")
+        );
+        assert!(require_protected_profile(
+            &disabled_ocr_config,
+            true,
+            std::slice::from_ref(&image)
+        )
+        .is_err());
+        assert!(require_protected_profile(
+            &disabled_ocr_config,
+            true,
+            std::slice::from_ref(&generic_pdf)
+        )
+        .is_err());
+
+        let mut mask = PipelineConfig::default();
+        mask.model.enabled = true;
+        let mask_config = HaciendaConfig::default().with_pii(mask);
+        assert!(
+            require_protected_profile(&mask_config, true, std::slice::from_ref(&text)).is_err()
+        );
+
+        let mut regex_only = PipelineConfig::default();
+        regex_only.redaction.mode = RedactionMode::Pseudonymize;
+        let regex_only_config = HaciendaConfig::default().with_pii(regex_only);
+        assert!(
+            require_protected_profile(&regex_only_config, true, std::slice::from_ref(&text))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn versioning_refuses_extraction_only_documents() {
+        let mut document = super::DocumentInput {
+            filename: None,
+            mime_type: "text/plain".to_string(),
+            content_base64: "aGVsbG8=".to_string(),
+            document_id: None,
+        };
+        assert!(require_redacted_versioning(false, std::slice::from_ref(&document)).is_ok());
+        document.document_id = Some(uuid::Uuid::nil());
+        assert!(require_redacted_versioning(false, std::slice::from_ref(&document)).is_err());
+        assert!(require_redacted_versioning(true, std::slice::from_ref(&document)).is_ok());
+    }
+
     /// Assert that `ExtractInput::from_uri` never appears in this crate.
     ///
     /// `from_uri` accepts filesystem paths and HTTP URLs, giving any authenticated
