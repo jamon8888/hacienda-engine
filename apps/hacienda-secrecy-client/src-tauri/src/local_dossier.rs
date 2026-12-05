@@ -726,6 +726,7 @@ mod tests {
                 .unwrap_err(),
             "Dossier inventory is incomplete"
         );
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic directory");
     }
 
@@ -794,6 +795,7 @@ mod tests {
             Some("interrupted")
         );
 
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
@@ -820,13 +822,16 @@ mod tests {
         let snapshot = state.snapshot().expect("snapshot ready inventory");
 
         fs::write(&source, b"other text").expect("replace same-length content");
-        fs::File::open(&source)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
             .expect("open changed source")
             .set_times(fs::FileTimes::new().set_modified(original_mtime))
             .expect("restore original modification time");
         let (changed, _) = restore(snapshot).expect("restore changed source");
         assert_eq!(changed.entries[0].status, "discovered");
         assert_eq!(changed.entries[0].document_ref, None);
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
@@ -848,6 +853,8 @@ mod tests {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).expect("read open source");
         assert!(!super::content_matches(&fingerprint, &bytes));
+        drop(file);
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
@@ -932,6 +939,7 @@ mod tests {
         let (restored, _) = restore(legacy).expect("restore legacy snapshot");
         assert_eq!(restored.entries[0].status, "discovered");
         assert_eq!(restored.entries[0].document_ref, None);
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
@@ -951,6 +959,7 @@ mod tests {
             .reserve_document_ref(&inventory.dossier_ref, entry_ref, "doc-new-random")
             .expect("reserve retry document reference");
         assert_eq!(first, retry);
+        drop(state);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
