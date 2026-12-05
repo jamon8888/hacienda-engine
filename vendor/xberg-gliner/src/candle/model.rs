@@ -484,6 +484,34 @@ mod tests {
     }
 
     #[test]
+    fn windows_cover_every_decoder_sized_span_across_boundaries() {
+        let word_count = 40;
+        let limits = InferenceLimits::default();
+        let windows = plan_windows(&[1; 40], 2, 14, &limits).expect("valid plan");
+
+        for width in 1..=decode::MAX_WIDTH {
+            for start in 0..=word_count - width {
+                let end = start + width;
+                assert!(
+                    windows
+                        .iter()
+                        .any(|&(window_start, window_end)| window_start <= start
+                            && end <= window_end),
+                    "span [{start}, {end}) is not covered by any inference window: {windows:?}"
+                );
+            }
+        }
+
+        for pair in windows.windows(2) {
+            let boundary = pair[0].1;
+            let start = boundary - 2;
+            let end = start + 4;
+            assert!(start < boundary && boundary < end);
+            assert!(pair[1].0 <= start && end <= pair[1].1);
+        }
+    }
+
+    #[test]
     fn window_planning_fails_closed_when_chunk_or_token_budget_is_exceeded() {
         let mut limits = InferenceLimits {
             max_chunks: 1,
