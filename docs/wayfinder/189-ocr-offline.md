@@ -1,6 +1,6 @@
 # Wayfinder #189 — OCR local `fra+eng`
 
-Statut : **le mécanisme d’empaquetage `eng+fra` est implémenté; le paquet Debian debug et une vraie extraction PNG hors réseau passent localement.** Un corpus OCR synthétique couvre maintenant les formats et les langues annoncés par le ticket, et la CI desktop le rejoue sur macOS et Windows natifs ainsi que depuis les ressources installées. Les résultats natifs restent à obtenir. Le client pointe Xberg vers le dossier embarqué au démarrage et échoue explicitement si une langue manque. Les bundles macOS/Windows et l’ingestion complète de dossier restent à valider avant de clore l’issue.
+Statut : **le mécanisme d’empaquetage `eng+fra` est implémenté; le paquet Debian debug et une vraie extraction PNG hors réseau passent localement.** Un corpus OCR synthétique couvre maintenant les formats et langues annoncés; sa validation native et depuis les ressources des installateurs reste à obtenir. Le client pointe Xberg vers le dossier embarqué au démarrage et échoue explicitement si une langue manque. Les bundles macOS/Windows et l’ingestion complète de dossier restent à valider avant de clore l’issue.
 
 ## Implémentation
 
@@ -46,7 +46,8 @@ Le contenu généré de `src-tauri/resources/tessdata/` est ignoré par Git; il 
 
 - La CI desktop exécute la suite du binaire `hacienda-secrecy-client` sur les runners natifs `macos-arm64` et `windows-x86_64`. Cette suite inclut le corpus OCR ci-dessus, lu depuis les packs staged.
 - Deux étapes supplémentaires vérifient le layout livré et rejouent le corpus contre lui: sur macOS, le dossier `resources/tessdata` dans `Hacienda Secrecy Client.app/Contents/Resources`; sur Windows, l'application installée par le MSI (`C:\Program Files\Hacienda Secrecy Client\resources\tessdata`). Dans les deux cas le corpus est relu avec `HACIENDA_OCR_TESSDATA_DIR` pointant sur ces ressources.
-- Les cibles `macos-universal` et `windows-arm64` sont cross-compilées: elles prouvent l'empaquetage, pas l'exécution du binaire. Le job `windows-arm64` échoue actuellement à l'édition de liens sur les symboles NEON de Tesseract (`DotProductNEON` et consorts), défaut préexistant et hors périmètre de ce ticket; voir [#196](https://github.com/jamon8888/hacienda-engine/pull/196).
+- Les cibles `macos-universal` et `windows-arm64` sont cross-compilées: elles prouvent l'empaquetage, pas l'exécution du binaire. Le run du head fusionné de [PR #194](https://github.com/jamon8888/hacienda-engine/pull/194) a échoué sur Windows x86_64 (`zlibstatic.lib` absent), Windows ARM64 (configuration du compilateur CMake) et la tranche x86_64 de macOS universal (symboles SIMD Tesseract non résolus). Ces résultats sont historiques: le dernier run desktop disponible, sur le head non fusionné `12bd0af` de [PR #196](https://github.com/jamon8888/hacienda-engine/pull/196), a réussi les quatre jobs de build le 2026-12-04. Il ne valide ni ce corpus ni l'exécution des paquets installés.
+- À la date de cet audit (2026-12-05), le dernier run `CI - Build All` sur `main` (`0bebb33`) a sauté le job desktop; aucun run desktop courant de `main` ne permet donc d'attribuer ces anciennes erreurs à `main`. Le run natif qui ajoute ce corpus est en attente dans [PR #211](https://github.com/jamon8888/hacienda-engine/pull/211).
 
 ## Reste à valider pour #189
 
