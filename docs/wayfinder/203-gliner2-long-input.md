@@ -35,8 +35,8 @@ names, emails, and filler text and checks first/middle/end canaries, a name at t
 boundary, duplicate spans, and raw-value absence. The issue stays open until the full
 acceptance evidence is reviewed.
 
-The local model at `/srv/jamin/.cache/hacienda-secrecy-client/gliner2-pii` does not match
-the registry-pinned model digest (`model.safetensors` expected `7dd22d…`, actual
-`0280f6…`). The verified integration smoke test therefore cannot use that directory; the
-long regression uses the unpinned local-loader path on synthetic data only. Production
+The local checkpoint supplied through `HACIENDA_NER_MODEL_DIR` does not match the
+registry-pinned model digest (`model.safetensors` expected `7dd22d…`, actual
+`0280f6…`). The verified integration smoke test therefore cannot use that checkpoint;
+the long regression uses the unpinned local-loader path on synthetic data only. Production
 verified loading retains its digest check.
