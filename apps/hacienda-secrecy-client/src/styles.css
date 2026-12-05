@@ -40,6 +40,8 @@ h1 { margin-bottom: 0; font-size: 19px; font-weight: 600; letter-spacing: -.03em
 .local-dossier-inventory { max-height: 280px; overflow: auto; margin: 10px 0 16px; border: 1px solid var(--line, #dedbd5); border-radius: 8px; }
 .dossier-summary { position: sticky; top: 0; display: grid; gap: 3px; padding: 10px 12px; background: var(--surface, #fff); border-bottom: 1px solid var(--line, #dedbd5); }
 .dossier-summary span, .local-dossier-inventory small { color: var(--muted, #69645e); font-size: 11px; }
+.dossier-breadcrumbs { display: flex; align-items: center; gap: 6px; padding: 8px 12px 0; font-size: 11px; }
+.dossier-breadcrumbs button { padding: 3px 5px; color: var(--green-dark); background: transparent; }
 .local-dossier-inventory ul { display: grid; gap: 4px; padding: 8px; margin: 0; list-style: none; }
 .local-dossier-inventory li { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 6px; border-radius: 6px; }
 .dossier-entry-status { flex: 0 0 92px; color: var(--muted, #69645e); font: 10px "DM Mono", monospace; }

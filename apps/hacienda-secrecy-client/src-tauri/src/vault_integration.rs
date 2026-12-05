@@ -9,7 +9,9 @@
 //! The vault key is distinct from the pseudonymization key and is provisioned
 //! via `vault_key.rs`.
 
-use crate::local_vault::{decode_blob_into, encode_blob, BlobIdentity, BlobType};
+use crate::local_vault::{
+    authenticated_blob_len, decode_blob_into, encode_blob, BlobIdentity, BlobType,
+};
 use crate::sqlite_vault::{
     ApprovalState, AuditTip, CommitOutcome, SqliteVault, VaultIdentity, VaultLimits, VersionCommit,
     VersionRecord,
@@ -418,6 +420,33 @@ impl VaultIntegration {
         )?;
 
         Ok(())
+    }
+
+    /// Return the original length after authenticating its encrypted header.
+    pub fn original_length(&self, version_ref: &str) -> Result<usize, VaultIntegrationError> {
+        let encrypted_payload = self.vault.read_payload(version_ref)?;
+        let record = self.vault.version_record(version_ref)?.ok_or(
+            VaultIntegrationError::UnknownVersion {
+                reference: version_ref.to_string(),
+            },
+        )?;
+        let identity = BlobIdentity {
+            installation_id: &self.installation_id,
+            vault_id: &self.vault_id,
+            tenant: &self.tenant,
+            document_ref: &record.document_ref,
+            version_ref,
+            key_id: &record.key_id,
+            keyring_ref: "local-full-vault-key-v1",
+            blob_type: BlobType::Original,
+        };
+        authenticated_blob_len(
+            &encrypted_payload,
+            &identity,
+            self.key_resolver.key(),
+            DEFAULT_MAX_PLAINTEXT_BYTES,
+        )
+        .map_err(VaultIntegrationError::from)
     }
 
     /// Get version metadata without decrypting the payload.
