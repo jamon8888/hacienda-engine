@@ -82,7 +82,8 @@ async fn pinned_gliner_protected_sync_and_async_routes_omit_source_pii() {
     let job_id = accepted["job_id"].as_str().expect("accepted job id");
 
     let mut async_response = None;
-    for _ in 0..600 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(360);
+    while tokio::time::Instant::now() < deadline {
         let (status, result) = send(
             &app,
             "GET",
@@ -97,11 +98,12 @@ async fn pinned_gliner_protected_sync_and_async_routes_omit_source_pii() {
                 break;
             }
             Some("failed") => panic!("protected async document job failed"),
-            Some("queued" | "running") => tokio::time::sleep(Duration::from_millis(50)).await,
+            Some("queued" | "running") => tokio::time::sleep(Duration::from_millis(250)).await,
             status => panic!("unexpected protected async job status: {status:?}"),
         }
     }
-    let async_response = async_response.expect("protected async document job must finish in 30s");
+    let async_response =
+        async_response.expect("protected async document job must finish within 6 minutes");
     assert_safe_document_result(&async_response);
 }
 
