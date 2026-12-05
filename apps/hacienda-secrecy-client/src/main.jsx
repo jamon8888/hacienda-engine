@@ -5,6 +5,11 @@ import {
   isDossierCapacityError,
   isDossierVaultBusyError,
 } from "./dossier-errors.js";
+import {
+  getDossierBatchEntries,
+  isDossierEntryRetryable,
+  runDossierBatch,
+} from "./dossier-batch.js";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { Mark, mergeAttributes } from "@tiptap/core";
@@ -416,9 +421,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function ingestDossierEntry(entry) {
-    const retryable =
-      entry.status === "failed" &&
-      ["processing_failed", "interrupted"].includes(entry.reason);
+    const retryable = isDossierEntryRetryable(entry);
     if (
       busy ||
       dossierRecoveryRequired ||
@@ -557,13 +560,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       setStatus("Inventaire incomplet : traitement interdit.");
       return;
     }
-    const entries = inventory.entries.filter(
-      (entry) =>
-        entry.kind === "file" &&
-        (entry.status === "discovered" ||
-          (entry.status === "failed" &&
-            ["processing_failed", "interrupted"].includes(entry.reason))),
-    );
+    const entries = getDossierBatchEntries(inventory.entries);
     if (!entries.length) {
       setStatus("Aucun fichier pris en charge à traiter.");
       return;
@@ -572,141 +569,82 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     cancelDossierBatch.current = false;
     setDossierProgress(null);
     setStatus("Traitement Hacienda du dossier…");
-    let ready = 0;
-    let needsReview = 0;
-    let failed = 0;
-    let uncertain = 0;
-    let timedOut = 0;
-    let capacityBlocked = 0;
-    let storageBlocked = false;
-    let recoveryBlocked = false;
-    let stopped = false;
-    for (const [index, entry] of entries.entries()) {
-      if (cancelDossierBatch.current) {
-        stopped = true;
-        break;
-      }
-      setDossierProgress({ current: index + 1, total: entries.length });
-      setStatus(
-        `Pipeline Hacienda locale · ${index + 1}/${entries.length} · ${entry.relative_path}`,
-      );
-      setInventory(
-        (current) =>
-          current && {
-            ...current,
-            entries: current.entries.map((item) =>
-              item.reference === entry.reference
-                ? { ...item, status: "processing", reason: null }
-                : item,
-            ),
-          },
-      );
-      try {
-        const next = await bridge.ingestDossierEntry({
+    const result = await runDossierBatch(entries, {
+      isCancelled: () => cancelDossierBatch.current,
+      onStart: (entry, index, total) => {
+        setDossierProgress({ current: index + 1, total });
+        setStatus(
+          `Pipeline Hacienda locale · ${index + 1}/${total} · ${entry.relative_path}`,
+        );
+        setInventory((current) => current && ({
+          ...current,
+          entries: current.entries.map((item) => item.reference === entry.reference
+            ? { ...item, status: "processing", reason: null } : item),
+        }));
+      },
+      ingest: (entry) =>
+        bridge.ingestDossierEntry({
           dossierRef: inventory.dossier_ref,
           entryRef: entry.reference,
-        });
+        }),
+      onSuccess: (entry, next) => {
         setProjection(next);
         setEmbeddingReady(next.rag_ready);
-        if (next.review_required) needsReview += 1;
-        else ready += 1;
-        setInventory(
-          (current) =>
-            current && {
-              ...current,
-              entries: current.entries.map((item) =>
-                item.reference === entry.reference
-                  ? {
-                      ...item,
-                      status: next.review_required ? "needs_review" : "ready",
-                      reason: null,
-                    }
-                  : item,
-              ),
-            },
-        );
-      } catch (error) {
+        setInventory((current) => current && ({
+          ...current,
+          entries: current.entries.map((item) => item.reference === entry.reference
+            ? { ...item, status: next.review_required ? "needs_review" : "ready", reason: null }
+            : item),
+        }));
+      },
+      onFailure: (entry, error) => {
         if (isDossierRecoveryRequiredError(error)) {
-          recoveryBlocked = true;
-          stopped = true;
           setDossierRecoveryRequired(true);
-          const ingestOutcomeUncertain =
-            isDossierIngestOutcomeUncertainError(error);
-          if (ingestOutcomeUncertain) {
-            failed += 1;
-            uncertain += 1;
-          }
-          setInventory((current) =>
-            current && {
-              ...current,
-              entries: current.entries.map((item) =>
-                item.reference === entry.reference
-                  ? ingestOutcomeUncertain
-                    ? { ...item, status: "failed", reason: "outcome_uncertain" }
-                    : { ...item, status: entry.status, reason: entry.reason }
-                  : item,
-              ),
-            },
-          );
-          break;
+          const uncertain = isDossierIngestOutcomeUncertainError(error);
+          setInventory((current) => current && ({
+            ...current,
+            entries: current.entries.map((item) => item.reference === entry.reference
+              ? uncertain
+                ? { ...item, status: "failed", reason: "outcome_uncertain" }
+                : { ...item, status: entry.status, reason: entry.reason }
+              : item),
+          }));
+          return uncertain ? "outcome_uncertain" : "recovery_required";
         }
-        if (isDossierVaultBusyError(error)) {
-          storageBlocked = true;
-          setInventory(
-            (current) =>
-              current && {
-                ...current,
-                entries: current.entries.map((item) =>
-                  item.reference === entry.reference
-                    ? { ...item, status: entry.status, reason: entry.reason }
-                    : item,
-                ),
-              },
-          );
-          break;
-        }
-        if (isDossierCapacityError(error)) {
-          capacityBlocked = entries.length - index;
-          setInventory(
-            (current) =>
-              current && {
-                ...current,
-                entries: current.entries.map((item) =>
-                  item.reference === entry.reference
-                    ? { ...item, status: entry.status, reason: entry.reason }
-                    : item,
-                ),
-              },
-          );
-          break;
-        }
-        failed += 1;
         const reason = dossierFailureReason(error);
-        if (reason === "outcome_uncertain" || reason === "ingestion_timeout")
-          uncertain += 1;
-        if (reason === "ingestion_timeout") {
-          timedOut += 1;
-          stopped = true;
-          setDossierRecoveryRequired(true);
-        }
-        setInventory(
-          (current) =>
-            current && {
-              ...current,
-              entries: current.entries.map((item) =>
-                item.reference === entry.reference
-                  ? { ...item, status: "failed", reason }
-                  : item,
-              ),
-            },
-        );
-        if (reason === "ingestion_timeout") break;
-      }
-    }
-    stopped = stopped ||
-      (!capacityBlocked &&
-        cancelDossierBatch.current &&
-        ready + needsReview + failed < entries.length);
+        if (reason === "ingestion_timeout") setDossierRecoveryRequired(true);
+        setInventory((current) => current && ({
+          ...current,
+          entries: current.entries.map((item) => item.reference === entry.reference
+            ? { ...item, status: "failed", reason } : item),
+        }));
+        return reason;
+      },
+      isRecoveryRequiredError: isDossierRecoveryRequiredError,
+      isCapacityError: isDossierCapacityError,
+      onCapacityBlocked: (entry) => setInventory((current) => current && ({
+        ...current,
+        entries: current.entries.map((item) => item.reference === entry.reference
+          ? { ...item, status: entry.status, reason: entry.reason } : item),
+      })),
+      isVaultBusyError: isDossierVaultBusyError,
+      onVaultBusy: (entry) => setInventory((current) => current && ({
+        ...current,
+        entries: current.entries.map((item) => item.reference === entry.reference
+          ? { ...item, status: entry.status, reason: entry.reason } : item),
+      })),
+    });
+    const {
+      ready,
+      needsReview,
+      failed,
+      uncertain,
+      timedOut,
+      capacityBlocked,
+      storageBlocked,
+      recoveryBlocked,
+      stopped,
+    } = result;
     const uncertainSummary = uncertain
       ? ` dont ${uncertain} résultat(s) incertain(s) à vérifier avant toute relance`
       : "";
