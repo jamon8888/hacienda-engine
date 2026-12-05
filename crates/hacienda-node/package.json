@@ -1,0 +1,66 @@
+{
+  "name": "hacienda",
+  "version": "0.1.0",
+  "description": "xberg + PII/Compliance Distribution — GDPR/DORA/AI Act compliant document intelligence",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jamon8888/hacienda-engine.git"
+  },
+  "author": "Hacienda contributors",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.js",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "binding.cjs",
+    "index.mjs",
+    "index.d.ts",
+    "*.node"
+  ],
+  "optionalDependencies": {
+    "hacienda-linux-x64-gnu": "0.1.0",
+    "hacienda-linux-arm64-gnu": "0.1.0",
+    "hacienda-linux-x64-musl": "0.1.0",
+    "hacienda-linux-arm64-musl": "0.1.0",
+    "hacienda-darwin-x64": "0.1.0",
+    "hacienda-darwin-arm64": "0.1.0",
+    "hacienda-win32-x64-msvc": "0.1.0",
+    "hacienda-win32-arm64-msvc": "0.1.0"
+  },
+  "napi": {
+    "packageName": "hacienda",
+    "binaryName": "hacienda-node",
+    "targets": [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-musl",
+      "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc"
+    ]
+  },
+  "scripts": {
+    "build": "npx --yes -p @napi-rs/cli@^3.10.9 napi build --platform --no-js --dts index.native.d.ts --release",
+    "artifacts": "npx --yes -p @napi-rs/cli@^3.10.9 napi artifacts",
+    "prepublishOnly": "npx --yes -p @napi-rs/cli@^3.10.9 napi prepublish -t npm --skip-optional-publish"
+  },
+  "engines": {
+    "node": ">= 22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.10.9"
+  }
+}
