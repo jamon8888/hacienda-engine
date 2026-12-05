@@ -71,3 +71,11 @@ jobs:
           --bin hacienda-secrecy-client
           pinned_gliner2_model_redacts_claude_codex_requests_and_responses
           -- --ignored --nocapture
+
+      - name: Test bounded GLiNER2 long-input redaction
+        env:
+          HACIENDA_NER_MODEL_DIR: ${{ runner.temp }}/gliner2-pii
+        run: >-
+          cargo test --locked -p hacienda-core --features ner-candle
+          gliner2_bounded_windows_cover_long_synthetic_en_fr_inputs
+          -- --ignored --nocapture

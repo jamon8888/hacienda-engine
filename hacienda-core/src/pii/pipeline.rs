@@ -1127,20 +1127,21 @@ mod tests {
 
     #[cfg(all(feature = "ner-candle", not(target_arch = "wasm32")))]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "loads the local GLiNER2 checkpoint; set HACIENDA_NER_MODEL_DIR"]
+    #[ignore = "loads the pinned Fastino GLiNER2 checkpoint; set HACIENDA_NER_MODEL_DIR"]
     async fn gliner2_bounded_windows_cover_long_synthetic_en_fr_inputs() {
         use crate::pii::ModelConfig;
         use std::path::PathBuf;
 
+        const MODEL_ID: &str = "fastino/gliner2-privacy-filter-PII-multi";
         let model_dir = PathBuf::from(
             std::env::var("HACIENDA_NER_MODEL_DIR")
-                .expect("HACIENDA_NER_MODEL_DIR must point at the local checkpoint"),
+                .expect("HACIENDA_NER_MODEL_DIR must point at the verified checkpoint"),
         );
         let config = PipelineConfig {
             model: ModelConfig {
                 enabled: true,
                 model_dir: Some(model_dir),
-                model_id: None,
+                model_id: Some(MODEL_ID.to_owned()),
                 ..Default::default()
             },
             redaction: crate::redaction::RedactionConfig {

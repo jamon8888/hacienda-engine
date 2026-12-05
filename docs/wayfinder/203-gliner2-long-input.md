@@ -35,8 +35,7 @@ names, emails, and filler text and checks first/middle/end canaries, a name at t
 boundary, duplicate spans, and raw-value absence. The issue stays open until the full
 acceptance evidence is reviewed.
 
-The local checkpoint supplied through `HACIENDA_NER_MODEL_DIR` does not match the
-registry-pinned model digest (`model.safetensors` expected `7dd22d…`, actual
-`0280f6…`). The verified integration smoke test therefore cannot use that checkpoint;
-the long regression uses the unpinned local-loader path on synthetic data only. Production
-verified loading retains its digest check.
+The long regression sets the registered Fastino model ID, so `PiiPipeline` verifies every
+checkpoint file against `model-assets/registry.json` before inference. It uses the same
+checkpoint installed by the Secrecy Client and contains only synthetic English and French
+data.
