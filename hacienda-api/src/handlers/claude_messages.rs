@@ -459,7 +459,7 @@ fn validate_and_collect_text_paths(body: &Value) -> Result<Vec<String>, ()> {
     }
     for (index, message) in messages.iter().enumerate() {
         let message = message.as_object().ok_or(())?;
-        reject_unknown_keys(message, &["role", "content", "name"])?;
+        reject_unknown_keys(message, &["role", "content", "name", "output_config"])?;
         let role = require_string(message, "role")?;
         if !matches!(role, "user" | "assistant") {
             return Err(());
@@ -476,6 +476,14 @@ fn validate_and_collect_text_paths(body: &Value) -> Result<Vec<String>, ()> {
             vec!["messages".into(), index.to_string(), "content".into()],
             &mut paths,
         )?;
+        if let Some(output_config) = message.get("output_config") {
+            validate_output_config(output_config)?;
+            collect_all_strings(
+                output_config,
+                vec!["messages".into(), index.to_string(), "output_config".into()],
+                &mut paths,
+            )?;
+        }
     }
     if let Some(system) = object.get("system") {
         collect_content(system, vec!["system".into()], &mut paths)?;
@@ -491,7 +499,6 @@ fn validate_and_collect_text_paths(body: &Value) -> Result<Vec<String>, ()> {
     }
     for key in [
         "thinking",
-        "output_config",
         "container",
         "context_management",
         "stop_sequences",
@@ -500,6 +507,10 @@ fn validate_and_collect_text_paths(body: &Value) -> Result<Vec<String>, ()> {
         if let Some(value) = object.get(key) {
             collect_all_strings(value, vec![key.into()], &mut paths)?;
         }
+    }
+    if let Some(output_config) = object.get("output_config") {
+        validate_output_config(output_config)?;
+        collect_all_strings(output_config, vec!["output_config".into()], &mut paths)?;
     }
     Ok(paths)
 }
@@ -677,13 +688,52 @@ fn collect_all_strings(
 }
 
 fn validate_cache_control(value: &Value) -> Result<(), ()> {
+    if value.is_null() {
+        return Ok(());
+    }
     let object = value.as_object().ok_or(())?;
-    reject_unknown_keys(object, &["type"])?;
+    reject_unknown_keys(object, &["type", "ttl"])?;
     if !matches!(
         object.get("type").and_then(Value::as_str),
         Some("ephemeral")
     ) {
         return Err(());
+    }
+    if object
+        .get("ttl")
+        .is_some_and(|ttl| !matches!(ttl.as_str(), Some("5m" | "1h")))
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn validate_output_config(value: &Value) -> Result<(), ()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let object = value.as_object().ok_or(())?;
+    reject_unknown_keys(object, &["effort", "format"])?;
+    if object.get("effort").is_some_and(|effort| {
+        !effort.is_null()
+            && !matches!(
+                effort.as_str(),
+                Some("low" | "medium" | "high" | "xhigh" | "max")
+            )
+    }) {
+        return Err(());
+    }
+    if let Some(format) = object.get("format") {
+        if format.is_null() {
+            return Ok(());
+        }
+        let format = format.as_object().ok_or(())?;
+        reject_unknown_keys(format, &["type", "schema"])?;
+        if format.get("type").and_then(Value::as_str) != Some("json_schema")
+            || !format.get("schema").is_some_and(Value::is_object)
+        {
+            return Err(());
+        }
     }
     Ok(())
 }
@@ -2046,6 +2096,27 @@ mod tests {
             "messages": [{"role": "user", "content": "hello"}]
         });
         assert!(validate_and_collect_text_paths(&tool).is_err());
+    }
+
+    #[test]
+    fn claude_code_output_config_is_supported_but_remains_strict() {
+        let body = serde_json::json!({
+            "model": "claude-code", "max_tokens": 32, "stream": true,
+            "output_config": {"effort": "high"},
+            "messages": [{
+                "role": "user", "output_config": {"effort": "high"},
+                "content": [{"type": "text", "text": "hello",
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
+            }]
+        });
+        assert!(validate_and_collect_text_paths(&body).is_ok());
+
+        let unknown = serde_json::json!({
+            "model": "claude-code", "max_tokens": 32, "stream": true,
+            "output_config": {"effort": "high", "future_option": true},
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        assert!(validate_and_collect_text_paths(&unknown).is_err());
     }
 
     #[tokio::test]
