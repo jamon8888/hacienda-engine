@@ -461,7 +461,7 @@ fn validate_and_collect_text_paths(body: &Value) -> Result<Vec<String>, ()> {
         let message = message.as_object().ok_or(())?;
         reject_unknown_keys(message, &["role", "content", "name", "output_config"])?;
         let role = require_string(message, "role")?;
-        if !matches!(role, "user" | "assistant") {
+        if !matches!(role, "user" | "assistant" | "system") {
             return Err(());
         }
         if let Some(name) = message.get("name") {
@@ -2104,17 +2104,20 @@ mod tests {
             "model": "claude-code", "max_tokens": 32, "stream": true,
             "output_config": {"effort": "high"},
             "messages": [{
-                "role": "user", "output_config": {"effort": "high"},
-                "content": [{"type": "text", "text": "hello",
-                    "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
+                "role": "user", "content": [{"type": "text", "text": "hello",
+                    "cache_control": {"type": "ephemeral"}}]
+            }, {
+                "role": "system", "content": [],
+                "output_config": {"effort": "high"}
             }]
         });
         assert!(validate_and_collect_text_paths(&body).is_ok());
 
         let unknown = serde_json::json!({
             "model": "claude-code", "max_tokens": 32, "stream": true,
-            "output_config": {"effort": "high", "future_option": true},
-            "messages": [{"role": "user", "content": "hello"}]
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "system", "content": "hello",
+                "output_config": {"effort": "high", "future_option": true}}]
         });
         assert!(validate_and_collect_text_paths(&unknown).is_err());
     }

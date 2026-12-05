@@ -404,6 +404,14 @@ async fn claude_code_output_config_reaches_provider_after_prompt_redaction() {
     body["messages"][0]["output_config"] = json!({"effort": "high"});
     body["messages"][0]["content"][0]["cache_control"] =
         json!({"type": "ephemeral", "ttl": "1h"});
+    body["messages"]
+        .as_array_mut()
+        .expect("messages")
+        .push(json!({
+            "role": "system",
+            "content": format!("Additional system context for {EMAIL}"),
+            "output_config": {"effort": "high"}
+        }));
 
     let response = post(&app, body).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -416,6 +424,10 @@ async fn claude_code_output_config_reaches_provider_after_prompt_redaction() {
     assert_eq!(forwarded["context_management"]["edits"], json!([]));
     assert_eq!(
         forwarded["messages"][0]["output_config"]["effort"],
+        "high"
+    );
+    assert_eq!(
+        forwarded["messages"][1]["output_config"]["effort"],
         "high"
     );
     assert_eq!(
