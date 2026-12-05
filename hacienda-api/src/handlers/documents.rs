@@ -137,6 +137,14 @@ async fn process_documents_with_policy(
             "Protected document processing is unavailable.",
         ));
     }
+    if !pii_result_shape_is_valid(
+        result.metadata.pii_enabled,
+        result.pii.len(),
+        result.extraction.results.len(),
+    ) {
+        tracing::error!("document extraction and PII result counts do not match");
+        return Err(ApiError::internal());
+    }
 
     let audit_chain_tip = state.facade.audit_tip().await.map_err(ApiError::from)?;
 
@@ -340,8 +348,11 @@ fn async_result_response(
 ) -> Result<ProcessDocumentsResponse, ApiError> {
     let document_count = result.extraction.results.len();
     if (protected && !result.metadata.pii_enabled)
-        || (result.metadata.pii_enabled && result.pii.len() != document_count)
-        || (!result.metadata.pii_enabled && !result.pii.is_empty())
+        || !pii_result_shape_is_valid(
+            result.metadata.pii_enabled,
+            result.pii.len(),
+            document_count,
+        )
     {
         return Err(ApiError::internal());
     }
@@ -378,6 +389,14 @@ fn async_result_response(
         processing_time_ms: result.metadata.processing_time_ms,
         audit_chain_tip,
     })
+}
+
+fn pii_result_shape_is_valid(pii_enabled: bool, pii_count: usize, document_count: usize) -> bool {
+    if pii_enabled {
+        pii_count == document_count
+    } else {
+        pii_count == 0
+    }
 }
 
 fn entities_for_versioning(
@@ -566,7 +585,7 @@ async fn process_documents_async_with_policy(
 mod tests {
     use super::{
         async_result_response, configured_tesseract_languages, entities_for_versioning,
-        require_protected_profile, require_redacted_versioning,
+        pii_result_shape_is_valid, require_protected_profile, require_redacted_versioning,
     };
     use hacienda_core::pii::{EntitySource, MergedEntity, PiiCategory, PipelineResult};
     use hacienda_core::{
@@ -633,6 +652,14 @@ mod tests {
         };
 
         assert!(async_result_response(result, None, true).is_err());
+    }
+
+    #[test]
+    fn pii_results_must_cover_every_document_before_response_projection() {
+        assert!(pii_result_shape_is_valid(false, 0, 2));
+        assert!(pii_result_shape_is_valid(true, 2, 2));
+        assert!(!pii_result_shape_is_valid(true, 1, 2));
+        assert!(!pii_result_shape_is_valid(false, 1, 2));
     }
 
     #[test]
