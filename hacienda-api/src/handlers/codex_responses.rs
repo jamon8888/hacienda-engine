@@ -179,7 +179,9 @@ impl CodexResponsesHttpClientProvider<ReqwestHttpClient> {
         endpoint: impl Into<String>,
         models: Vec<String>,
     ) -> Result<Self, ProviderGatewayError> {
-        let http = ReqwestHttpClient::new().map_err(|_| ProviderGatewayError::Unavailable)?;
+        let endpoint = endpoint.into();
+        let http = ReqwestHttpClient::for_endpoint(endpoint.clone())
+            .map_err(|_| ProviderGatewayError::Unavailable)?;
         Self::new(endpoint, models, http)
     }
 

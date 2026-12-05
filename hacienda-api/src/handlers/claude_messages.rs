@@ -169,11 +169,10 @@ impl AnthropicMessagesProvider<ReqwestHttpClient> {
         endpoint: impl Into<String>,
         credential: impl Into<String>,
     ) -> Result<Self, ProviderGatewayError> {
-        Self::new(
-            endpoint,
-            credential,
-            ReqwestHttpClient::new().map_err(|_| ProviderGatewayError::Unavailable)?,
-        )
+        let endpoint = endpoint.into();
+        let http = ReqwestHttpClient::for_endpoint(endpoint.clone())
+            .map_err(|_| ProviderGatewayError::Unavailable)?;
+        Self::new(endpoint, credential, http)
     }
 }
 
