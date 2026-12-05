@@ -1207,8 +1207,8 @@ mod tests {
             .replace(changed_index)
             .expect("replace changed inventory");
         state
-            .update_status(&dossier_ref, &changed_ref, "processing", None)
-            .expect("set in-progress state");
+            .begin_processing(&dossier_ref, &changed_ref)
+            .expect("mark active entry in progress before its durable snapshot");
         let (interrupted, _) = restore(state.snapshot().expect("snapshot in-progress dossier"))
             .expect("restore interrupted dossier");
         let active = interrupted

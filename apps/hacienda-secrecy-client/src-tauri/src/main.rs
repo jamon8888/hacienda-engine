@@ -4195,7 +4195,21 @@ async fn ingest_dossier_entry(
     let (filename, file, expected_content_hash) = dossiers
         .open_entry(&request.dossier_ref, &request.entry_ref)
         .await?;
-    dossiers.begin_processing(&request.dossier_ref, &request.entry_ref)?;
+    let previous = dossiers.begin_processing(&request.dossier_ref, &request.entry_ref)?;
+    if let Err(error) =
+        persist_local_dossier_snapshot(&state, &dossiers, dossiers.snapshot()?).await
+    {
+        dossiers.update_status(
+            &request.dossier_ref,
+            &request.entry_ref,
+            &previous.status,
+            previous.reason.as_deref(),
+        )?;
+        dossiers.mark_recovery_required();
+        return Err(format!(
+            "{DOSSIER_RECOVERY_REQUIRED_ERROR} because entry state could not be persisted: {error}"
+        ));
+    }
     let result = await_dossier_ingestion(LOCAL_DOSSIER_INGESTION_TIMEOUT, async {
         let mut service_guard = state.service().await?;
         let service = service_guard
