@@ -157,8 +157,27 @@ struct SaveDocumentCommandResponse {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LocalSearchRequest {
     query: String,
+    dossier_ref: String,
+    mode: LocalSearchMode,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LocalSearchMode {
+    Exact,
+    Semantic,
+}
+
+impl LocalSearchMode {
+    fn retrieve_mode(self) -> RetrieveMode {
+        match self {
+            Self::Exact => RetrieveMode::FullText,
+            Self::Semantic => RetrieveMode::Vector,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,6 +202,9 @@ struct RevokeTokenizedWorkspaceRequest {
 
 #[derive(Debug, Serialize)]
 struct LocalSearchResult {
+    document_ref: String,
+    version_ref: String,
+    chunk_ref: String,
     title_token_only: String,
     content_token_only: String,
     ordinal: u32,
@@ -1526,7 +1548,7 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_document(&path).await?;
-        self.ingest_bytes(filename, expected_mime, bytes, None)
+        self.ingest_bytes(filename, expected_mime, bytes, None, "local")
             .await
     }
 
@@ -1536,6 +1558,7 @@ impl LocalFullDocumentService {
         file: std::fs::File,
         document_ref: String,
         expected_content_blake3: String,
+        dossier_ref: &str,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         if !is_supported_document(std::ffi::OsStr::new(&filename)) {
             return Err("Selected document format is outside the local v1 allowlist".to_owned());
@@ -1547,6 +1570,9 @@ impl LocalFullDocumentService {
             return Err("Dossier source changed after it was scanned".to_owned());
         }
         if let Some(stored) = self.documents.get(&document_ref) {
+            if stored.backend_document.dossier_id() != dossier_ref {
+                return Err("Dossier document reference belongs to another dossier".to_owned());
+            }
             let binding = stored.binding.clone();
             let projection = document_projection(
                 stored.backend_document.editor(),
@@ -1556,8 +1582,14 @@ impl LocalFullDocumentService {
             )?;
             return Ok((projection, binding));
         }
-        self.ingest_bytes(filename, expected_mime, bytes, Some(document_ref))
-            .await
+        self.ingest_bytes(
+            filename,
+            expected_mime,
+            bytes,
+            Some(document_ref),
+            dossier_ref,
+        )
+        .await
     }
 
     async fn ingest_bytes(
@@ -1566,6 +1598,7 @@ impl LocalFullDocumentService {
         expected_mime: String,
         bytes: Vec<u8>,
         document_ref: Option<String>,
+        dossier_ref: &str,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         let detected_mime = xberg::detect_mime_type_from_bytes(&bytes)
             .map_err(|_| "Selected document format could not be identified".to_owned())?;
@@ -1591,7 +1624,7 @@ impl LocalFullDocumentService {
             .backend
             .project(
                 &redacted,
-                "local",
+                dossier_ref,
                 document_ref.clone(),
                 version_ref.clone(),
             )
@@ -1919,21 +1952,94 @@ impl LocalFullDocumentService {
             .ok_or_else(|| "Local search redaction returned no safe text".to_owned())
     }
 
-    async fn search(&self, request: LocalSearchRequest) -> Result<LocalSearchResponse, String> {
+    async fn search(
+        &self,
+        request: LocalSearchRequest,
+        inventory: &LocalDossierInventory,
+    ) -> Result<LocalSearchResponse, String> {
         if !self.embedding_ready {
             return Err("Activate the local multilingual retrieval model first".to_owned());
         }
-        let tokenized_query = self.redact_local_text(&request.query).await?;
-        let query_vector = self
-            .embedder
+        if !inventory.complete || inventory.dossier_ref != request.dossier_ref {
+            return Err("A complete matching dossier is required for local retrieval".to_owned());
+        }
+        let active_documents: HashMap<_, _> = inventory
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "file" && entry.status == "ready")
+            .filter_map(|entry| entry.document_ref.as_deref().map(|id| (id, entry)))
+            .collect();
+        if active_documents.is_empty() {
+            return Ok(LocalSearchResponse {
+                results: Vec::new(),
+            });
+        }
+        let indexed_versions = active_documents
+            .keys()
+            .map(|document_ref| {
+                let stored = self
+                    .documents
+                    .get(*document_ref)
+                    .filter(|stored| {
+                        !stored.review_required
+                            && stored.backend_document.dossier_id() == request.dossier_ref
+                    })
+                    .ok_or_else(|| "Dossier document index is stale".to_owned())?;
+                Ok((
+                    (*document_ref).to_owned(),
+                    stored.backend_document.editor().version_ref.clone(),
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let vault = self
+            .vault
             .as_ref()
-            .ok_or_else(|| "Local retrieval model is unavailable".to_owned())?
-            .embed(&[TokenOnlyText::from_token_only(tokenized_query.clone())])
-            .await
-            .map_err(|_| "Local search embedding failed closed".to_owned())?
-            .into_iter()
-            .next()
-            .ok_or_else(|| "Local search model returned no vector".to_owned())?;
+            .cloned()
+            .ok_or_else(|| "Protected local vault is unavailable".to_owned())?;
+        let guard = Arc::clone(&vault).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let active: HashMap<_, _> = guard
+                .active_documents()
+                .map_err(|_| "Protected dossier catalogue is unavailable".to_owned())?
+                .into_iter()
+                .collect();
+            for (document_ref, version_ref) in indexed_versions {
+                if active.get(&document_ref) != Some(&version_ref) {
+                    return Err("Dossier document index is stale".to_owned());
+                }
+                let record = guard
+                    .version_record(&version_ref)
+                    .map_err(|_| "Protected dossier catalogue is unavailable".to_owned())?
+                    .ok_or_else(|| "Dossier document index is stale".to_owned())?;
+                if record.document_ref != document_ref
+                    || record.save_state != "saved"
+                    || record.approval_state != "approved"
+                    || record.index_state != "indexed"
+                {
+                    return Err("Dossier document index is stale".to_owned());
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| "Protected dossier verification worker failed".to_owned())??;
+        let tokenized_query = self.redact_local_text(&request.query).await?;
+        let (mode, query_vector) = match request.mode {
+            LocalSearchMode::Exact => (request.mode.retrieve_mode(), None),
+            LocalSearchMode::Semantic => {
+                let query_vector = self
+                    .embedder
+                    .as_ref()
+                    .ok_or_else(|| "Local retrieval model is unavailable".to_owned())?
+                    .embed(&[TokenOnlyText::from_token_only(tokenized_query.clone())])
+                    .await
+                    .map_err(|_| "Local search embedding failed closed".to_owned())?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "Local search model returned no vector".to_owned())?;
+                (request.mode.retrieve_mode(), Some(query_vector))
+            }
+        };
         let collection = self
             .backend
             .collection_name(LOCAL_EMBEDDING_COLLECTION)
@@ -1943,23 +2049,25 @@ impl LocalFullDocumentService {
             .retrieve(
                 &collection,
                 &RetrieveQuery {
-                    mode: RetrieveMode::Hybrid,
+                    mode,
                     query_text: Some(tokenized_query),
-                    query_vector: Some(query_vector),
+                    query_vector,
                     top_k: 8,
                     filter: None,
                     candidate_multiplier: Some(4),
                     group_by_document: true,
                     include_content: true,
                     include_document: true,
+                    dossier_id: Some(request.dossier_ref.clone()),
                     ..RetrieveQuery::vector(8)
                 },
             )
             .await
-            .map_err(|_| "Local hybrid search failed closed".to_owned())?;
+            .map_err(|_| "Local dossier search failed closed".to_owned())?;
         let active_chunk_ids: HashSet<_> = self
             .documents
             .values()
+            .filter(|stored| stored.backend_document.dossier_id() == request.dossier_ref)
             .flat_map(|stored| stored.backend_document.chunks())
             .filter_map(|chunk| chunk.external_id.as_deref())
             .collect();
@@ -1972,16 +2080,42 @@ impl LocalFullDocumentService {
             {
                 continue;
             }
+            let Some(document) = chunk.document.as_ref() else {
+                return Err("Local search result has no protected document reference".to_owned());
+            };
+            let Some(document_ref) = document
+                .external_id
+                .as_deref()
+                .and_then(|id| id.split_once(':').map(|parts| parts.0))
+            else {
+                return Err(
+                    "Local search result has an invalid protected document reference".to_owned(),
+                );
+            };
+            let Some(entry) = active_documents.get(document_ref) else {
+                continue;
+            };
+            let version_ref = entry
+                .document_ref
+                .as_deref()
+                .and_then(|id| {
+                    self.documents
+                        .get(id)
+                        .map(|stored| stored.backend_document.editor().version_ref.as_str())
+                })
+                .ok_or_else(|| "Dossier document index is stale".to_owned())?;
+            if document.version_ref.as_deref() != Some(version_ref) {
+                return Err("Dossier document index is stale".to_owned());
+            }
             let Some(content) = chunk.content else {
                 continue;
             };
             // Re-redact data read from LanceDB before it crosses IPC. This guards the
             // renderer and provider path against stale, malformed, or externally altered rows.
             let content_token_only = self.redact_local_text(&content).await?;
-            let title = chunk
-                .document
-                .as_ref()
-                .and_then(|document| document.title.as_deref())
+            let title = document
+                .title
+                .as_deref()
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or("Document sans titre");
             let title_token_only = self.redact_local_text(title).await?;
@@ -1989,6 +2123,11 @@ impl LocalFullDocumentService {
                 return Err("Local search returned an invalid score".to_owned());
             }
             results.push(LocalSearchResult {
+                document_ref: document_ref.to_owned(),
+                version_ref: version_ref.to_owned(),
+                chunk_ref: chunk.external_id.ok_or_else(|| {
+                    "Local search result has no stable chunk reference".to_owned()
+                })?,
                 title_token_only,
                 content_token_only,
                 ordinal: chunk.ordinal,
@@ -3920,7 +4059,13 @@ async fn ingest_dossier_entry(
             .as_mut()
             .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
         service
-            .ingest_open_file(filename, file, document_ref, expected_fingerprint)
+            .ingest_open_file(
+                filename,
+                file,
+                document_ref,
+                expected_fingerprint,
+                &request.dossier_ref,
+            )
             .await
     }
     .await;
@@ -4100,14 +4245,16 @@ async fn install_local_rag_model(
 async fn search_local_documents(
     window: WebviewWindow,
     state: tauri::State<'_, LocalFullDocumentState>,
+    dossiers: tauri::State<'_, LocalDossierState>,
     request: LocalSearchRequest,
 ) -> Result<LocalSearchResponse, String> {
     require_main_window(&window)?;
+    let inventory = dossiers.snapshot()?.inventory;
     let service = state.service().await?;
     service
         .as_ref()
         .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?
-        .search(request)
+        .search(request, &inventory)
         .await
 }
 
@@ -4650,6 +4797,18 @@ mod tests {
     use xberg::types::entity::{Entity, EntityCategory};
     use xberg::Result as XbergResult;
 
+    #[test]
+    fn local_search_modes_use_exact_text_or_local_vectors() {
+        assert_eq!(
+            LocalSearchMode::Exact.retrieve_mode(),
+            RetrieveMode::FullText
+        );
+        assert_eq!(
+            LocalSearchMode::Semantic.retrieve_mode(),
+            RetrieveMode::Vector
+        );
+    }
+
     struct InjectedNerBackend;
 
     #[async_trait::async_trait]
@@ -4877,6 +5036,18 @@ mod tests {
             audit[0].span_hash,
             blake3::hash(b"alice@example.com").to_hex().to_string()
         );
+    }
+
+    #[test]
+    fn synthetic_identity_search_queries_are_pseudonymized_locally_before_search() {
+        let redactor = HaciendaLocalRedactor::from_key_store(Arc::new(TestKeyStore::default()))
+            .expect("synthetic key is available");
+        let query = redactor
+            .tokenize("Find records for Alice Example, alice@example.test")
+            .expect("synthetic identity query is redacted locally");
+        assert!(!query.text.contains("Alice Example"));
+        assert!(!query.text.contains("alice@example.test"));
+        assert!(query.text.contains("[EMAIL:local:"), "{}", query.text);
     }
 
     #[test]

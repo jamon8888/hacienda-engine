@@ -209,6 +209,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   const [busy, setBusy] = useState(false);
   const [embeddingReady, setEmbeddingReady] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchMode, setSearchMode] = useState("semantic");
   const [searchResults, setSearchResults] = useState([]);
   const [workspacePublication, setWorkspacePublication] = useState(null);
   const [workspaceStateReady, setWorkspaceStateReady] = useState(false);
@@ -687,13 +688,19 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function searchDocuments(event) {
     event.preventDefault();
-    if (busy || !embeddingReady || !searchQuery.trim()) return;
+    if (busy || !embeddingReady || !inventory?.complete || !searchQuery.trim()) return;
     setBusy(true);
     setStatus(
-      "Recherche hybride locale. La requête est redacted avant embedding et recherche lexicale.",
+      searchMode === "exact"
+        ? "Recherche exacte locale dans le dossier sélectionné. La requête est pseudonymisée localement avant recherche."
+        : "Recherche sémantique locale dans le dossier sélectionné. La requête est pseudonymisée avant embedding local.",
     );
     try {
-      const results = await bridge.searchLocalDocuments(searchQuery);
+      const results = await bridge.searchLocalDocuments(
+        searchQuery,
+        inventory.dossier_ref,
+        searchMode,
+      );
       setSearchResults(results);
       setStatus(
         results.length
@@ -952,17 +959,26 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           Rechercher dans les documents tokenisés
         </label>
         <div className="document-actions">
+          <select
+            aria-label="Mode de recherche locale"
+            value={searchMode}
+            onChange={(event) => setSearchMode(event.target.value)}
+            disabled={busy || !embeddingReady || !inventory?.complete}
+          >
+            <option value="exact">Exacte</option>
+            <option value="semantic">Sémantique</option>
+          </select>
           <input
             id="local-search-query"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
             maxLength={16_000}
             placeholder="Question ou mots-clés, y compris des PII"
-            disabled={busy || !embeddingReady}
+            disabled={busy || !embeddingReady || !inventory?.complete}
           />
           <button
             type="submit"
-            disabled={busy || !embeddingReady || !searchQuery.trim()}
+            disabled={busy || !embeddingReady || !inventory?.complete || !searchQuery.trim()}
           >
             Rechercher localement
           </button>
