@@ -170,16 +170,21 @@ jobs:
         shell: pwsh
         run: "Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_TARGET_DIR=D:\\t'"
 
+      # Keep Tesseract's CMake architecture aligned with Cargo's ARM64 target; otherwise
+      # simddetect.cpp references NEON objects that CMake omitted. Move this into Xberg's
+      # xberg-tesseract build script upstream, then remove this workflow workaround.
+      - name: Configure CMake platform (Windows ARM64)
+        if: matrix.name == 'windows-arm64'
+        shell: pwsh
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value 'CMAKE_GENERATOR=Visual Studio 17 2022'
+          Add-Content -Path $env:GITHUB_ENV -Value 'CMAKE_GENERATOR_PLATFORM=ARM64'
+
       - name: Build Tauri bundle (single arch)
         if: matrix.universal != true
         working-directory: apps/hacienda-secrecy-client
         run: npx tauri build ${{ matrix.args }}
         env:
-          # Keep Tesseract's CMake architecture aligned with Cargo's ARM64 target; otherwise
-          # simddetect.cpp references NEON objects that CMake omitted. Move this into Xberg's
-          # xberg-tesseract build script upstream, then remove this workflow workaround.
-          CMAKE_GENERATOR: ${{ matrix.name == 'windows-arm64' && 'Visual Studio 17 2022' || '' }}
-          CMAKE_GENERATOR_PLATFORM: ${{ matrix.name == 'windows-arm64' && 'ARM64' || '' }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
