@@ -651,6 +651,13 @@ impl ProviderTransportConfig {
         if endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && loopback) {
             return Err(TransportError::Failed);
         }
+        if !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(TransportError::Failed);
+        }
         if self.model.trim().is_empty() || self.max_tokens == 0 || self.credential.trim().is_empty()
         {
             return Err(TransportError::Failed);
@@ -877,19 +884,18 @@ where
 #[derive(Clone)]
 pub struct ReqwestHttpClient {
     client: reqwest::blocking::Client,
+    endpoint: String,
 }
 
 impl ReqwestHttpClient {
-    /// Build the native HTTP client with a bounded request timeout.
-    ///
-    /// # Errors
-    /// Returns an error if the native HTTP client cannot be built.
-    pub fn new() -> Result<Self, TransportError> {
+    fn for_endpoint(endpoint: String) -> Result<Self, TransportError> {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(|_| TransportError::Failed)?;
-        Ok(Self { client })
+        Ok(Self { client, endpoint })
     }
 }
 
@@ -898,6 +904,9 @@ impl ProviderHttpClient for ReqwestHttpClient {
         &mut self,
         request: ProviderHttpRequest,
     ) -> Result<ProviderHttpResponse, TransportError> {
+        if request.method != "POST" || self.endpoint.is_empty() || request.url != self.endpoint {
+            return Err(TransportError::Failed);
+        }
         let mut builder = self.client.request(
             request.method.parse().map_err(|_| TransportError::Failed)?,
             &request.url,
@@ -921,6 +930,9 @@ impl ProviderHttpClient for ReqwestHttpClient {
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), TransportError>,
     ) -> Result<(), TransportError> {
         use std::io::Read;
+        if request.method != "POST" || self.endpoint.is_empty() || request.url != self.endpoint {
+            return Err(TransportError::Failed);
+        }
         let mut builder = self.client.request(
             request.method.parse().map_err(|_| TransportError::Failed)?,
             &request.url,
@@ -977,7 +989,7 @@ impl GatewayProviderTransport {
     pub fn new(config: ProviderTransportConfig) -> Result<Self, TransportError> {
         config.validate()?;
         Ok(Self {
-            http: ReqwestHttpClient::new()?,
+            http: ReqwestHttpClient::for_endpoint(config.endpoint.clone())?,
             config,
         })
     }
@@ -3098,6 +3110,34 @@ mod tests {
             ProviderTransportConfig::new("http://127.0.0.1:8787", "model", 32, "")
                 .validate()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn provider_http_boundary_rejects_unlisted_destination_and_operation() {
+        let mut client = ReqwestHttpClient::for_endpoint("https://gateway.example/v1".into())
+            .expect("HTTP client");
+        let request =
+            |method: &str, url: &str| ProviderHttpRequest::new(method, url, Vec::new(), Vec::new());
+        assert!(
+            client
+                .send(request("POST", "https://other.example/v1"))
+                .is_err()
+        );
+        assert!(
+            client
+                .send(request("GET", "https://gateway.example/v1"))
+                .is_err()
+        );
+        assert!(
+            ProviderTransportConfig::new(
+                "https://gateway.example/v1?redirect=https://evil.example",
+                "model",
+                8,
+                "synthetic-token",
+            )
+            .validate()
+            .is_err()
         );
     }
 }
