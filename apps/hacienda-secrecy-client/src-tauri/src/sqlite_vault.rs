@@ -170,6 +170,7 @@ use std::{
 /// A change to the DDL below must bump this value; `open_existing` refuses a
 /// database whose schema version it does not know, instead of guessing.
 pub const SCHEMA_VERSION: i64 = 2;
+const MAX_DOSSIER_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum length, in bytes, of an opaque reference (document, version, key id).
 pub const MAX_REF_BYTES: usize = 128;
@@ -1318,6 +1319,81 @@ impl SqliteVault {
         )?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Persist the encrypted, single active dossier snapshot.
+    pub fn save_dossier_state(&mut self, encrypted: &[u8]) -> Result<(), VaultError> {
+        if encrypted.is_empty() || encrypted.len() > MAX_DOSSIER_STATE_BYTES {
+            return Err(VaultError::InvalidReference {
+                field: "dossier_state",
+                reason: "the encrypted dossier state is empty or exceeds its size limit",
+            });
+        }
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS dossier_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                encrypted_state BLOB NOT NULL,
+                state_len INTEGER NOT NULL CHECK (state_len = length(encrypted_state)),
+                state_sha256 TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            ) STRICT;",
+        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO dossier_state (id, encrypted_state, state_len, state_sha256, updated_at_ms)
+             VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET encrypted_state = excluded.encrypted_state,
+                 state_len = excluded.state_len, state_sha256 = excluded.state_sha256,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![encrypted, encrypted.len() as i64, sha256_hex(encrypted), now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read the encrypted dossier snapshot after checking its stored length and digest.
+    pub fn dossier_state(&self) -> Result<Option<Vec<u8>>, VaultError> {
+        let table_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dossier_state')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !table_exists {
+            return Ok(None);
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let row: Option<(i64, i64, String)> = tx
+            .query_row(
+                "SELECT id, state_len, state_sha256 FROM dossier_state WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, expected_len, expected_digest)) = row else {
+            tx.rollback()?;
+            return Ok(None);
+        };
+        let mut blob = tx.blob_open("main", "dossier_state", "encrypted_state", id, true)?;
+        let size = blob.len();
+        if size == 0 || size > MAX_DOSSIER_STATE_BYTES {
+            return Err(VaultError::InvalidReference {
+                field: "dossier_state",
+                reason: "the stored encrypted dossier state is empty or exceeds its size limit",
+            });
+        }
+        let mut encrypted = Vec::with_capacity(size);
+        blob.read_to_end(&mut encrypted)?;
+        drop(blob);
+        if encrypted.len() as i64 != expected_len || sha256_hex(&encrypted) != expected_digest {
+            return Err(VaultError::InvalidReference {
+                field: "dossier_state",
+                reason: "the stored encrypted dossier state failed integrity checks",
+            });
+        }
+        tx.rollback()?;
+        Ok(Some(encrypted))
     }
 
     /// Acknowledge a successfully replayed, derived LanceDB index write.

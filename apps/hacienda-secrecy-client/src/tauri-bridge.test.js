@@ -256,6 +256,35 @@ test("local dossier bridge validates inventories and rejects unsafe paths", asyn
   );
 });
 
+test("local dossier restoration validates persisted per-file processing state", async () => {
+  const inventory = {
+    dossier_ref: "dossier_opaque",
+    complete: true,
+    entries: [{
+      reference: "entry_opaque",
+      relative_path: "nested/brief.pdf",
+      kind: "file",
+      status: "ready",
+      reason: null,
+    }],
+  };
+  const calls = [];
+  const bridge = createRendererBridge(async (...args) => {
+    calls.push(args);
+    return inventory;
+  });
+  assert.deepEqual(await bridge.restoreLocalDossier(), inventory);
+  assert.deepEqual(calls, [["restore-local-dossier"]]);
+  assert.equal(await createRendererBridge(async () => null).restoreLocalDossier(), null);
+  await assert.rejects(
+    createRendererBridge(async () => ({
+      ...inventory,
+      entries: [{ ...inventory.entries[0], status: "unknown" }],
+    })).restoreLocalDossier(),
+    /Invalid local dossier entry/,
+  );
+});
+
 test("local dossier ingestion forwards only opaque references and validates projection", async () => {
   let call;
   const bridge = createRendererBridge(async (...args) => {
@@ -276,6 +305,7 @@ test("local dossier ingestion forwards only opaque references and validates proj
       provenance: {},
       review_required: true,
       rag_ready: false,
+      dossier_state_saved: true,
     };
   });
   const projection = await bridge.ingestDossierEntry({
@@ -285,6 +315,7 @@ test("local dossier ingestion forwards only opaque references and validates proj
   assert.equal(projection.document_id, "doc_opaque");
   assert.equal(projection.review_required, true);
   assert.equal(projection.rag_ready, false);
+  assert.equal(projection.dossier_state_saved, true);
   assert.deepEqual(call, [
     "ingest-dossier-entry",
     {
@@ -301,6 +332,17 @@ test("local dossier ingestion forwards only opaque references and validates proj
       entryRef: "entry_opaque",
     }),
     /Invalid local dossier processing status/,
+  );
+  const invalidPersistenceStatus = createRendererBridge(async () => ({
+    ...projection,
+    dossier_state_saved: "no",
+  }));
+  await assert.rejects(
+    invalidPersistenceStatus.ingestDossierEntry({
+      dossierRef: "dossier_opaque",
+      entryRef: "entry_opaque",
+    }),
+    /Invalid token-only document projection/,
   );
 });
 
