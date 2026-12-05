@@ -1,1 +1,5 @@
 set(CMAKE_SYSTEM_PROCESSOR arm64 CACHE STRING "" FORCE)
+
+if(MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|ARM64)$")
+  add_compile_definitions(__ARM_NEON)
+endif()
