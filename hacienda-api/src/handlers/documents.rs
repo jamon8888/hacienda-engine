@@ -260,17 +260,57 @@ fn require_protected_profile(
         }
         requires_ocr |= detected_requires_ocr;
     }
-    let ocr_configured = config
-        .extraction
-        .ocr
-        .as_ref()
-        .is_some_and(|ocr| ocr.enabled && ocr.backend.eq_ignore_ascii_case("tesseract"));
+    let ocr_config = config.extraction.ocr.as_ref();
+    let ocr_configured =
+        ocr_config.is_some_and(|ocr| ocr.enabled && ocr.backend.eq_ignore_ascii_case("tesseract"));
     if requires_ocr && (!cfg!(feature = "tesseract-ocr") || !ocr_configured) {
         return Err(ApiError::invalid_request(
             "Protected document processing is unavailable.",
         ));
     }
+    if requires_ocr && !ocr_config.is_some_and(tesseract_languages_available) {
+        return Err(ApiError::invalid_request(
+            "Protected document processing is unavailable.",
+        ));
+    }
     Ok(())
+}
+
+#[cfg(any(feature = "tesseract-ocr", test))]
+fn configured_tesseract_languages(ocr: &xberg::OcrConfig) -> Vec<String> {
+    let languages = if ocr.language.len() == 1 && ocr.language[0] == "eng" {
+        ocr.tesseract_config
+            .as_ref()
+            .filter(|config| !config.language.is_empty())
+            .map(|config| config.language.as_slice())
+            .unwrap_or(&ocr.language)
+    } else {
+        &ocr.language
+    };
+    let languages: Vec<_> = languages
+        .iter()
+        .flat_map(|language| language.split('+'))
+        .map(str::trim)
+        .filter(|language| !language.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if languages.is_empty() {
+        vec!["eng".to_owned()]
+    } else {
+        languages
+    }
+}
+
+#[cfg(feature = "tesseract-ocr")]
+fn tesseract_languages_available(ocr: &xberg::OcrConfig) -> bool {
+    configured_tesseract_languages(ocr).iter().all(|language| {
+        xberg::ocr_backend_supports_language_for("tesseract", language, ocr).unwrap_or(false)
+    })
+}
+
+#[cfg(not(feature = "tesseract-ocr"))]
+fn tesseract_languages_available(_ocr: &xberg::OcrConfig) -> bool {
+    false
 }
 
 fn mime_requires_ocr(mime_type: &str) -> bool {
@@ -525,8 +565,8 @@ async fn process_documents_async_with_policy(
 #[cfg(test)]
 mod tests {
     use super::{
-        async_result_response, entities_for_versioning, require_protected_profile,
-        require_redacted_versioning,
+        async_result_response, configured_tesseract_languages, entities_for_versioning,
+        require_protected_profile, require_redacted_versioning,
     };
     use hacienda_core::pii::{EntitySource, MergedEntity, PiiCategory, PipelineResult};
     use hacienda_core::{
@@ -722,6 +762,35 @@ mod tests {
             require_protected_profile(&regex_only_config, true, std::slice::from_ref(&text))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn protected_ocr_languages_follow_the_effective_tesseract_config() {
+        let mut ocr = xberg::OcrConfig::default();
+        assert_eq!(configured_tesseract_languages(&ocr), ["eng"]);
+
+        ocr.tesseract_config = Some(xberg::TesseractConfig {
+            language: vec!["fra".to_string(), "deu".to_string()],
+            ..Default::default()
+        });
+        assert_eq!(configured_tesseract_languages(&ocr), ["fra", "deu"]);
+
+        ocr.language = vec!["eng+spa".to_string()];
+        assert_eq!(configured_tesseract_languages(&ocr), ["eng", "spa"]);
+    }
+
+    #[cfg(feature = "tesseract-ocr")]
+    #[test]
+    fn protected_preflight_rejects_languages_missing_from_tessdata() {
+        let path =
+            std::env::temp_dir().join(format!("hacienda-empty-tessdata-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).expect("create empty tessdata fixture");
+
+        let mut ocr = xberg::OcrConfig::default();
+        ocr.tessdata_path = Some(path.clone());
+        assert!(!super::tesseract_languages_available(&ocr));
+
+        std::fs::remove_dir(path).expect("remove empty tessdata fixture");
     }
 
     #[test]
