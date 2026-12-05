@@ -1186,6 +1186,73 @@ function LocalViewer() {
   );
 }
 
+function PseudonymKeyLifecycle() {
+  const [passphrase, setPassphrase] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+
+  async function rotate(event) {
+    event.preventDefault();
+    if (busy || passphrase.length < 12) return;
+    setBusy(true);
+    setStatus("");
+    try {
+      setStatus(await invoke<string>("rotate-local-pseudonym-key", { request: { passphrase } }));
+    } catch (error) {
+      setStatus(typeof error === "string" ? error : "Key backup or rotation failed; the active key was not intentionally changed.");
+    } finally {
+      setPassphrase("");
+      setBusy(false);
+    }
+  }
+
+  async function restore() {
+    if (busy || !passphrase) return;
+    setBusy(true);
+    setStatus("");
+    try {
+      setStatus(await invoke<string>("restore-local-pseudonym-key-backup", { request: { passphrase } }));
+    } catch (error) {
+      setStatus(typeof error === "string" ? error : "Key backup could not be restored; the current keyring was left unchanged.");
+    } finally {
+      setPassphrase("");
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="workspace" aria-label="Gestion des clés de pseudonymisation">
+      <h2>Clé de pseudonymisation</h2>
+      <p className="status">
+        La rotation crée d’abord une sauvegarde chiffrée. Gardez la phrase secrète hors de cet appareil. Les anciennes clés restent disponibles en lecture pour les tokens existants; redémarrez Hacienda après une rotation ou une restauration.
+      </p>
+      <form className="key-lifecycle-form" onSubmit={(event) => void rotate(event)}>
+        <label htmlFor="key-backup-passphrase">Phrase secrète de sauvegarde (12 caractères minimum)</label>
+        <input
+          id="key-backup-passphrase"
+          type="password"
+          autoComplete="new-password"
+          value={passphrase}
+          onChange={(event) => setPassphrase(event.target.value)}
+          minLength={12}
+          maxLength={1024}
+          disabled={busy}
+        />
+        <button type="submit" disabled={busy || passphrase.length < 12}>
+          Sauvegarder et tourner la clé
+        </button>
+        <button type="button" disabled={busy || !passphrase} onClick={() => void restore()}>
+          Restaurer une sauvegarde
+        </button>
+      </form>
+      {status && <p className="status" role="status">{status}</p>}
+      <p className="status">
+        Cette sauvegarde concerne uniquement les clés de pseudonymisation. Elle ne restaure pas les originaux chiffrés du coffre local.
+      </p>
+    </section>
+  );
+}
+
 function buildLocalViewerPayload(chunks) {
   const text = chunks.map((chunk) => chunk.text).join("\n");
   const references = new Map();
@@ -1404,6 +1471,7 @@ function App() {
             ])
           }
         />
+        <PseudonymKeyLifecycle />
         <div className="section-title">
           <div>
             <p className="eyebrow">ESPACE DE TRAVAIL</p>
