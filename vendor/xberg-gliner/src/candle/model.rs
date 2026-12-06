@@ -225,64 +225,91 @@ impl Gliner2Candle {
             word_costs.push(end - start);
         }
         let schema_tokens = encoded.text_positions[0] as usize;
-        let windows = plan_windows(
+        extract_bounded_windows(
+            text,
+            words,
             &word_costs,
             schema_tokens,
             self.encoder.config.max_position_embeddings,
             limits,
-        )?;
+            started,
+            |chunk| self.extract_ner(chunk, labels, threshold),
+        )
+    }
+}
 
-        let mut spans = std::collections::BTreeMap::new();
-        for (start, end) in windows {
-            check_elapsed(started, limits.max_elapsed)?;
-            let byte_start = words[start].start();
-            let byte_end = words[end - 1].end();
-            if byte_start >= byte_end
-                || byte_end > text.len()
-                || !text.is_char_boundary(byte_start)
-                || !text.is_char_boundary(byte_end)
+fn extract_bounded_windows(
+    text: &str,
+    words: &[crate::Token],
+    word_costs: &[usize],
+    schema_tokens: usize,
+    max_positions: usize,
+    limits: &InferenceLimits,
+    started: Instant,
+    infer: impl FnMut(&str) -> Result<Vec<crate::Span>>,
+) -> Result<Vec<crate::Span>> {
+    let windows = plan_windows(word_costs, schema_tokens, max_positions, limits)?;
+    extract_window_spans(text, words, &windows, started, limits.max_elapsed, infer)
+}
+
+fn extract_window_spans(
+    text: &str,
+    words: &[crate::Token],
+    windows: &[(usize, usize)],
+    started: Instant,
+    max_elapsed: Duration,
+    mut infer: impl FnMut(&str) -> Result<Vec<crate::Span>>,
+) -> Result<Vec<crate::Span>> {
+    let mut spans = std::collections::BTreeMap::new();
+    for &(start, end) in windows {
+        check_elapsed(started, max_elapsed)?;
+        let byte_start = words[start].start();
+        let byte_end = words[end - 1].end();
+        if byte_start >= byte_end
+            || byte_end > text.len()
+            || !text.is_char_boundary(byte_start)
+            || !text.is_char_boundary(byte_end)
+        {
+            return Err(invalid_input(
+                "GLiNER2 splitter produced invalid UTF-8 source boundaries",
+            ));
+        }
+        let chunk = &text[byte_start..byte_end];
+        for span in infer(chunk)? {
+            let (local_start, local_end) = span.offsets();
+            let absolute_start = byte_start + local_start;
+            let absolute_end = byte_start + local_end;
+            if absolute_end > text.len()
+                || !text.is_char_boundary(absolute_start)
+                || !text.is_char_boundary(absolute_end)
             {
                 return Err(invalid_input(
-                    "GLiNER2 splitter produced invalid UTF-8 source boundaries",
+                    "GLiNER2 returned invalid UTF-8 source offsets",
                 ));
             }
-            let chunk = &text[byte_start..byte_end];
-            for span in self.extract_ner(chunk, labels, threshold)? {
-                let (local_start, local_end) = span.offsets();
-                let absolute_start = byte_start + local_start;
-                let absolute_end = byte_start + local_end;
-                if absolute_end > text.len()
-                    || !text.is_char_boundary(absolute_start)
-                    || !text.is_char_boundary(absolute_end)
-                {
-                    return Err(invalid_input(
-                        "GLiNER2 returned invalid UTF-8 source offsets",
-                    ));
-                }
-                let source_text = &text[absolute_start..absolute_end];
-                let adjusted = crate::Span::new(
-                    0,
-                    absolute_start,
-                    absolute_end,
-                    source_text.to_owned(),
-                    span.class().to_owned(),
-                    span.probability(),
-                )?;
-                let key = (absolute_start, absolute_end, span.class().to_owned());
-                spans
-                    .entry(key)
-                    .and_modify(|current: &mut crate::Span| {
-                        if adjusted.probability() > current.probability() {
-                            *current = adjusted.clone();
-                        }
-                    })
-                    .or_insert(adjusted);
-            }
-            check_elapsed(started, limits.max_elapsed)?;
+            let source_text = &text[absolute_start..absolute_end];
+            let adjusted = crate::Span::new(
+                0,
+                absolute_start,
+                absolute_end,
+                source_text.to_owned(),
+                span.class().to_owned(),
+                span.probability(),
+            )?;
+            let key = (absolute_start, absolute_end, span.class().to_owned());
+            spans
+                .entry(key)
+                .and_modify(|current: &mut crate::Span| {
+                    if adjusted.probability() > current.probability() {
+                        *current = adjusted.clone();
+                    }
+                })
+                .or_insert(adjusted);
         }
-        check_elapsed(started, limits.max_elapsed)?;
-        Ok(spans.into_values().collect())
+        check_elapsed(started, max_elapsed)?;
     }
+    check_elapsed(started, max_elapsed)?;
+    Ok(spans.into_values().collect())
 }
 
 fn plan_windows(
@@ -640,6 +667,101 @@ mod tests {
         limits.max_chunks = 10;
         limits.max_input_tokens = 10;
         assert!(plan_windows(&[1; 20], 2, 10, &limits).is_err());
+    }
+
+    #[test]
+    fn bounded_window_seam_preserves_unicode_source_byte_offsets() {
+        let text = "Maître Élodie Martin";
+        let splitter = crate::V2Splitter::new().expect("splitter");
+        let words = splitter.split(text);
+        let target = "Élodie Martin";
+        let local_start = text.find(target).expect("source name");
+        let started = Instant::now();
+        let spans = extract_bounded_windows(
+            text,
+            &words,
+            &vec![1; words.len()],
+            1,
+            32,
+            &InferenceLimits::default(),
+            started,
+            |_| {
+                Ok(vec![crate::Span::new(
+                    0,
+                    local_start,
+                    local_start + target.len(),
+                    target.into(),
+                    "person".into(),
+                    0.9,
+                )?])
+            },
+        )
+        .expect("bounded extraction");
+
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            spans[0].offsets(),
+            (local_start, local_start + target.len())
+        );
+        assert_eq!(&text[spans[0].offsets().0..spans[0].offsets().1], target);
+    }
+
+    #[test]
+    fn bounded_window_limit_fails_before_inference_and_later_window_error_returns_no_spans() {
+        let text = "Alice ".repeat(40);
+        let splitter = crate::V2Splitter::new().expect("splitter");
+        let words = splitter.split(&text);
+        let costs = vec![1; words.len()];
+        let mut limits = InferenceLimits {
+            max_chunks: 1,
+            ..Default::default()
+        };
+        let calls = std::cell::Cell::new(0);
+        let limit_result = extract_bounded_windows(
+            &text,
+            &words,
+            &costs,
+            1,
+            10,
+            &limits,
+            Instant::now(),
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(Vec::new())
+            },
+        );
+        assert!(limit_result.is_err());
+        assert_eq!(calls.get(), 0, "planning limit must fail before inference");
+
+        limits.max_chunks = 10;
+        let calls = std::cell::Cell::new(0);
+        let inference_result = extract_bounded_windows(
+            &text,
+            &words,
+            &costs,
+            1,
+            32,
+            &limits,
+            Instant::now(),
+            |_chunk| {
+                let call = calls.get();
+                calls.set(call + 1);
+                if call == 0 {
+                    Ok(vec![crate::Span::new(
+                        0,
+                        0,
+                        5,
+                        "Alice".into(),
+                        "person".into(),
+                        0.9,
+                    )?])
+                } else {
+                    Err(invalid_input("synthetic later-window failure"))
+                }
+            },
+        );
+        assert!(inference_result.is_err());
+        assert!(calls.get() > 1, "a prior window succeeded before the error");
     }
 
     #[test]

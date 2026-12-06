@@ -4,13 +4,13 @@
 //! `let model_entities = Vec::new();`, so only regex spans were ever detected and the
 //! configured model was never consulted.
 
-use crate::pii::PiiError;
 use crate::pii::config::PipelineConfig;
 use crate::pii::context;
 use crate::pii::engine::RegexEngine;
-use crate::pii::merge::{MergedEntity, merge_entities};
-use crate::pii::ner::{NerDetector, to_pii_category};
+use crate::pii::merge::{merge_entities, MergedEntity};
+use crate::pii::ner::{to_pii_category, NerDetector};
 use crate::pii::types::{MergeConfig, MergePriority, ModelEntity, RegexEntity};
+use crate::pii::PiiError;
 use crate::redaction::pseudonym::category_label;
 use crate::redaction::{Pseudonymiser, RedactionAuditEntry, RedactionEngine, RedactionMode};
 use serde::{Deserialize, Serialize};
@@ -508,9 +508,9 @@ mod tests {
     use crate::redaction::RedactionMode;
     use crate::tenancy::TenantId;
     use std::sync::Arc;
-    use xberg::Result as XbergResult;
     use xberg::text::ner::NerBackend;
     use xberg::types::entity::{Entity, EntityCategory};
+    use xberg::Result as XbergResult;
 
     struct StubBackend(Vec<Entity>);
 
@@ -523,6 +523,23 @@ mod tests {
             _categories: &[EntityCategory],
         ) -> XbergResult<Vec<Entity>> {
             Ok(self.0.clone())
+        }
+    }
+
+    struct FailingBackend;
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    impl NerBackend for FailingBackend {
+        async fn detect(
+            &self,
+            _text: &str,
+            _categories: &[EntityCategory],
+        ) -> XbergResult<Vec<Entity>> {
+            Err(xberg::XbergError::Plugin {
+                message: "synthetic inference budget exhausted".into(),
+                plugin_name: "test-ner".into(),
+            })
         }
     }
 
@@ -576,6 +593,78 @@ mod tests {
         assert_eq!(result.entities.len(), 1);
         assert_eq!(result.entities[0].category, PiiCategory::Person);
         assert!(!result.redacted_text.contains("Alice Martin"));
+    }
+
+    #[tokio::test]
+    async fn should_preserve_unicode_byte_offsets_from_the_ner_backend() {
+        let text = "Maître Élodie Martin a signé";
+        let start = text.find("Élodie Martin").unwrap();
+        let entity = person("Élodie Martin", start as u32);
+        let result = pipeline(vec![entity]).process(text).await.unwrap();
+
+        assert_eq!(result.entities[0].start as usize, start);
+        assert_eq!(
+            result.entities[0].end as usize,
+            start + "Élodie Martin".len()
+        );
+        assert!(!result.redacted_text.contains("Élodie Martin"));
+    }
+
+    #[tokio::test]
+    async fn should_return_an_error_instead_of_redacted_success_when_inference_fails() {
+        let detector = NerDetector::new(Arc::new(FailingBackend));
+        let pipeline = PiiPipeline::with_detector(config(), Some(detector)).unwrap();
+
+        let result = pipeline.process("Alice Smith alice@example.test").await;
+
+        assert!(matches!(result, Err(PiiError::Ner { .. })));
+    }
+
+    #[tokio::test]
+    async fn should_use_the_same_pseudonym_for_repeated_window_detections() {
+        let text = "Alice Smith met Alice Smith";
+        let second_start = text.rfind("Alice Smith").unwrap() as u32;
+        let detector = NerDetector::new(Arc::new(StubBackend(vec![
+            person("Alice Smith", 0),
+            person("Alice Smith", second_start),
+        ])));
+        let config = PipelineConfig {
+            redaction: crate::redaction::RedactionConfig {
+                mode: RedactionMode::Pseudonymize,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pipeline = PiiPipeline::with_detector_and_pseudonymiser(
+            config,
+            Some(detector),
+            Some(env_pseudonymiser()),
+        )
+        .unwrap();
+
+        let result = pipeline.process(text).await.unwrap();
+        let tokens: Vec<_> = result
+            .redacted_text
+            .match_indices("[PERSON:")
+            .map(|(start, _)| {
+                let end = result.redacted_text[start..].find(']').unwrap() + start + 1;
+                &result.redacted_text[start..end]
+            })
+            .collect();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0], tokens[1]);
+    }
+
+    #[tokio::test]
+    async fn should_redact_the_union_of_overlapping_same_person_detections() {
+        let result = pipeline(vec![person("Alice", 0), person("Alice Smith", 0)])
+            .process("Alice Smith signed")
+            .await
+            .unwrap();
+
+        assert!(!result.redacted_text.contains("Alice Smith"));
+        assert_eq!(result.entities.len(), 1);
+        assert_eq!(result.entities[0].text, "Alice Smith");
     }
 
     #[tokio::test]
@@ -781,10 +870,10 @@ mod tests {
     }
 
     #[test]
-    fn should_refuse_to_build_when_a_custom_entity_category_label_contains_a_token_delimiter_and_mode_is_pseudonymize()
-     {
+    fn should_refuse_to_build_when_a_custom_entity_category_label_contains_a_token_delimiter_and_mode_is_pseudonymize(
+    ) {
         use crate::pii::types::PiiCategory;
-        use crate::redaction::pseudonym::{ACTIVE_KEY_VAR, EnvKeyResolver, KEY_BYTES};
+        use crate::redaction::pseudonym::{EnvKeyResolver, ACTIVE_KEY_VAR, KEY_BYTES};
 
         let pseudonymiser = {
             let resolver = EnvKeyResolver::with_lookup(|name| match name {
@@ -831,7 +920,7 @@ mod tests {
 
     #[test]
     fn should_accept_a_custom_entity_category_with_a_valid_label_in_pseudonymize_mode() {
-        use crate::redaction::pseudonym::{ACTIVE_KEY_VAR, EnvKeyResolver, KEY_BYTES};
+        use crate::redaction::pseudonym::{EnvKeyResolver, ACTIVE_KEY_VAR, KEY_BYTES};
 
         let pseudonymiser = {
             let resolver = EnvKeyResolver::with_lookup(|name| match name {
@@ -888,7 +977,7 @@ mod tests {
     }
 
     fn env_pseudonymiser() -> Arc<crate::redaction::Pseudonymiser> {
-        use crate::redaction::pseudonym::{ACTIVE_KEY_VAR, EnvKeyResolver, KEY_BYTES};
+        use crate::redaction::pseudonym::{EnvKeyResolver, ACTIVE_KEY_VAR, KEY_BYTES};
         let resolver = EnvKeyResolver::with_lookup(|name| match name {
             ACTIVE_KEY_VAR => Some("k1".to_string()),
             "HACIENDA_PSEUDONYM_KEY_K1" => Some("07".repeat(KEY_BYTES)),

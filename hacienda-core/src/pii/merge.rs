@@ -61,6 +61,18 @@ pub fn merge_entities(
 
     let mut merged: Vec<MergedEntity> = Vec::with_capacity(all.len());
     for entity in all {
+        if let Some(last) = merged.last_mut() {
+            if last.source == EntitySource::Model
+                && entity.source == EntitySource::Model
+                && last.category == entity.category
+                && entity.start < last.end
+            {
+                if let Some(combined) = merge_model_overlap(last, &entity) {
+                    *last = combined;
+                    continue;
+                }
+            }
+        }
         match merged.last() {
             Some(last) if overlap_ratio(last, &entity) > config.overlap_threshold => {
                 if should_replace(last, &entity, config) {
@@ -76,6 +88,46 @@ pub fn merge_entities(
         }
     }
     merged
+}
+
+fn merge_model_overlap(existing: &MergedEntity, candidate: &MergedEntity) -> Option<MergedEntity> {
+    let (start, end) = (
+        existing.start.min(candidate.start),
+        existing.end.max(candidate.end),
+    );
+    let overlap_start = existing.start.max(candidate.start);
+    let overlap_end = existing.end.min(candidate.end);
+    let existing_overlap = existing
+        .text
+        .get((overlap_start - existing.start) as usize..(overlap_end - existing.start) as usize)?;
+    let candidate_overlap = candidate.text.get(
+        (overlap_start - candidate.start) as usize..(overlap_end - candidate.start) as usize,
+    )?;
+    if existing_overlap != candidate_overlap {
+        return None;
+    }
+    let text = if existing.start <= candidate.start {
+        format!(
+            "{}{}",
+            existing.text,
+            &candidate.text[(overlap_end - candidate.start) as usize..]
+        )
+    } else {
+        format!(
+            "{}{}",
+            candidate.text,
+            &existing.text[(overlap_end - existing.start) as usize..]
+        )
+    };
+    let mut merged = if candidate.confidence > existing.confidence {
+        candidate.clone()
+    } else {
+        existing.clone()
+    };
+    merged.start = start;
+    merged.end = end;
+    merged.text = text;
+    Some(merged)
 }
 
 fn overlap_ratio(a: &MergedEntity, b: &MergedEntity) -> f32 {
@@ -196,6 +248,20 @@ mod tests {
         for pair in merged.windows(2) {
             assert!(pair[0].end <= pair[1].start, "spans overlap: {pair:?}");
         }
+    }
+
+    #[test]
+    fn should_union_overlapping_model_spans_for_the_same_entity() {
+        let mut short = model_entity(PiiCategory::Person, 0, 5, 0.99);
+        short.text = "Alice".into();
+        let mut full = model_entity(PiiCategory::Person, 0, 11, 0.7);
+        full.text = "Alice Smith".into();
+
+        let merged = merge_entities(vec![], vec![short, full], &MergeConfig::default());
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].start, merged[0].end), (0, 11));
+        assert_eq!(merged[0].text, "Alice Smith");
     }
 
     #[test]
