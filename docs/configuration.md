@@ -147,6 +147,22 @@ sections above your deployment needs. There is no Docker-level `HEALTHCHECK` (th
 distroless runtime has no shell to run a probe command with) — point your orchestrator's
 own health check at `GET /health`.
 
+The published `docker/Dockerfile` image builds the protected OCR route with Tesseract
+and bundles checksum-pinned `eng` and `fra` language data under
+`/app/resources/tessdata` (`TESSDATA_PREFIX`). The musl variants do not currently
+provide this protected OCR support. To enable OCR, add:
+
+```toml
+[extraction.ocr]
+enabled = true
+backend = "tesseract"
+language = ["eng", "fra"]
+```
+
+The protected document route still requires an active pseudonymization pipeline and a
+loaded NER model. Missing or unsupported OCR languages cause image/PDF requests to fail
+closed. The generic extraction route can return source text and is not a privacy boundary.
+
 ## What this document does not cover (yet)
 
 Real-time metrics (`/metrics`), a `[server]`/`[security]`/`[observability]` config

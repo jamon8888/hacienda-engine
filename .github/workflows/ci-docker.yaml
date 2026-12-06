@@ -10,8 +10,11 @@ on:
       - "config/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "hacienda-cli/**"
       - "hacienda/**"
       - "hacienda-core/**"
+      - "apps/hacienda-secrecy-client/scripts/prepare_tessdata.py"
+      - "docs/configuration.md"
   pull_request:
     branches: [main]
     paths:
@@ -21,8 +24,11 @@ on:
       - "config/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "hacienda-cli/**"
       - "hacienda/**"
       - "hacienda-core/**"
+      - "apps/hacienda-secrecy-client/scripts/prepare_tessdata.py"
+      - "docs/configuration.md"
 
 jobs:
   # `docker/Dockerfile` is the image the README/docker-compose.yml/docs/configuration.md
@@ -38,6 +44,17 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build docker/Dockerfile
         run: docker buildx build -f docker/Dockerfile -t hacienda:ci-check .
+      - name: Verify bundled OCR languages
+        run: |
+          container_id="$(docker create hacienda:ci-check)"
+          tessdata_dir="$(mktemp -d)"
+          trap 'docker rm -f "$container_id" >/dev/null 2>&1 || true; rm -rf "$tessdata_dir"' EXIT
+          docker cp "$container_id:/app/resources/tessdata/." "$tessdata_dir/"
+          printf '%s  %s\n' \
+            '7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2' "$tessdata_dir/eng.traineddata" \
+            'ced037562e8c80c13122dece28dd477d399af80911a28791a66a63ac1e3445ca' "$tessdata_dir/fra.traineddata" \
+            | sha256sum --check
+          test -s "$tessdata_dir/NOTICE.txt"
       - name: Smoke-test the image starts and serves /health
         run: |
           # config/production.toml ships a placeholder static auth token
