@@ -195,6 +195,26 @@ impl EntityDto {
     }
 }
 
+/// Entity projection for protected document routes. Source offsets are intentionally absent.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProtectedEntityDto {
+    #[schema(value_type = String)]
+    pub category: PiiCategory,
+    pub confidence: f32,
+    #[schema(value_type = String)]
+    pub source: EntitySource,
+}
+
+impl From<MergedEntity> for ProtectedEntityDto {
+    fn from(entity: MergedEntity) -> Self {
+        Self {
+            category: entity.category,
+            confidence: entity.confidence,
+            source: entity.source,
+        }
+    }
+}
+
 /// Response from `POST /v1/pii/scan`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ScanTextResponse {
@@ -363,6 +383,25 @@ pub struct ProcessDocumentsResponse {
     pub documents: Vec<DocumentResult>,
     pub processing_time_ms: u64,
     /// Current audit chain tip. `null` when auditing is disabled.
+    pub audit_chain_tip: Option<String>,
+}
+
+/// Protected document response shape, with entity offsets excluded from the schema.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProtectedDocumentResult {
+    pub content: String,
+    pub entities: Vec<ProtectedEntityDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_sequence: Option<i64>,
+    pub structured: StructuredExtractionDto,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProtectedProcessDocumentsResponse {
+    pub documents: Vec<ProtectedDocumentResult>,
+    pub processing_time_ms: u64,
     pub audit_chain_tip: Option<String>,
 }
 
@@ -1470,6 +1509,23 @@ pub struct DocumentEnvelopeResponse {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// Version envelope for a protected document; entity offsets and text are absent.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProtectedDocumentEnvelopeResponse {
+    pub document_id: uuid::Uuid,
+    pub version_sequence: i64,
+    pub content: String,
+    pub entities: Vec<ProtectedEntityDto>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum DocumentEnvelopeProjection {
+    Generic(DocumentEnvelopeResponse),
+    Protected(ProtectedDocumentEnvelopeResponse),
+}
+
 /// Query parameters for `GET /v1/documents/{id}/diff`.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct DocumentDiffQuery {
@@ -1637,6 +1693,25 @@ mod tests {
     }
 
     #[test]
+    fn protected_entity_projection_omits_source_text_and_offsets() {
+        let entity = MergedEntity {
+            category: PiiCategory::Person,
+            text: "PRIVATE_CANARY_PERSON".to_string(),
+            start: 7,
+            end: 27,
+            confidence: 0.99,
+            source: EntitySource::Model,
+            format_preserving: false,
+            redact_template: "[PERSON]".to_string(),
+        };
+        let json = serde_json::to_value(ProtectedEntityDto::from(entity)).unwrap();
+        assert!(json.get("text").is_none());
+        assert!(json.get("start").is_none());
+        assert!(json.get("end").is_none());
+        assert!(!json.to_string().contains("PRIVATE_CANARY_PERSON"));
+    }
+
+    #[test]
     fn protected_structured_dto_omits_nested_document_text() {
         let mut document = xberg::ExtractedDocument::default();
         document.pages = Some(
@@ -1647,6 +1722,8 @@ mod tests {
                     "block_count": 1,
                     "blocks": [{
                         "text": "PRIVATE_CANARY_PERSON",
+                        "start": 7,
+                        "end": 27,
                         "font_size": 12.0,
                         "level": "body"
                     }]
@@ -1662,6 +1739,8 @@ mod tests {
 
         assert!(!json.contains("PRIVATE_CANARY_PERSON"), "{json}");
         assert!(!json.contains("\"hierarchy\""), "{json}");
+        assert!(!json.contains("\"start\""), "{json}");
+        assert!(!json.contains("\"end\""), "{json}");
         assert!(json.contains("\"tables\":[]"), "{json}");
     }
 }

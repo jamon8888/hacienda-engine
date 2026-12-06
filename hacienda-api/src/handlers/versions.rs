@@ -22,8 +22,9 @@ use uuid::Uuid;
 use crate::{
     dto::{
         DiffJobAcceptedResponse, DiffJobResultResponse, DiffLineDto, DocumentDiffQuery,
-        DocumentDiffResponse, DocumentEnvelopeResponse, DocumentVersionListResponse,
-        DocumentVersionSummaryDto, EntityDto,
+        DocumentDiffResponse, DocumentEnvelopeProjection, DocumentEnvelopeResponse,
+        DocumentVersionListResponse, DocumentVersionSummaryDto, EntityDto,
+        ProtectedDocumentEnvelopeResponse, ProtectedEntityDto,
     },
     error::ApiError,
     extract::Query,
@@ -52,6 +53,40 @@ fn entities_from_json(entities_json: &Value) -> Vec<EntityDto> {
         .into_iter()
         .map(EntityDto::without_text)
         .collect()
+}
+
+fn protected_entities_from_json(entities_json: &Value) -> Vec<ProtectedEntityDto> {
+    serde_json::from_value::<Vec<hacienda_core::pii::MergedEntity>>(entities_json.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(ProtectedEntityDto::from)
+        .collect()
+}
+
+fn document_envelope(
+    version: hacienda_core::store::postgres::versions::DocumentVersion,
+) -> DocumentEnvelopeProjection {
+    let document_id = version.document_id;
+    let version_sequence = version.version_sequence;
+    let content = version.content;
+    let created_at = version.created_at;
+    if version.protected {
+        DocumentEnvelopeProjection::Protected(ProtectedDocumentEnvelopeResponse {
+            document_id,
+            version_sequence,
+            entities: protected_entities_from_json(&version.entities_json),
+            content,
+            created_at,
+        })
+    } else {
+        DocumentEnvelopeProjection::Generic(DocumentEnvelopeResponse {
+            document_id,
+            version_sequence,
+            entities: entities_from_json(&version.entities_json),
+            content,
+            created_at,
+        })
+    }
 }
 
 /// `GET /v1/documents/{id}/versions` — newest first.
@@ -101,7 +136,7 @@ pub async fn list_document_versions(
     security(("bearerAuth" = [])),
     params(("id" = Uuid, Path, description = "Client-supplied document id")),
     responses(
-        (status = 200, description = "Latest version, extraction result inline", body = DocumentEnvelopeResponse),
+        (status = 200, description = "Latest version, extraction result inline. Protected versions omit entity source text and offsets.", body = DocumentEnvelopeProjection),
         (status = 400, description = "Document versioning is not enabled on this server"),
         (status = 404, description = "No version exists for this document id")
     )
@@ -110,7 +145,7 @@ pub async fn get_document(
     State(state): State<ApiState>,
     parts: Parts,
     Path(document_id): Path<Uuid>,
-) -> Result<Json<DocumentEnvelopeResponse>, ApiError> {
+) -> Result<Json<DocumentEnvelopeProjection>, ApiError> {
     let store = require_store(&state)?;
 
     let ctx = extract_auth_context(&parts);
@@ -126,13 +161,8 @@ pub async fn get_document(
         .next()
         .ok_or_else(ApiError::not_found)?;
 
-    Ok(Json(DocumentEnvelopeResponse {
-        document_id,
-        version_sequence: latest.version_sequence,
-        entities: entities_from_json(&latest.entities_json),
-        content: latest.content,
-        created_at: latest.created_at,
-    }))
+    let envelope = document_envelope(latest);
+    Ok(Json(envelope))
 }
 
 /// Hand-written line-based diff (LCS over `str::lines()`). No diff crate exists in the
@@ -371,7 +401,7 @@ pub async fn get_diff_job(
 
 #[cfg(test)]
 mod tests {
-    use super::entities_from_json;
+    use super::{document_envelope, entities_from_json};
 
     #[test]
     fn legacy_version_entities_do_not_reveal_span_text() {
@@ -389,5 +419,43 @@ mod tests {
         let json = serde_json::to_string(&entities_from_json(&stored)).unwrap();
 
         assert!(!json.contains("PRIVATE_CANARY_PERSON"), "{json}");
+    }
+
+    #[test]
+    fn protected_version_read_omits_text_and_offsets_but_generic_read_keeps_offsets() {
+        let stored = serde_json::json!([{
+            "category": "person", "text": "PRIVATE_CANARY_PERSON", "start": 7, "end": 27,
+            "confidence": 0.99, "source": "model", "format_preserving": false,
+            "redact_template": "[PERSON]"
+        }]);
+        let make_version = |protected| hacienda_core::store::postgres::versions::DocumentVersion {
+            id: uuid::Uuid::nil(),
+            document_id: uuid::Uuid::nil(),
+            version_sequence: 1,
+            content_hash: "synthetic".into(),
+            content: "[PERSON]".into(),
+            entities_json: stored.clone(),
+            protected,
+            created_at: chrono::Utc::now(),
+        };
+
+        let protected = serde_json::to_value(document_envelope(make_version(true))).unwrap();
+        let protected_json = protected.to_string();
+        assert!(
+            !protected_json.contains("PRIVATE_CANARY_PERSON"),
+            "{protected_json}"
+        );
+        assert!(
+            protected["entities"][0].get("start").is_none(),
+            "{protected_json}"
+        );
+        assert!(
+            protected["entities"][0].get("end").is_none(),
+            "{protected_json}"
+        );
+
+        let generic = serde_json::to_value(document_envelope(make_version(false))).unwrap();
+        assert_eq!(generic["entities"][0]["start"], 7);
+        assert_eq!(generic["entities"][0]["end"], 27);
     }
 }
