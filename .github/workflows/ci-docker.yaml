@@ -2,7 +2,7 @@ name: CI - Docker
 
 on:
   push:
-    branches: [main, codex/ps1-protected-documents-main]
+    branches: [main]
     paths:
       - "docker/**"
       - "docker-compose.yml"
