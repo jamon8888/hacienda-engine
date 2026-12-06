@@ -188,6 +188,33 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
+      # The OCR corpus must also read from the resources the bundle ships,
+      # not only from the staged source directory.
+      - name: Locate bundled OCR resources (macOS)
+        if: matrix.name == 'macos-arm64'
+        run: |
+          TESSDATA="$PWD/apps/hacienda-secrecy-client/src-tauri/target/release/bundle/macos/Hacienda Secrecy Client.app/Contents/Resources/resources/tessdata"
+          test -f "$TESSDATA/eng.traineddata" || { echo "the app bundle has no eng.traineddata"; exit 1; }
+          test -f "$TESSDATA/fra.traineddata" || { echo "the app bundle has no fra.traineddata"; exit 1; }
+          echo "HACIENDA_OCR_TESSDATA_DIR=$TESSDATA" >> "$GITHUB_ENV"
+
+      - name: Install the bundle and locate its OCR resources (Windows)
+        if: matrix.name == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem "apps/hacienda-secrecy-client/src-tauri/target/release/bundle/msi/*.msi" | Select-Object -First 1
+          if (-not $msi) { throw "No MSI bundle was produced" }
+          $process = Start-Process msiexec.exe -ArgumentList @("/i", "`"$($msi.FullName)`"", "/qn", "/norestart") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "MSI install failed with exit code $($process.ExitCode)" }
+          $tessdata = "C:\Program Files\Hacienda Secrecy Client\resources\tessdata"
+          if (-not (Test-Path (Join-Path $tessdata "eng.traineddata"))) { throw "the installed app has no resources\tessdata\eng.traineddata" }
+          if (-not (Test-Path (Join-Path $tessdata "fra.traineddata"))) { throw "the installed app has no resources\tessdata\fra.traineddata" }
+          "HACIENDA_OCR_TESSDATA_DIR=$tessdata" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Test the OCR corpus from the shipped resources
+        if: matrix.name == 'macos-arm64' || matrix.name == 'windows-x86_64'
+        run: cargo test --locked --manifest-path apps/hacienda-secrecy-client/src-tauri/Cargo.toml --bin hacienda-secrecy-client bundled_tessdata_ocr_corpus_reads_without_runtime_download
+
       # macOS Universal: `universal-apple-darwin` is not a valid Rust target;
       # build each slice and merge the final binaries with `lipo`.
       - name: Build Tauri bundle (arm64 slice)
