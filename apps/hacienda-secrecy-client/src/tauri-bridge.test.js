@@ -399,13 +399,16 @@ test("token workspace publication is a partial manual handoff", async () => {
   );
 });
 
-test("local hybrid search sends the query only to the local Tauri command and validates token-only results", async () => {
+test("local dossier search sends an exact-mode query with stable refs and validates token-only results", async () => {
   const calls = [];
   const bridge = createRendererBridge(async (...args) => {
     calls.push(args);
     return {
       results: [
         {
+          document_ref: "doc_local_1",
+          version_ref: "ver_local_1",
+          chunk_ref: "doc_local_1:ver_local_1:2",
           title_token_only: "Dossier [PERSON:k1:ABC]",
           content_token_only: "Facture [EMAIL:k1:DEF]",
           ordinal: 2,
@@ -416,23 +419,30 @@ test("local hybrid search sends the query only to the local Tauri command and va
   });
   const results = await bridge.searchLocalDocuments(
     "adresse de [PERSON:k1:ABC]",
+    "dossier_local_1",
+    "exact",
   );
   assert.deepEqual(calls, [
     [
       "search-local-documents",
-      { request: { query: "adresse de [PERSON:k1:ABC]" } },
+      { request: { query: "adresse de [PERSON:k1:ABC]", dossier_ref: "dossier_local_1", mode: "exact" } },
     ],
   ]);
+  assert.equal(results[0].document_ref, "doc_local_1");
+  assert.equal(results[0].version_ref, "ver_local_1");
+  assert.equal(results[0].chunk_ref, "doc_local_1:ver_local_1:2");
   assert.equal(results[0].ordinal, 2);
   assert.equal(results[0].score, 0.81);
-  await assert.rejects(bridge.searchLocalDocuments(" "), /empty or too long/);
+  await assert.rejects(bridge.searchLocalDocuments(" ", "dossier_local_1"), /empty or too long/);
+  await assert.rejects(bridge.searchLocalDocuments("query", "", "semantic"), /empty or too long/);
+  await assert.rejects(bridge.searchLocalDocuments("query", "dossier_local_1", "hybrid"), /empty or too long/);
   await assert.rejects(
-    bridge.searchLocalDocuments("x".repeat(16_001)),
+    bridge.searchLocalDocuments("x".repeat(16_001), "dossier_local_1"),
     /empty or too long/,
   );
 });
 
-test("local hybrid search rejects malformed or oversized responses", async () => {
+test("local dossier search rejects malformed or oversized responses", async () => {
   for (const response of [
     {
       results: [
@@ -475,7 +485,7 @@ test("local hybrid search rejects malformed or oversized responses", async () =>
   ]) {
     const bridge = createRendererBridge(async () => response);
     await assert.rejects(
-      bridge.searchLocalDocuments("query"),
+      bridge.searchLocalDocuments("query", "dossier_local_1"),
       /Invalid local search response/,
     );
   }

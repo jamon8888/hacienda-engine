@@ -18,8 +18,9 @@
 /** @typedef {{ source_ref: string, mailbox_ref: string, query_text: string, top_k?: number, dossier_id?: string }} TeamSearchRequest */
 /** @typedef {{ document_ref: string, email_ref: string, token_ref: string, attachment_ref?: string, purpose?: string }} TeamViewerCapabilityRequest */
 /** @typedef {{ capability_ref: string }} TeamViewerActionRequest */
-/** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | { dossier_ref: string, entry_ref: string } | { document_ref: string, version_ref: string } | { workspace_id: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
-/** @typedef {{ title_token_only: string, content_token_only: string, ordinal: number, score: number }} LocalSearchResult */
+/** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | LocalSearchRequest | { dossier_ref: string, entry_ref: string } | { document_ref: string, version_ref: string } | { workspace_id: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
+/** @typedef {{ query: string, dossier_ref: string, mode: "exact" | "semantic" }} LocalSearchRequest */
+/** @typedef {{ document_ref: string, version_ref: string, chunk_ref: string, title_token_only: string, content_token_only: string, ordinal: number, score: number }} LocalSearchResult */
 /** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "restore-local-dossier" | "ingest-dossier-entry" | "publish-tokenized-workspace" | "get-tokenized-workspace" | "revoke-tokenized-workspace" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
 /** @typedef {{ workspace_id: string, path: string, document_count: number, excluded_count: number, partial: true, document_ref: string, version_ref: string }} TokenWorkspacePublication */
 /** @typedef {{ sequence: number, text: string, references: OpaqueTokenReference[] }} TokenizedChunk */
@@ -468,6 +469,9 @@ function readLocalSearchResults(response) {
   return response.results.map((result) => {
     if (
       !isRecord(result) ||
+      !isOpaqueReference(result.document_ref) ||
+      !isOpaqueReference(result.version_ref) ||
+      !isOpaqueReference(result.chunk_ref) ||
       typeof result.title_token_only !== "string" ||
       result.title_token_only.trim().length === 0 ||
       typeof result.content_token_only !== "string" ||
@@ -785,7 +789,7 @@ export function tokenizedTextToDocument(tokenizedText) {
  *   getTokenizedWorkspace: () => Promise<TokenWorkspacePublication | null>,
  *   revokeTokenizedWorkspace: (workspaceId: string) => Promise<void>,
  *   installLocalRagModel: () => Promise<{ ready: true, model: "xberg:preset:multilingual" }>,
- *   searchLocalDocuments: (query: string) => Promise<LocalSearchResult[]>,
+ *   searchLocalDocuments: (query: string, dossierRef: string, mode?: "exact" | "semantic") => Promise<LocalSearchResult[]>,
  *   loadDocument: (request: { documentRef: string, versionRef: string }) => Promise<DocumentProjection>,
  *   listLocalDocuments: () => Promise<Array<{ document_ref: string, version_ref: string, title_token_only: string }>>,
  *   saveDocument: (request: { documentRef: string, versionRef: string, editor: Record<string, unknown>, approve?: boolean }) => Promise<{ document_id: string, version_id: string, parent_version_id: string, idempotent: boolean, workspace_revoked: boolean, workspace_revocation_error: string | null }>,
@@ -1015,16 +1019,20 @@ export function createRendererBridge(invoke) {
         response
       );
     },
-    async searchLocalDocuments(query) {
+    async searchLocalDocuments(query, dossierRef, mode = "semantic") {
       if (
         typeof query !== "string" ||
         query.trim().length === 0 ||
-        [...query].length > 16_000
+        [...query].length > 16_000 ||
+        !isOpaqueReference(dossierRef) ||
+        !["exact", "semantic"].includes(mode)
       ) {
         throw new Error("Search query is empty or too long");
       }
       return readLocalSearchResults(
-        await invoke("search-local-documents", { request: { query } }),
+        await invoke("search-local-documents", {
+          request: { query, dossier_ref: dossierRef, mode },
+        }),
       );
     },
     async loadDocument({ documentRef, versionRef }) {
