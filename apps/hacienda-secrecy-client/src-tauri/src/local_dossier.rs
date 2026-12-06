@@ -243,7 +243,6 @@ impl IndexedDossier {
         root: PathBuf,
         root_capability: Dir,
         paths: HashMap<String, PathBuf>,
-        reference: String,
         complete: bool,
         inventory: LocalDossierInventory,
         fingerprints: HashMap<String, FileFingerprint>,
@@ -253,7 +252,7 @@ impl IndexedDossier {
             root,
             root_capability,
             paths,
-            reference,
+            reference: inventory.dossier_ref.clone(),
             complete,
             inventory,
             fingerprints,
@@ -512,7 +511,6 @@ fn scan_canonical(
         root,
         root_capability,
         paths,
-        inventory.dossier_ref.clone(),
         complete,
         inventory.clone(),
         fingerprints,
@@ -796,6 +794,7 @@ mod tests {
         );
 
         drop(state);
+        drop(indexed);
         fs::remove_dir_all(root).expect("remove synthetic dossier");
     }
 
