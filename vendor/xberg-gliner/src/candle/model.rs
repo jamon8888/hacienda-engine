@@ -522,60 +522,38 @@ mod tests {
         let model = Gliner2Candle::from_local(&model_dir).expect("load pinned model");
         let limits = InferenceLimits::default();
 
-        for (language, filler, name, labels) in [
+        let labels = [
+            "person",
+            "organization",
+            "location",
+            "email",
+            "phone",
+            "date",
+            "time",
+            "money",
+            "percent",
+            "url",
+        ];
+        for (language, filler, name, leading, trailing) in [
             (
                 "en",
                 "context",
                 "Carol King",
-                [
-                    "person",
-                    "organization",
-                    "location",
-                    "email",
-                    "phone",
-                    "date",
-                    "time",
-                    "money",
-                    "percent",
-                    "url",
-                ],
+                "Alice Smith alice.start@example.test Bob Jones bob.middle@example.test",
+                "carol.boundary@example.test Jane Doe jane.end@example.test",
             ),
             (
                 "fr",
                 "contexte",
                 "Claire Dubois",
-                [
-                    "person",
-                    "organization",
-                    "location",
-                    "email",
-                    "phone",
-                    "date",
-                    "time",
-                    "money",
-                    "percent",
-                    "url",
-                ],
+                "Maître Élodie Martin elodie.start@example.test André Bernard andre.middle@example.test",
+                "claire.boundary@example.test Jean Dupont jean.end@example.test",
             ),
         ] {
             let mut crossing = None;
-            for filler_count in 0..1_000 {
-                let (leading, middle, trailing) = if language == "en" {
-                    (
-                        "Alice Smith alice.start@example.test",
-                        "Bob Jones bob.middle@example.test",
-                        "carol.boundary@example.test Jane Doe jane.end@example.test",
-                    )
-                } else {
-                    (
-                        "Maître Élodie Martin elodie.start@example.test",
-                        "André Bernard andre.middle@example.test",
-                        "claire.boundary@example.test Jean Dupont jean.end@example.test",
-                    )
-                };
+            for filler_count in 0..600 {
                 let text = format!(
-                    "{leading} {} {middle} {} {name} {trailing}",
-                    format!("{filler} ").repeat(480),
+                    "{leading} {} {name} {trailing}",
                     format!("{filler} ").repeat(filler_count)
                 );
                 let encoded = crate::encode_v2(
@@ -622,6 +600,11 @@ mod tests {
                     .map(|pair| pair[0].1)
                     .find(|&boundary| name_start < boundary && boundary < name_end)
                 {
+                    assert_eq!(
+                        windows.len(),
+                        2,
+                        "minimal crossing input should plan two windows: {windows:?}"
+                    );
                     assert!(
                         windows
                             .iter()

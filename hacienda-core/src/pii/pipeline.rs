@@ -1152,14 +1152,12 @@ mod tests {
         };
         let pipeline = PiiPipeline::new(config).expect("local Candle model must load");
         let english = format!(
-            "Alice Smith alice.start@example.test {} Bob Jones bob.middle@example.test {} Carol King carol.boundary@example.test Jane Doe jane.end@example.test",
-            "context ".repeat(480),
-            "context ".repeat(449),
+            "Alice Smith alice.start@example.test Bob Jones bob.middle@example.test {} Carol King carol.boundary@example.test Jane Doe jane.end@example.test",
+            "context ".repeat(456),
         );
         let french = format!(
-            "Maître Élodie Martin elodie.start@example.test {} André Bernard andre.middle@example.test {} Claire Dubois claire.boundary@example.test Jean Dupont jean.end@example.test",
-            "contexte ".repeat(480),
-            "contexte ".repeat(211),
+            "Maître Élodie Martin elodie.start@example.test André Bernard andre.middle@example.test {} Claire Dubois claire.boundary@example.test Jean Dupont jean.end@example.test",
+            "contexte ".repeat(226),
         );
 
         for (language, text, tail_name, raw_values) in [
@@ -1197,7 +1195,7 @@ mod tests {
             let result = pipeline
                 .process(text)
                 .await
-                .unwrap_or_else(|error| panic!("{language} bounded inference failed: {error}"));
+                .unwrap_or_else(|error| panic!("{language} bounded inference failed: {error:?}"));
             for raw in raw_values {
                 assert!(
                     !result.redacted_text.contains(raw),

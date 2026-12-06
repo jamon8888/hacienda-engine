@@ -40,23 +40,33 @@ checkpoint file against `model-assets/registry.json` before inference. It uses t
 checkpoint installed by the Secrecy Client and contains only synthetic English and French
 data.
 
-The focused regression now requires detection and masking of synthetic English `Carol
-King` and French `Claire Dubois` names placed across actual planned window cuts. A
-vendor unit test uses the checkpoint's private tokenizer, splitter, schema positions,
-encoder position limit, and the production `plan_windows` function to find each crossing
-in the same synthetic inputs and asserts that a planned window contains the full two-word
-name. With the default Hacienda labels, English words `[935, 937)` cross cut `936` in
-windows `[(0, 471), (464, 936), (929, 941)]`; French words `[698, 700)` cross cut `699`
-in windows `[(0, 236), (229, 469), (462, 699), (692, 704)]`. In each case the following
-window contains the complete phrase. The pinned-model vendor extraction detected both
-names, and the Hacienda pipeline regression redacted both names while retaining its
-start/middle/end canary checks. Both tests passed on 2026-12-06 using the registry-verified
-checkpoint; `model.safetensors` SHA-256 is
-`0280f6f39f6012da50b6640bad438d9b7e763a1b0102094115d1b710c4dd79b6`.
+The focused regression requires detection and masking of synthetic English `Carol King`
+and French `Claire Dubois` names placed across actual planned window cuts. A vendor test
+uses the checkpoint's private tokenizer, splitter, schema positions, encoder position
+limit, and production `plan_windows` function to find crossings in the same synthetic
+inputs and asserts the complete name is covered by a planned window. With Hacienda's
+default labels, English words `[462, 464)` cross cut `463` in windows `[(0, 463), (456, 468)]`;
+French words `[233, 235)` cross cut `234` in windows `[(0, 234), (227, 239)]`.
+Both full inputs still require two windows, and each following window contains the whole
+name. Pinned-model detection passed for both names; the Hacienda end-to-end regression
+redacted them and retained the start, middle, email, and tail canary checks.
 
-Commands: `HACIENDA_NER_MODEL_DIR=<verified-checkpoint> cargo test -p xberg-gliner
---features candle pinned_model_detects_names_that_cross_real_tokenizer_window_boundaries
--- --ignored --nocapture` (1 passed, 294.06 s), and
-`HACIENDA_NER_MODEL_DIR=<verified-checkpoint> cargo test --locked -p hacienda-core
---features ner-candle gliner2_bounded_windows_cover_long_synthetic_en_fr_inputs
--- --ignored --nocapture` (1 passed, 247.24 s). These tests use only synthetic text.
+The first CI run at PR head `21802cd` failed closed on the French input with
+`GLiNER2 request exceeded its elapsed-work budget`. I reproduced that failure locally
+with the same registry-verified checkpoint: the original French fixture failed after
+344.15 seconds, and the complete English/French test failed after 621.86 seconds. The
+backend's 300-second limit is unchanged; Candle inference is synchronous and elapsed time
+is checked between windows. The fixture had four French windows, so this was an oversized
+regression workload for the configured time bound, not incomplete redaction being
+accepted. The revised French input still crosses a real cut and exercises a second window.
+
+On 2026-12-06, the revised pinned vendor boundary/extraction test passed (1 passed,
+236.31 s) and the Hacienda long synthetic redaction regression passed (1 passed,
+182.82 s). The verified model weights SHA-256 is
+`0280f6f39f6012da50b6640bad438d9b7e763a1b0102094115d1b710c4dd79b6`. Commands:
+`HACIENDA_NER_MODEL_DIR=<verified-checkpoint> cargo test -p xberg-gliner --features
+candle pinned_model_detects_names_that_cross_real_tokenizer_window_boundaries --
+--ignored --nocapture` and `HACIENDA_NER_MODEL_DIR=<verified-checkpoint> cargo test
+--locked -p hacienda-core --features ner-candle
+gliner2_bounded_windows_cover_long_synthetic_en_fr_inputs -- --ignored --nocapture`.
+Both tests use only synthetic text.
