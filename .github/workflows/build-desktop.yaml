@@ -170,9 +170,8 @@ jobs:
         shell: pwsh
         run: "Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_TARGET_DIR=D:\\t'"
 
-      # Keep Tesseract's CMake architecture aligned with Cargo's ARM64 target; otherwise
-      # simddetect.cpp references NEON objects that CMake omitted. Move this into Xberg's
-      # xberg-tesseract build script upstream, then remove this workflow workaround.
+      # MSVC ARM64 cannot compile Tesseract 5.5.5's NEON sources; preserve OCR through the
+      # generic backend. Move this into Xberg's xberg-tesseract build script upstream.
       - name: Configure CMake platform (Windows ARM64)
         if: matrix.name == 'windows-arm64'
         shell: pwsh
