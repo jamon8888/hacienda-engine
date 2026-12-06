@@ -43,10 +43,12 @@ impl RegexEngine {
         Ok(Self { patterns, compiled })
     }
 
-    /// Find every non-overlapping PII span in `text`, ordered by start offset.
+    /// Union PII overlaps; the first match sets category and redaction token.
     ///
-    /// When two patterns match overlapping spans the earlier-starting match wins;
-    /// ties are broken by the pattern order in [`builtin_patterns`].
+    /// The first detection in start/longest-span/pattern order supplies the category,
+    /// confidence, and redaction behavior for an overlap chain; its end extends to cover
+    /// every overlapping detection. Ties at the same start prefer the longer span, then
+    /// pattern order in [`builtin_patterns`].
     ///
     /// A pattern with a [`PatternMeta::validator`] has its matched text checked before
     /// being kept: `Some(false)` drops the match entirely (e.g. a 16-digit run that fails
@@ -109,14 +111,15 @@ impl RegexEngine {
             }
         }
 
-        entities.sort_by(|a, b| a.start.cmp(&b.start).then(a.end.cmp(&b.end)));
+        entities.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
 
         let mut deduped: Vec<RegexEntity> = Vec::with_capacity(entities.len());
         for entity in entities {
-            if deduped.last().is_some_and(|last| entity.start < last.end) {
-                continue;
+            if let Some(last) = deduped.last_mut().filter(|last| entity.start < last.end) {
+                last.end = last.end.max(entity.end);
+            } else {
+                deduped.push(entity);
             }
-            deduped.push(entity);
         }
 
         deduped
@@ -142,6 +145,22 @@ mod tests {
         assert_eq!(
             categories("write to alice@example.com now"),
             vec![PiiCategory::Email]
+        );
+    }
+
+    #[test]
+    fn should_match_a_complete_french_phone_number() {
+        let text = "Phone: +33 6 12 34 56 78";
+        let entity = RegexEngine::new()
+            .unwrap()
+            .find_all(text)
+            .into_iter()
+            .find(|entity| entity.category == PiiCategory::PhoneNumber)
+            .unwrap();
+
+        assert_eq!(
+            &text[entity.start as usize..entity.end as usize],
+            "+33 6 12 34 56 78"
         );
     }
 
@@ -504,6 +523,39 @@ mod tests {
         for pair in entities.windows(2) {
             assert!(pair[0].end <= pair[1].start, "spans overlap: {pair:?}");
         }
+    }
+
+    #[test]
+    fn should_extend_staggered_overlaps_to_cover_both_detections() {
+        let engine = RegexEngine::with_patterns(vec![
+            PatternMeta::new(PiiCategory::Email, r"0123\d{4}", false, "[FIRST]"),
+            PatternMeta::new(PiiCategory::PhoneNumber, r"\d{4}6789", false, "[SECOND]"),
+        ])
+        .unwrap();
+
+        let entities = engine.find_all("0123456789");
+
+        assert_eq!(entities.len(), 1);
+        assert_eq!((entities[0].start, entities[0].end), (0, 10));
+        assert_eq!(entities[0].category, PiiCategory::Email);
+        assert_eq!(entities[0].redact_template, "[FIRST]");
+    }
+
+    #[test]
+    fn should_extend_chained_overlaps_through_the_full_union() {
+        let engine = RegexEngine::with_patterns(vec![
+            PatternMeta::new(PiiCategory::Email, r"01234", false, "[FIRST]"),
+            PatternMeta::new(PiiCategory::PhoneNumber, r"45678", false, "[SECOND]"),
+            PatternMeta::new(PiiCategory::Ssn, r"89\d{2}", false, "[THIRD]"),
+        ])
+        .unwrap();
+
+        let entities = engine.find_all("012345678901");
+
+        assert_eq!(entities.len(), 1);
+        assert_eq!((entities[0].start, entities[0].end), (0, 12));
+        assert_eq!(entities[0].category, PiiCategory::Email);
+        assert_eq!(entities[0].redact_template, "[FIRST]");
     }
 
     #[test]
