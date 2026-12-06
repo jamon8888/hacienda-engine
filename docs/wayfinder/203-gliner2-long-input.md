@@ -39,3 +39,13 @@ The long regression sets the registered Fastino model ID, so `PiiPipeline` verif
 checkpoint file against `model-assets/registry.json` before inference. It uses the same
 checkpoint installed by the Secrecy Client and contains only synthetic English and French
 data.
+
+The focused regression was extended to require detection and masking of the synthetic
+English `Carol King` and French `Claire Dubois` names placed immediately after 480
+tokenizer-split filler words, in addition to the existing boundary email canaries. It
+passed on 2026-12-06 with the registry-verified checkpoint; `model.safetensors` SHA-256:
+`0280f6f39f6012da50b6640bad438d9b7e763a1b0102094115d1b710c4dd79b6`. This proves the
+end-to-end detection and redaction at the tested near-boundary positions. The current
+test does not expose or assert the runtime tokenizer-derived window indices, so exact
+placement across the window cut still needs explicit instrumentation before claiming
+that acceptance criterion is verified.

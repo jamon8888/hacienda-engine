@@ -1211,6 +1211,19 @@ mod tests {
                     .any(|entity| entity.text == tail_name),
                 "{language} trailing name was not evaluated"
             );
+            let boundary_name = if language == "en" {
+                "Carol King"
+            } else {
+                "Claire Dubois"
+            };
+            assert!(
+                result.entities.iter().any(|entity| entity.text == boundary_name),
+                "{language} name near the overlapping-window boundary was not detected"
+            );
+            assert!(
+                !result.redacted_text.contains(boundary_name),
+                "{language} name near the overlapping-window boundary was not redacted"
+            );
             assert!(
                 result
                     .entities
