@@ -16,7 +16,7 @@ on:
       - "apps/hacienda-secrecy-client/scripts/prepare_tessdata.py"
       - "docs/configuration.md"
   pull_request:
-    branches: [main]
+    branches: [main, fix/calamine-advisory]
     paths:
       - "docker/**"
       - "docker-compose.yml"
