@@ -30,13 +30,17 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM rust:1.99.1-slim-bookworm AS builder
 WORKDIR /app
 RUN cargo install cargo-chef --locked
-RUN apt-get update && apt-get install -y --no-install-recommends git protobuf-compiler libprotobuf-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates cmake g++ git libprotobuf-dev make pkg-config protobuf-compiler python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --recipe-path recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json --features hacienda-cli/tesseract-ocr
 
 COPY . .
-RUN cargo build --release --workspace --bin hacienda
+RUN python3 apps/hacienda-secrecy-client/scripts/prepare_tessdata.py \
+    && test -s apps/hacienda-secrecy-client/src-tauri/resources/tessdata/eng.traineddata \
+    && test -s apps/hacienda-secrecy-client/src-tauri/resources/tessdata/fra.traineddata \
+    && cargo build --release --workspace --bin hacienda --features hacienda-cli/tesseract-ocr
 
 # 3. RUNTIME - Minimal, non-root, distroless
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
@@ -44,6 +48,8 @@ WORKDIR /app
 
 COPY --from=builder /app/target/release/hacienda /app/hacienda
 COPY config/production.toml /app/config/production.toml
+COPY --from=builder /app/apps/hacienda-secrecy-client/src-tauri/resources/tessdata /app/resources/tessdata
+ENV TESSDATA_PREFIX=/app/resources/tessdata
 
 USER nonroot:nonroot
 

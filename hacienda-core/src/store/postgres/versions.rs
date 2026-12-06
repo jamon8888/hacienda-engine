@@ -265,6 +265,52 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn migration_0012_cleans_legacy_result_fixtures_without_classifying_content() {
+        test_support::block_on_shared(async {
+            let pool = test_support::shared().await.pool();
+            let mut tx = pool.begin().await.expect("begin disposable fixture");
+            sqlx::raw_sql(
+                "CREATE TEMP TABLE document_versions (content TEXT NOT NULL, entities_json JSONB NOT NULL); \
+                 CREATE TEMP TABLE jobs (status TEXT, result_json TEXT, error TEXT, updated_at TIMESTAMPTZ); \
+                 INSERT INTO document_versions VALUES ('UNCLASSIFIED_LEGACY_CANARY', '[{\"text\":\"PRIVATE_CANARY\",\"category\":\"person\"}]'); \
+                 INSERT INTO jobs VALUES ('succeeded', '{\"extraction\":{},\"pii\":[]}', NULL, now());",
+            )
+            .execute(&mut *tx)
+            .await
+            .expect("create synthetic legacy rows");
+
+            sqlx::raw_sql(include_str!(
+                "../../../migrations/0012_redact_legacy_document_results.sql"
+            ))
+            .execute(&mut *tx)
+            .await
+            .expect("apply migration 0012 to synthetic legacy rows");
+
+            let content: String = sqlx::query_scalar("SELECT content FROM document_versions")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("read fixture content");
+            let entities: Value = sqlx::query_scalar("SELECT entities_json FROM document_versions")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("read fixture entities");
+            let job: (String, Option<String>, String) =
+                sqlx::query_as("SELECT status, result_json, error FROM jobs")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .expect("read fixture job");
+
+            assert_eq!(content, "UNCLASSIFIED_LEGACY_CANARY");
+            assert_eq!(entities[0]["text"], "");
+            assert_eq!(job.0, "failed");
+            assert!(job.1.is_none());
+            assert!(!job.2.contains("PRIVATE_CANARY"));
+            tx.rollback().await.expect("discard synthetic fixture");
+        });
+    }
+
+    #[test]
+    #[ignore]
     fn should_create_and_list_versions_round_trip() {
         test_support::block_on_shared(async {
             let store = test_store().await;

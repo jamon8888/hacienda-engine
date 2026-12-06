@@ -6,6 +6,9 @@ description = "HTTP API layer over HaciendaFacade — axum router for hacienda-e
 license.workspace = true
 
 [features]
+# Include the native Tesseract backend for protected image/PDF processing. Without
+# this feature those formats are refused even if an OCR config block is present.
+tesseract-ocr = ["hacienda-core/tesseract-ocr"]
 # Off by default: turns `POST .../migrate-embeddings` from "validates the
 # request, then fails every job with a clear error" into "actually
 # re-embeds", by pulling in hacienda-rag's `embeddings` feature, which pulls

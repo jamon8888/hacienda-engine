@@ -20,6 +20,9 @@ rag-embeddings = [
     "hacienda-core/rag-embeddings",
     "hacienda-rag/embeddings",
 ]
+# Enable the protected image/PDF route's Tesseract preflight and OCR backend in
+# explicitly provisioned server packages.
+tesseract-ocr = ["hacienda-api/tesseract-ocr"]
 
 [dependencies]
 anyhow = { workspace = true }
