@@ -31,7 +31,7 @@ FROM rust:1.99.1-slim-bookworm AS builder
 WORKDIR /app
 RUN cargo install cargo-chef --locked
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates cmake git libprotobuf-dev pkg-config protobuf-compiler python3 \
+    ca-certificates cmake git libprotobuf-dev make pkg-config protobuf-compiler python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json --features hacienda-cli/tesseract-ocr
