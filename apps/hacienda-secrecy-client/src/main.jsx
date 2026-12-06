@@ -202,6 +202,7 @@ function ManualPseudonymizationPanel({
 }
 
 function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
+  const dossierSelectionVersion = useRef(0);
   const [projection, setProjection] = useState(null);
   const [savedDocuments, setSavedDocuments] = useState([]);
   const [inventory, setInventory] = useState(null);
@@ -241,13 +242,20 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   useEffect(() => {
     let cancelled = false;
-    bridge
-      .listLocalDocuments()
-      .then((documents) => {
-        if (!cancelled) setSavedDocuments(documents);
+    const selectionVersion = dossierSelectionVersion.current;
+    bridge.listLocalDocuments()
+      .then((documents) => { if (!cancelled) setSavedDocuments(documents); })
+      .catch(() => { if (!cancelled) setSavedDocuments([]); });
+    bridge.restoreLocalDossier()
+      .then((restored) => {
+        if (cancelled || !restored || dossierSelectionVersion.current !== selectionVersion) return;
+        setInventory(restored);
+        setStatus(restored.complete
+          ? "Dernier dossier restauré depuis le coffre chiffré. Vérifiez l’inventaire avant de reprendre."
+          : "Dernier dossier restauré, mais son inventaire est incomplet; le traitement reste bloqué.");
       })
       .catch(() => {
-        if (!cancelled) setSavedDocuments([]);
+        if (!cancelled && dossierSelectionVersion.current === selectionVersion) setStatus("Le dernier dossier ne peut pas être rouvert. Sélectionnez à nouveau sa source.");
       });
     bridge
       .getTokenizedWorkspace()
@@ -270,9 +278,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       .finally(() => {
         if (!cancelled) setWorkspaceRestoreBusy(false);
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => { cancelled = true; };
   }, [bridge]);
 
   async function refreshSavedDocuments() {
@@ -339,6 +345,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
 
   async function pickDossier() {
     if (busy) return;
+    dossierSelectionVersion.current += 1;
     setBusy(true);
     setStatus("");
     try {
@@ -360,6 +367,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           "La sélection n’est pas un dossier.",
         "Dossier inventory is unavailable":
           "L’inventaire local est indisponible.",
+        "Selected dossier inventory is incomplete; the saved dossier was preserved":
+          "Inventaire incomplet : le dossier précédemment enregistré a été conservé.",
         "Invalid local dossier inventory": "L’inventaire reçu est invalide.",
         "Invalid local dossier entry":
           "Une entrée de l’inventaire est invalide.",
@@ -374,13 +383,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
   }
 
   async function ingestDossierEntry(entry) {
-    if (
-      busy ||
-      !inventory?.complete ||
-      entry.status !== "discovered" ||
-      entry.kind !== "file"
-    )
-      return;
+    const retryable = entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason);
+    if (busy || !inventory?.complete || (entry.status !== "discovered" && !retryable) || entry.kind !== "file") return;
     if (!confirmProjectionReplacement()) return;
     setBusy(true);
     setStatus("Traitement Hacienda du fichier…");
@@ -419,7 +423,9 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
           },
       );
       setStatus(
-        next.review_required
+        next.dossier_state_saved === false
+          ? `Document ingéré, mais l’avancement du dossier n’a pas pu être enregistré : ${entry.relative_path}.`
+          : next.review_required
           ? `Revue requise pour ${entry.relative_path}.`
           : `Projection tokenisée chargée : ${entry.relative_path}${next.rag_ready ? "" : " (recherche RAG indisponible)"}.`,
       );
@@ -448,9 +454,10 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       setStatus("Inventaire incomplet : traitement interdit.");
       return;
     }
-    const entries = inventory.entries.filter(
-      (entry) => entry.kind === "file" && entry.status === "discovered",
-    );
+    const entries = inventory.entries.filter((entry) => entry.kind === "file" && (
+      entry.status === "discovered" ||
+      (entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason))
+    ));
     if (!entries.length) {
       setStatus("Aucun fichier pris en charge à traiter.");
       return;
@@ -460,6 +467,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
     let ready = 0;
     let needsReview = 0;
     let failed = 0;
+    let persistenceFailures = 0;
     for (const [index, entry] of entries.entries()) {
       setStatus(
         `Pipeline Hacienda locale · ${index + 1}/${entries.length} · ${entry.relative_path}`,
@@ -482,6 +490,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
         });
         setProjection(next);
         setEmbeddingReady(next.rag_ready);
+        if (next.dossier_state_saved === false) persistenceFailures += 1;
         if (next.review_required) needsReview += 1;
         else ready += 1;
         setInventory(
@@ -515,7 +524,7 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
       }
     }
     setStatus(
-      `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s). Recherche RAG facultative.`,
+      `Traitement terminé : ${ready} prêt(s), ${needsReview} en attente de revue, ${failed} échec(s), ${persistenceFailures} état(s) non enregistré(s). Recherche RAG facultative.`,
     );
     await refreshSavedDocuments();
     setBusy(false);
@@ -859,7 +868,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
             {inventory.complete &&
               inventory.entries.some(
                 (entry) =>
-                  entry.kind === "file" && entry.status === "discovered",
+                    entry.kind === "file" && (entry.status === "discovered" ||
+                      (entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason))),
               ) && (
                 <button
                   type="button"
@@ -870,7 +880,8 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                   {
                     inventory.entries.filter(
                       (entry) =>
-                        entry.kind === "file" && entry.status === "discovered",
+                        entry.kind === "file" && (entry.status === "discovered" ||
+                          (entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason))),
                     ).length
                   }{" "}
                   fichiers)
@@ -901,13 +912,14 @@ function LocalDocumentWorkspace({ bridge, onAddSearchContext }) {
                 )}
                 {inventory.complete &&
                   entry.kind === "file" &&
-                  entry.status === "discovered" && (
+                  (entry.status === "discovered" ||
+                    (entry.status === "failed" && ["processing_failed", "interrupted"].includes(entry.reason))) && (
                     <button
                       type="button"
                       onClick={() => void ingestDossierEntry(entry)}
                       disabled={busy}
                     >
-                      Traiter
+                      {entry.status === "failed" ? "Réessayer" : "Traiter"}
                     </button>
                   )}
               </li>
