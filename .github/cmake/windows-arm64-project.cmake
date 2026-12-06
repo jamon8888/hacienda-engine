@@ -2,8 +2,6 @@
 # its case-sensitive architecture check keeps the generic OCR backend when this is uppercase.
 set(CMAKE_SYSTEM_PROCESSOR ARM64 CACHE STRING "" FORCE)
 
-# MSVC defines __aarch64__, which makes Tesseract reference NEON functions even
-# though its CMake architecture check intentionally selects the generic backend.
-if(MSVC)
-  add_compile_options(/U__aarch64__ /U__ARM_NEON)
-endif()
+# Tesseract's project-scoped CMake include keeps these flags out of Leptonica
+# and other dependencies while avoiding NEON references in simddetect.cpp.
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /U__aarch64__ /U__ARM_NEON")
