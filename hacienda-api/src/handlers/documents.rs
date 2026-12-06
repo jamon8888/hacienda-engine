@@ -815,6 +815,7 @@ mod tests {
 
         let mut ocr = xberg::OcrConfig::default();
         ocr.tessdata_path = Some(path.clone());
+        ocr.language = vec!["hacienda_missing_fixture".to_string()];
         assert!(!super::tesseract_languages_available(&ocr));
 
         std::fs::remove_dir(path).expect("remove empty tessdata fixture");
