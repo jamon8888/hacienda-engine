@@ -144,7 +144,7 @@ fn read_optional_env(name: &str) -> Result<Option<String>> {
         .map(|value| value.flatten())
 }
 
-fn build_anthropic_messages_provider() -> Result<Option<Arc<dyn ClaudeMessagesProvider>>> {
+async fn build_anthropic_messages_provider() -> Result<Option<Arc<dyn ClaudeMessagesProvider>>> {
     let api_key = read_optional_env(ANTHROPIC_MESSAGES_API_KEY_ENV)?;
     let endpoint = read_optional_env(ANTHROPIC_MESSAGES_ENDPOINT_ENV)?;
     let Some(config) = parse_anthropic_messages_config(api_key.as_deref(), endpoint.as_deref())?
@@ -152,9 +152,19 @@ fn build_anthropic_messages_provider() -> Result<Option<Arc<dyn ClaudeMessagesPr
         return Ok(None);
     };
 
-    let provider = AnthropicMessagesProvider::with_reqwest(config.endpoint, config.api_key)
-        .map_err(|_| anyhow::anyhow!("invalid Anthropic Messages gateway configuration"))?;
-    Ok(Some(Arc::new(provider)))
+    Ok(Some(build_anthropic_messages_provider_from_config(config).await?))
+}
+
+async fn build_anthropic_messages_provider_from_config(
+    config: AnthropicMessagesConfig,
+) -> Result<Arc<dyn ClaudeMessagesProvider>> {
+    let provider = task::spawn_blocking(move || {
+        AnthropicMessagesProvider::with_reqwest(config.endpoint, config.api_key)
+            .map_err(|_| anyhow::anyhow!("invalid Anthropic Messages gateway configuration"))
+    })
+    .await
+    .context("constructing Anthropic Messages provider")??;
+    Ok(Arc::new(provider))
 }
 
 /// Close `facade`'s stores after `result`, regardless of whether `result` is `Ok`.
@@ -2362,10 +2372,12 @@ pub async fn run_serve(
 ) -> Result<()> {
     let config = load_config(config_path, config_json, None, None)?;
 
-    let claude_messages_provider = build_anthropic_messages_provider()?;
+    let claude_messages_provider = build_anthropic_messages_provider().await?;
     // No server-side inference credential: Codex sends its ChatGPT bearer and
     // account header per request and the gateway forwards both upstream.
-    let codex_responses_provider = CodexResponsesHttpClientProvider::from_env()
+    let codex_responses_provider = task::spawn_blocking(CodexResponsesHttpClientProvider::from_env)
+        .await
+        .context("constructing Codex Responses provider")?
         .map_err(|_| anyhow::anyhow!("invalid Codex Responses gateway configuration"))?;
     let rag_egress = read_optional_env(RAG_LLM_BASE_URL_ENV)?;
 
@@ -2624,7 +2636,8 @@ pub async fn run_email(args: crate::cli::EmailArgs) -> Result<()> {
 mod tests {
     use super::{
         check_bind_policy, check_loopback_bind_for_local_surfaces, legal_error, legal_output_error,
-        parse_anthropic_messages_config, print_legal_task_run, validate_local_gateway_secret,
+        build_anthropic_messages_provider_from_config, parse_anthropic_messages_config,
+        print_legal_task_run, validate_local_gateway_secret, AnthropicMessagesConfig,
         DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, PLACEHOLDER_STATIC_TOKEN,
     };
     use hacienda_core::auth::authn::{AuthConfig, StaticTokenConfig, TokenResolverType};
@@ -2782,6 +2795,17 @@ mod tests {
         .expect("a non-empty endpoint should be accepted by parsing")
         .expect("configured key and endpoint should enable the gateway");
         assert_eq!(config.endpoint, "http://127.0.0.1:8080/v1/messages");
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_blocking_client_is_built_outside_the_runtime_thread() {
+        let provider = build_anthropic_messages_provider_from_config(AnthropicMessagesConfig {
+            endpoint: "http://127.0.0.1:8080/v1/messages".to_owned(),
+            api_key: "synthetic-provider-key".to_owned(),
+        })
+        .await;
+
+        assert!(provider.is_ok());
     }
 
     /// The default is loopback, so the common case must not need auth configured.
