@@ -147,8 +147,8 @@ sections above your deployment needs. There is no Docker-level `HEALTHCHECK` (th
 distroless runtime has no shell to run a probe command with) — point your orchestrator's
 own health check at `GET /health`.
 
-The published `docker/Dockerfile` image builds the protected OCR route with Tesseract
-and bundles checksum-pinned `eng` and `fra` language data under
+The standard image built from `docker/Dockerfile` enables the protected OCR route
+with Tesseract and bundles checksum-pinned `eng` and `fra` language data under
 `/app/resources/tessdata` (`TESSDATA_PREFIX`). The musl variants do not currently
 provide this protected OCR support. To enable OCR, add:
 
