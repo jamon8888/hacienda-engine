@@ -54,3 +54,11 @@ migration version in the change record. Do not place a raw-content backup in ord
 developer storage. This procedure is intentionally destructive to legacy version text; obtain any
 required retention decision before running it. It does not purge document source files stored
 outside `document_versions`.
+
+## Migration 0013: document version protection class
+
+Migration `0013_document_version_protected.sql` adds a required `protected` class to each
+version. Existing rows are classified as generic (`false`): protected version writes are
+introduced by the follow-up API change, so no prior row can have been created through that
+route. New writes must set the class explicitly. The class controls the entity wire
+projection; it does not make legacy `content` safe or change the 0012 purge requirements.

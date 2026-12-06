@@ -3,7 +3,7 @@
 use crate::tenancy::TenantId;
 use async_trait::async_trait;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 /// Error type for version store operations.
@@ -43,6 +43,7 @@ pub trait DocumentVersionStore: Send + Sync {
         content_hash: &str,
         content: &str,
         entities_json: Value,
+        protected: bool,
     ) -> Result<i64, VersionError>;
 
     /// List all versions for `document_id` belonging to `tenant`, newest first. A
@@ -74,6 +75,8 @@ pub struct DocumentVersion {
     pub content_hash: String,
     pub content: String,
     pub entities_json: Value,
+    /// Whether this version was created through the protected processing profile.
+    pub protected: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -98,6 +101,7 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
         content_hash: &str,
         content: &str,
         entities_json: Value,
+        protected: bool,
     ) -> Result<i64, VersionError> {
         let tenant_id = tenant.as_str();
         let mut tx = self.pool.begin().await?;
@@ -126,45 +130,53 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
         // Scoped to this tenant's own versions: two tenants racing to create the first
         // version of the same document_id must each start their own sequence at 1, not
         // observe (and idempotently short-circuit against) the other tenant's version.
-        let existing = sqlx::query!(
+        let existing = sqlx::query(
             r#"
-            SELECT version_sequence, content_hash FROM document_versions
+            SELECT version_sequence, content_hash, protected FROM document_versions
             WHERE document_id = $1 AND tenant_id = $2
             ORDER BY version_sequence DESC
             LIMIT 1
             "#,
-            document_id,
-            tenant_id
         )
+        .bind(document_id)
+        .bind(tenant_id)
         .fetch_optional(&mut *tx)
         .await?;
 
         if let Some(row) = &existing {
-            if row.content_hash == content_hash {
+            if row.try_get::<String, _>("content_hash")? == content_hash
+                && row.try_get::<bool, _>("protected")? == protected
+            {
                 tx.commit().await?;
-                return Ok(row.version_sequence);
+                return Ok(row.try_get("version_sequence")?);
             }
         }
 
-        let next_sequence = existing.map(|row| row.version_sequence).unwrap_or(0) + 1;
+        let next_sequence = existing
+            .map(|row| row.try_get::<i64, _>("version_sequence"))
+            .transpose()?
+            .unwrap_or(0)
+            + 1;
 
-        let version_sequence = sqlx::query!(
+        let row = sqlx::query(
             r#"
             INSERT INTO document_versions
-                (document_id, tenant_id, version_sequence, content_hash, content, entities_json)
-            VALUES ($1, $2, $3, $4, $5, $6)
+                (document_id, tenant_id, version_sequence, content_hash, content, entities_json, protected)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING version_sequence
-            "#,
-            document_id,
-            tenant_id,
-            next_sequence,
-            content_hash,
-            content,
-            entities_json
+            "#
         )
+        .bind(document_id)
+        .bind(tenant_id)
+        .bind(next_sequence)
+        .bind(content_hash)
+        .bind(content)
+        .bind(entities_json)
+        .bind(protected)
         .fetch_one(&mut *tx)
         .await?
-        .version_sequence;
+        ;
+        let version_sequence: i64 = row.try_get("version_sequence")?;
 
         tx.commit().await?;
 
@@ -176,31 +188,34 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
         tenant: &TenantId,
         document_id: Uuid,
     ) -> Result<Vec<DocumentVersion>, VersionError> {
-        let rows = sqlx::query!(
+        let rows = sqlx::query(
             r#"
-            SELECT id, document_id, version_sequence, content_hash, content, entities_json, created_at
+            SELECT id, document_id, version_sequence, content_hash, content, entities_json, protected, created_at
             FROM document_versions
             WHERE document_id = $1 AND tenant_id = $2
             ORDER BY version_sequence DESC
-            "#,
-            document_id,
-            tenant.as_str()
+            "#
         )
+        .bind(document_id)
+        .bind(tenant.as_str())
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(|row| DocumentVersion {
-                id: row.id,
-                document_id: row.document_id,
-                version_sequence: row.version_sequence,
-                content_hash: row.content_hash,
-                content: row.content,
-                entities_json: row.entities_json,
-                created_at: row.created_at,
+        rows.into_iter()
+            .map(|row| {
+                Ok(DocumentVersion {
+                    id: row.try_get("id")?,
+                    document_id: row.try_get("document_id")?,
+                    version_sequence: row.try_get("version_sequence")?,
+                    content_hash: row.try_get("content_hash")?,
+                    content: row.try_get("content")?,
+                    entities_json: row.try_get("entities_json")?,
+                    protected: row.try_get("protected")?,
+                    created_at: row.try_get("created_at")?,
+                })
             })
-            .collect())
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(VersionError::from)
     }
 
     async fn get_version(
@@ -209,28 +224,33 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
         document_id: Uuid,
         version_sequence: i64,
     ) -> Result<Option<DocumentVersion>, VersionError> {
-        let row = sqlx::query!(
+        let row = sqlx::query(
             r#"
-            SELECT id, document_id, version_sequence, content_hash, content, entities_json, created_at
+            SELECT id, document_id, version_sequence, content_hash, content, entities_json, protected, created_at
             FROM document_versions
             WHERE document_id = $1 AND version_sequence = $2 AND tenant_id = $3
-            "#,
-            document_id,
-            version_sequence,
-            tenant.as_str()
+            "#
         )
+        .bind(document_id)
+        .bind(version_sequence)
+        .bind(tenant.as_str())
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(|row| DocumentVersion {
-            id: row.id,
-            document_id: row.document_id,
-            version_sequence: row.version_sequence,
-            content_hash: row.content_hash,
-            content: row.content,
-            entities_json: row.entities_json,
-            created_at: row.created_at,
-        }))
+        row.map(|row| -> Result<DocumentVersion, sqlx::Error> {
+            Ok(DocumentVersion {
+                id: row.try_get("id")?,
+                document_id: row.try_get("document_id")?,
+                version_sequence: row.try_get("version_sequence")?,
+                content_hash: row.try_get("content_hash")?,
+                content: row.try_get("content")?,
+                entities_json: row.try_get("entities_json")?,
+                protected: row.try_get("protected")?,
+                created_at: row.try_get("created_at")?,
+            })
+        })
+        .transpose()
+        .map_err(VersionError::from)
     }
 }
 
@@ -323,6 +343,7 @@ mod tests {
                     "hash-1",
                     "redacted content v1",
                     json!([]),
+                    false,
                 )
                 .await
                 .expect("create_version failed");
@@ -333,6 +354,7 @@ mod tests {
                     "hash-2",
                     "redacted content v2",
                     json!([{"type": "EMAIL", "start": 0, "end": 5}]),
+                    false,
                 )
                 .await
                 .expect("create_version failed");
@@ -347,6 +369,7 @@ mod tests {
                     "hash-2",
                     "redacted content v2",
                     json!([{"type": "EMAIL", "start": 0, "end": 5}]),
+                    false,
                 )
                 .await
                 .expect("create_version failed");
@@ -366,6 +389,27 @@ mod tests {
             assert_eq!(versions[1].version_sequence, 1);
             assert_eq!(versions[1].content, "redacted content v1");
             assert_eq!(versions[1].entities_json, json!([]));
+
+            // The same bytes cannot reuse a version created under a different privacy class.
+            let protected_v2 = store
+                .create_version(
+                    &t(),
+                    document_id,
+                    "hash-2",
+                    "redacted content v2",
+                    json!([{"type": "EMAIL", "start": 0, "end": 5}]),
+                    true,
+                )
+                .await
+                .expect("protected classification must create a version");
+            assert_eq!(protected_v2, 3);
+            let protected = store
+                .get_version(&t(), document_id, 3)
+                .await
+                .expect("get_version failed")
+                .expect("protected version must exist");
+            assert!(protected.protected);
+            assert!(!versions[0].protected);
         });
     }
 
@@ -388,6 +432,7 @@ mod tests {
                             &format!("hash-{i}"),
                             &format!("content-{i}"),
                             json!([]),
+                            false,
                         )
                         .await
                 }));
@@ -432,7 +477,7 @@ mod tests {
             let document_id = Uuid::new_v4();
 
             store
-                .create_version(&t(), document_id, "hash-1", "content", json!([]))
+                .create_version(&t(), document_id, "hash-1", "content", json!([]), false)
                 .await
                 .expect("create_version failed");
 
@@ -469,7 +514,14 @@ mod tests {
             let document_id = Uuid::new_v4();
 
             let v1 = store
-                .create_version(&t(), document_id, "hash-a-1", "tenant a content", json!([]))
+                .create_version(
+                    &t(),
+                    document_id,
+                    "hash-a-1",
+                    "tenant a content",
+                    json!([]),
+                    false,
+                )
                 .await
                 .expect("tenant a create_version failed");
             let v1_other = store
@@ -479,6 +531,7 @@ mod tests {
                     "hash-b-1",
                     "tenant b content",
                     json!([]),
+                    false,
                 )
                 .await
                 .expect("tenant b create_version failed");
