@@ -14,6 +14,7 @@ const NONCE_BYTES: usize = 24;
 const KEY_BYTES: usize = 64;
 const CHECKSUM_BYTES: usize = 32;
 const MAX_PASSPHRASE_CHARS: usize = 1024;
+pub const MAX_BACKUP_BYTES: usize = 1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupError {
@@ -22,6 +23,7 @@ pub enum BackupError {
     WrongPassphrase,
     InvalidKeySet,
     InvalidPassphrase,
+    TooLarge,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,6 +107,9 @@ pub fn encrypt(
     output.extend_from_slice(&ciphertext);
     let checksum = *blake3::hash(&output).as_bytes();
     output.extend_from_slice(&checksum);
+    if output.len() > MAX_BACKUP_BYTES {
+        return Err(BackupError::TooLarge);
+    }
     Ok(output)
 }
 
@@ -115,6 +120,9 @@ pub fn decrypt(input: &[u8], passphrase: &str) -> Result<RestoredKeySet, BackupE
     let header_len = MAGIC.len() + SALT_BYTES + NONCE_BYTES;
     if input.is_empty() {
         return Err(BackupError::Missing);
+    }
+    if input.len() > MAX_BACKUP_BYTES {
+        return Err(BackupError::TooLarge);
     }
     if input.len() < header_len + 16 + CHECKSUM_BYTES || !input.starts_with(MAGIC) {
         return Err(BackupError::Corrupt);
@@ -154,12 +162,9 @@ pub fn decrypt(input: &[u8], passphrase: &str) -> Result<RestoredKeySet, BackupE
         {
             return Err(BackupError::Corrupt);
         }
-        let material: [u8; KEY_BYTES] = entry
-            .material
-            .as_slice()
-            .try_into()
-            .map_err(|_| BackupError::Corrupt)?;
-        keys.push((entry.id.clone(), Zeroizing::new(material)));
+        let mut material = Zeroizing::new([0u8; KEY_BYTES]);
+        material.copy_from_slice(&entry.material);
+        keys.push((entry.id.clone(), material));
     }
     if !valid_id(&payload.active) || !seen.contains(&payload.active) || keys.is_empty() {
         return Err(BackupError::Corrupt);
@@ -254,6 +259,34 @@ mod tests {
         assert!(matches!(
             decrypt(&[], "correct synthetic passphrase"),
             Err(BackupError::Missing)
+        ));
+        assert!(matches!(
+            decrypt(
+                &vec![0; MAX_BACKUP_BYTES + 1],
+                "correct synthetic passphrase"
+            ),
+            Err(BackupError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn rotation_backup_creation_refuses_unrestorable_size() {
+        let keys: Vec<_> = (0..6_000)
+            .map(|index| {
+                (
+                    format!("k{index:015x}"),
+                    Zeroizing::new([index as u8; KEY_BYTES]),
+                )
+            })
+            .collect();
+        assert!(matches!(
+            encrypt(
+                "vault-synthetic",
+                "k000000000000000",
+                &keys,
+                "synthetic passphrase"
+            ),
+            Err(BackupError::TooLarge)
         ));
     }
 }

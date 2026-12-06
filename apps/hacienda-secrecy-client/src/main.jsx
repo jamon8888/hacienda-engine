@@ -1193,7 +1193,7 @@ function PseudonymKeyLifecycle() {
   const [rotationSupported, setRotationSupported] = useState(false);
 
   useEffect(() => {
-    void invoke<boolean>("pseudonym-key-rotation-supported")
+    void invoke("pseudonym-key-rotation-supported")
       .then(setRotationSupported)
       .catch(() => setRotationSupported(false));
   }, []);
@@ -1204,7 +1204,7 @@ function PseudonymKeyLifecycle() {
     setBusy(true);
     setStatus("");
     try {
-      setStatus(await invoke<string>("rotate-local-pseudonym-key", { request: { passphrase } }));
+      setStatus(await invoke("rotate-local-pseudonym-key", { request: { passphrase } }));
     } catch (error) {
       setStatus(typeof error === "string" ? error : "Key backup or rotation failed; the active key was not intentionally changed.");
     } finally {
@@ -1218,7 +1218,7 @@ function PseudonymKeyLifecycle() {
     setBusy(true);
     setStatus("");
     try {
-      setStatus(await invoke<string>("restore-local-pseudonym-key-backup", { request: { passphrase } }));
+      setStatus(await invoke("restore-local-pseudonym-key-backup", { request: { passphrase } }));
     } catch (error) {
       setStatus(typeof error === "string" ? error : "Key backup could not be restored; the current keyring was left unchanged.");
     } finally {
