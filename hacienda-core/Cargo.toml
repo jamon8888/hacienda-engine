@@ -8,11 +8,11 @@ license.workspace = true
 [features]
 default = ["jobs"]
 # Enables the Candle GLiNER2 NER backend (with LoRA adapter support) through xberg.
-ner-candle = ["xberg/ner-candle"]
+ner-candle = ["dep:xberg-gliner", "xberg-gliner/candle"]
 # wasm32 sibling of `ner-candle`: loads the same Candle GLiNER2 backend from in-memory
 # bytes (`NerDetector::from_candle_bytes`) instead of a filesystem model directory —
 # there's no disk to read from in a browser.
-ner-candle-wasm = ["xberg/ner-candle-wasm"]
+ner-candle-wasm = ["dep:xberg-gliner", "xberg-gliner/candle"]
 # Marker feature for Tier 3.1 threading prep (wasm-bindgen-rayon in hacienda-wasm).
 # Requires nightly Rust with std rebuilt for wasm32 with atomics. `indexed_db_futures`
 # 0.6 has no `atomics` feature of its own — there is no upstream toggle yet that makes
@@ -90,6 +90,7 @@ axum = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 xberg = { workspace = true }
+xberg-gliner = { path = "../vendor/xberg-gliner", default-features = false, optional = true }
 
 # wasm32 only reaches `xberg` through `pii/ner.rs`'s `NerBackend` trait and
 # `types::entity::{Entity, EntityCategory}` — `load_detector`'s wasm32 arm

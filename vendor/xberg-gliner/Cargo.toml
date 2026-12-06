@@ -1,0 +1,74 @@
+[package]
+name = "xberg-gliner"
+version = "1.6.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Xberg contributors"]
+description = "GLiNER inference used by xberg NER: span-mode ONNX runtime plus an optional Candle GLiNER2 backend."
+license = "Apache-2.0"
+repository = "https://github.com/xberg-io/xberg"
+homepage = "https://github.com/xberg-io/xberg"
+keywords = ["nlp", "ner", "gliner", "onnx", "candle"]
+categories = ["text-processing"]
+include = ["/src/**", "/Cargo.toml", "/Cargo.lock", "/LICENSE*", "/NOTICE*", "/README*", "!/src/candle/tests.rs", "!/src/tests.rs"]
+
+[lib]
+name = "xberg_gliner"
+path = "src/lib.rs"
+
+[features]
+# Preserves prior default behavior exactly: plain `cargo build`/`cargo test`
+# (no --features flag) still auto-provisions ONNX Runtime via download.
+# `ort-backend` alone only compiles the `ort` crate in — it has no binary
+# provisioning strategy, so it must NOT be the default (linking would fail
+# for any default-feature consumer, e.g. `cargo test -p xberg-gliner`).
+default = ["ort-bundled"]
+ort-backend = ["dep:ort"]
+ort-bundled = ["ort-backend", "ort/download-binaries", "ort/tls-rustls"]
+ort-dynamic = ["ort-backend", "ort/load-dynamic"]
+# Candle-based GLiNER2 backend (`candle` module): DeBERTa-v2 encoder, span
+# scoring heads, PEFT LoRA merge-at-load. Independent of the ORT features.
+candle = [
+    "dep:candle-core",
+    "dep:candle-nn",
+    "dep:candle-transformers",
+    "dep:half",
+    "dep:safetensors",
+    "dep:serde",
+    "dep:serde_json",
+]
+[dependencies]
+candle-core = { version = "0.11.1", default-features = false, optional = true }
+candle-nn = { version = "0.11.1", default-features = false, optional = true }
+candle-transformers = { version = "0.11.1", default-features = false, optional = true }
+# Direct F32->F16 byte-level conversion in candle/streaming_load.rs (avoids
+# materializing an intermediate F32 candle Tensor for large tensors on
+# wasm32, see that file's module doc) needs the same `half::f16` type
+# candle-core's F16 dtype uses internally. Pinned to match candle-core
+# 0.11's transitive `half` version (see Cargo.lock) so `Tensor::from_vec`
+# accepts the Vec<half::f16> directly.
+half = { version = "2.7", optional = true }
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "api-24", "ndarray"], optional = true }
+parking_lot = "0.13"
+regex = "1.13"
+# Must stay in lockstep with the safetensors version candle-core uses
+# internally (0.8): the streaming loader (candle/streaming_load.rs) hands
+# its own TensorView values to candle_core::safetensors::Load, which is
+# only implemented for that version's TensorView type. A different version
+# here would be a distinct crate instance/type and the
+# `Load::load(&view, ..)` calls would not compile.
+safetensors = { version = "0.8", optional = true }
+serde = { version = "1.0", optional = true }
+serde_json = { version = "1.0", optional = true }
+thiserror = "2.0"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+# tokenizers pulls getrandom transitively (via ahash, rand); force-enable the
+# wasm_js backend for every getrandom major in the graph so wasm32 links.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }

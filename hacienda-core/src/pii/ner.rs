@@ -4,12 +4,142 @@
 //! which is what the `pii-fastino` stub this replaced never did — that stub returned an
 //! empty vector, so the model half of the pipeline detected nothing.
 
-use crate::pii::types::{ModelEntity, PiiCategory};
 use crate::pii::PiiError;
+use crate::pii::types::{ModelEntity, PiiCategory};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use xberg::text::ner::NerBackend;
 use xberg::types::entity::{Entity, EntityCategory};
+
+#[cfg(any(feature = "ner-candle", feature = "ner-candle-wasm"))]
+struct BoundedCandleBackend {
+    model: std::sync::Mutex<xberg_gliner::candle::Gliner2Candle>,
+    limits: xberg_gliner::candle::InferenceLimits,
+}
+
+#[cfg(any(feature = "ner-candle", feature = "ner-candle-wasm"))]
+impl BoundedCandleBackend {
+    fn new(model: xberg_gliner::candle::Gliner2Candle) -> Self {
+        Self {
+            model: std::sync::Mutex::new(model),
+            limits: xberg_gliner::candle::InferenceLimits::default(),
+        }
+    }
+}
+
+#[cfg(any(feature = "ner-candle", feature = "ner-candle-wasm"))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+impl NerBackend for BoundedCandleBackend {
+    async fn detect(
+        &self,
+        text: &str,
+        categories: &[EntityCategory],
+    ) -> xberg::Result<Vec<Entity>> {
+        let request_started = std::time::Instant::now();
+        if text.len() > self.limits.max_input_bytes {
+            return Err(xberg::XbergError::Plugin {
+                message: format!(
+                    "GLiNER2 request is {} bytes; limit is {}",
+                    text.len(),
+                    self.limits.max_input_bytes
+                ),
+                plugin_name: "ner-candle".into(),
+            });
+        }
+        let labels: Vec<&str> = if categories.is_empty() {
+            vec![
+                "person",
+                "organization",
+                "location",
+                "email",
+                "phone",
+                "date",
+                "time",
+                "money",
+                "percent",
+                "url",
+            ]
+        } else {
+            categories.iter().map(category_to_gliner_label).collect()
+        };
+        let model = self.model.lock().map_err(|_| xberg::XbergError::Plugin {
+            message: "Hacienda Candle GLiNER2 model mutex poisoned".into(),
+            plugin_name: "ner-candle".into(),
+        })?;
+        let elapsed = request_started.elapsed();
+        if elapsed >= self.limits.max_elapsed {
+            return Err(xberg::XbergError::Plugin {
+                message: "GLiNER2 request exceeded its elapsed-work budget".into(),
+                plugin_name: "ner-candle".into(),
+            });
+        }
+        let mut limits = self.limits.clone();
+        limits.max_elapsed = limits.max_elapsed.saturating_sub(elapsed);
+        #[cfg(not(target_arch = "wasm32"))]
+        let inference = || model.extract_ner_bounded(text, &labels, 0.5, &limits);
+        #[cfg(not(target_arch = "wasm32"))]
+        let spans = if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            matches!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            )
+        }) {
+            tokio::task::block_in_place(inference)
+        } else {
+            inference()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let spans = model.extract_ner_bounded(text, &labels, 0.5, &limits);
+        let spans = spans.map_err(|source| xberg::XbergError::Plugin {
+            message: format!("bounded Candle GLiNER2 inference: {source}"),
+            plugin_name: "ner-candle".into(),
+        })?;
+        let entities: Vec<Entity> = spans
+            .into_iter()
+            .map(|span| {
+                let (start, end) = span.offsets();
+                Ok(Entity {
+                    category: EntityCategory::from(span.class().to_owned()),
+                    text: span.text().to_owned(),
+                    start: u32::try_from(start).map_err(|_| xberg::XbergError::Plugin {
+                        message: "GLiNER2 span start exceeds Xberg's byte-offset range".into(),
+                        plugin_name: "ner-candle".into(),
+                    })?,
+                    end: u32::try_from(end).map_err(|_| xberg::XbergError::Plugin {
+                        message: "GLiNER2 span end exceeds Xberg's byte-offset range".into(),
+                        plugin_name: "ner-candle".into(),
+                    })?,
+                    confidence: Some(span.probability()),
+                })
+            })
+            .collect::<xberg::Result<_>>()?;
+        if request_started.elapsed() > self.limits.max_elapsed {
+            return Err(xberg::XbergError::Plugin {
+                message: "GLiNER2 request exceeded its elapsed-work budget".into(),
+                plugin_name: "ner-candle".into(),
+            });
+        }
+        Ok(entities)
+    }
+}
+
+#[cfg(any(feature = "ner-candle", feature = "ner-candle-wasm"))]
+fn category_to_gliner_label(category: &EntityCategory) -> &str {
+    match category {
+        EntityCategory::Person => "person",
+        EntityCategory::Organization => "organization",
+        EntityCategory::Location => "location",
+        EntityCategory::Date => "date",
+        EntityCategory::Time => "time",
+        EntityCategory::Money => "money",
+        EntityCategory::Percent => "percent",
+        EntityCategory::Email => "email",
+        EntityCategory::Phone => "phone",
+        EntityCategory::Url => "url",
+        EntityCategory::Custom(label) => label,
+    }
+}
 
 /// Categories requested from the backend when a caller does not narrow the set.
 ///
@@ -141,14 +271,14 @@ impl NerDetector {
     ///
     /// # Candle GLiNER threshold floor
     ///
-    /// `xberg::text::ner::candle::CandleBackend::detect` hard-codes an internal
+    /// The pinned Xberg Candle backend hard-codes an internal
     /// threshold of `0.5` before `NerDetector`'s own filter runs. Consequently
     /// `with_threshold` can only ever *raise* the effective threshold above `0.5`;
     /// it can never lower it. Entities the Candle backend scores below `0.5` are
     /// invisible at any configured threshold, so every recall figure measured
     /// through this detector is *truncated recall at 0.5*, not recall. This is an
     /// upstream xberg limitation, not something this crate can work around without
-    /// patching `CandleBackend::detect`.
+    /// using Hacienda's bounded backend.
     pub fn with_threshold(mut self, threshold: f32) -> Self {
         self.threshold = threshold;
         self
@@ -197,11 +327,7 @@ impl NerDetector {
             }
             Self::load_hashed_backend(model_dir, expected)?
         } else {
-            xberg::text::ner::candle::CandleBackend::get_or_init(model_dir, lora_adapter_dir)
-                .map_err(|source| PiiError::Ner {
-                    message: format!("loading Candle GLiNER2 from {}", model_dir.display()),
-                    source: Box::new(source),
-                })?
+            load_bounded_candle_backend(model_dir, lora_adapter_dir)?
         };
         Ok(Self::with_runtime(backend, NerRuntimeState::loaded(None)))
     }
@@ -242,19 +368,19 @@ impl NerDetector {
             std::path::Path::new("config.json").into()
         };
         let encoder_config = read(&config_path)?;
-        let backend = xberg::text::ner::candle::CandleBackend::from_bytes(
-            &weights,
-            &tokenizer,
-            &encoder_config,
-        )
-        .map_err(|source| PiiError::Ner {
-            message: format!(
-                "loading verified Candle GLiNER2 from {}",
-                model_dir.display()
-            ),
-            source: Box::new(source),
-        })?;
-        Ok(Arc::new(backend) as Arc<dyn NerBackend>)
+        let model =
+            xberg_gliner::candle::Gliner2Candle::from_bytes(&weights, &tokenizer, &encoder_config)
+                .map_err(|source| PiiError::Ner {
+                    message: format!(
+                        "loading verified Candle GLiNER2 from {}",
+                        model_dir.display()
+                    ),
+                    source: Box::new(xberg::XbergError::Plugin {
+                        message: source.to_string(),
+                        plugin_name: "ner-candle".into(),
+                    }),
+                })?;
+        Ok(Arc::new(BoundedCandleBackend::new(model)) as Arc<dyn NerBackend>)
     }
 
     /// Load a pinned GLiNER2 model, verifying the local directory against the
@@ -285,18 +411,8 @@ impl NerDetector {
                 })
             },
             || {
-                let backend = xberg::text::ner::candle::CandleBackend::from_local(
-                    model_dir,
-                    lora_adapter_dir,
-                )
-                .map_err(|source| PiiError::Ner {
-                    message: format!(
-                        "loading verified Candle GLiNER2 from {}",
-                        model_dir.display()
-                    ),
-                    source: Box::new(source),
-                })?;
-                Ok(Arc::new(backend) as Arc<dyn NerBackend>)
+                let backend = build_bounded_candle_backend(model_dir, lora_adapter_dir)?;
+                Ok(backend as Arc<dyn NerBackend>)
             },
         )?;
         Ok(Self::with_runtime(
@@ -336,7 +452,7 @@ impl NerDetector {
                 });
             }
         }
-        let backend = xberg::text::ner::candle::CandleBackend::from_bytes(
+        let model = xberg_gliner::candle::Gliner2Candle::from_bytes(
             weights,
             tokenizer_json,
             encoder_config_json,
@@ -346,7 +462,7 @@ impl NerDetector {
             source: Box::new(source),
         })?;
         Ok(Self::with_runtime(
-            Arc::new(backend),
+            Arc::new(BoundedCandleBackend::new(model)),
             NerRuntimeState::loaded(None),
         ))
     }
@@ -376,6 +492,90 @@ impl NerDetector {
             .map(to_model_entity)
             .collect())
     }
+}
+
+#[cfg(all(feature = "ner-candle", not(target_arch = "wasm32")))]
+fn load_bounded_candle_backend(
+    model_dir: &std::path::Path,
+    lora_adapter_dir: Option<&std::path::Path>,
+) -> Result<Arc<dyn NerBackend>, PiiError> {
+    use std::path::PathBuf;
+    use std::sync::{OnceLock, RwLock};
+
+    type CacheKey = (PathBuf, Option<PathBuf>);
+    static CACHE: OnceLock<RwLock<Option<(CacheKey, Arc<BoundedCandleBackend>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(None));
+    let key = (model_dir.to_path_buf(), lora_adapter_dir.map(PathBuf::from));
+    if let Some((_, backend)) = cache
+        .read()
+        .map_err(|_| PiiError::Ner {
+            message: "bounded Candle GLiNER2 cache lock poisoned".into(),
+            source: Box::new(xberg::XbergError::Io(std::io::Error::other(
+                "model cache poisoned",
+            ))),
+        })?
+        .as_ref()
+        .filter(|(cached_key, _)| cached_key == &key)
+        .cloned()
+    {
+        return Ok(backend);
+    }
+
+    let mut cache = cache.write().map_err(|_| PiiError::Ner {
+        message: "bounded Candle GLiNER2 cache lock poisoned".into(),
+        source: Box::new(xberg::XbergError::Io(std::io::Error::other(
+            "model cache poisoned",
+        ))),
+    })?;
+    if let Some((_, backend)) = cache
+        .as_ref()
+        .filter(|(cached_key, _)| cached_key == &key)
+        .cloned()
+    {
+        return Ok(backend);
+    }
+    let backend = build_bounded_candle_backend(model_dir, lora_adapter_dir)?;
+    *cache = Some((key, Arc::clone(&backend)));
+    Ok(backend)
+}
+
+#[cfg(all(feature = "ner-candle", not(target_arch = "wasm32")))]
+fn build_bounded_candle_backend(
+    model_dir: &std::path::Path,
+    lora_adapter_dir: Option<&std::path::Path>,
+) -> Result<Arc<BoundedCandleBackend>, PiiError> {
+    let mut model =
+        xberg_gliner::candle::Gliner2Candle::from_local(model_dir).map_err(|source| {
+            PiiError::Ner {
+                message: format!(
+                    "loading bounded Candle GLiNER2 from {}",
+                    model_dir.display()
+                ),
+                source: Box::new(xberg::XbergError::Plugin {
+                    message: source.to_string(),
+                    plugin_name: "ner-candle".into(),
+                }),
+            }
+        })?;
+    if let Some(adapter_dir) = lora_adapter_dir {
+        let adapter_name = adapter_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("adapter");
+        model
+            .load_adapter(adapter_name, adapter_dir)
+            .map_err(|source| PiiError::Ner {
+                message: format!(
+                    "loading Candle GLiNER2 adapter from {}",
+                    adapter_dir.display()
+                ),
+                source: Box::new(xberg::XbergError::Plugin {
+                    message: source.to_string(),
+                    plugin_name: "ner-candle".into(),
+                }),
+            })?;
+    }
+    Ok(Arc::new(BoundedCandleBackend::new(model)))
 }
 
 /// Verify, then load — in that order, with no path-keyed cache in between.

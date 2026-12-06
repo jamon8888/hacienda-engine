@@ -171,6 +171,10 @@ target-cr160/
 *.node
 .gems/
 vendor/
+!vendor/
+vendor/*
+!vendor/xberg-gliner/
+!vendor/xberg-gliner/**
 *.h.bak
 *.test
 *.nupkg
