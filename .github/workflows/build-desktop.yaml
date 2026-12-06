@@ -30,9 +30,10 @@ on:
       - "desktop-v*"
   pull_request:
     # Include feature bases so stacked client PRs run the native tests/builds.
-    branches: [main, 'feat/**']
+    branches: [main, 'feat/**', 'fix/calamine-advisory']
     paths:
       - "apps/hacienda-secrecy-client/**"
+      - ".github/cmake/**"
       - ".github/workflows/build-desktop.yaml"
 
 permissions:
@@ -170,14 +171,20 @@ jobs:
         shell: pwsh
         run: "Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_TARGET_DIR=D:\\t'"
 
+      - name: Configure CMake platform (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value 'CMAKE_GENERATOR=Visual Studio 17 2022'
+          $platform = if ('${{ matrix.name }}' -eq 'windows-arm64') { 'ARM64' } else { 'x64' }
+          Add-Content -Path $env:GITHUB_ENV -Value "CMAKE_GENERATOR_PLATFORM=$platform"
+
       # MSVC ARM64 cannot compile Tesseract 5.5.5's NEON sources; preserve OCR through the
       # generic backend. Move this into Xberg's xberg-tesseract build script upstream.
       - name: Configure CMake platform (Windows ARM64)
         if: matrix.name == 'windows-arm64'
         shell: pwsh
         run: |
-          Add-Content -Path $env:GITHUB_ENV -Value 'CMAKE_GENERATOR=Visual Studio 17 2022'
-          Add-Content -Path $env:GITHUB_ENV -Value 'CMAKE_GENERATOR_PLATFORM=ARM64'
           Add-Content -Path $env:GITHUB_ENV -Value "CMAKE_TOOLCHAIN_FILE=$env:GITHUB_WORKSPACE/.github/cmake/windows-arm64.cmake"
 
       - name: Build Tauri bundle (single arch)
@@ -203,6 +210,7 @@ jobs:
         working-directory: apps/hacienda-secrecy-client
         run: npx tauri build --target x86_64-apple-darwin
         env:
+          CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/.github/cmake/macos-x86_64.cmake
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 

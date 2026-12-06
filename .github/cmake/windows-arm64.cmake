@@ -1,4 +1,3 @@
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_SYSTEM_PROCESSOR ARM64 CACHE STRING "" FORCE)
-set(CMAKE_PROJECT_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/windows-arm64-project.cmake")
 set(CMAKE_PROJECT_tesseract_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/windows-arm64-project.cmake")
