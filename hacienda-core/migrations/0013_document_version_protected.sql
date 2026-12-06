@@ -1,7 +1,4 @@
--- Versions created before the protected endpoint existed were generic versions.
--- Explicitly classify those rows as generic; protected writes always supply the flag.
+-- Historical versions predate trustworthy classification. Preserve them as unknown
+-- so readers cannot expose their content or entity offsets through the generic DTO.
 ALTER TABLE document_versions
-    ADD COLUMN protected BOOLEAN NOT NULL DEFAULT FALSE;
-
-ALTER TABLE document_versions
-    ALTER COLUMN protected DROP DEFAULT;
+    ADD COLUMN protected BOOLEAN;

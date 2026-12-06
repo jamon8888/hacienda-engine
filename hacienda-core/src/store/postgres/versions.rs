@@ -14,6 +14,61 @@ pub enum VersionError {
 
     #[error("version not found")]
     NotFound,
+
+    #[error("new document versions must have a concrete privacy class")]
+    UnclassifiedWrite,
+}
+
+/// Privacy class persisted with a document version. `Unclassified` is reserved for
+/// rows created before the class was recorded; new writes must choose a concrete class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentVersionClass {
+    Unclassified,
+    Generic,
+    Protected,
+}
+
+impl DocumentVersionClass {
+    fn from_database(value: Option<bool>) -> Self {
+        match value {
+            Some(false) => Self::Generic,
+            Some(true) => Self::Protected,
+            None => Self::Unclassified,
+        }
+    }
+
+    fn database_value(self) -> Result<bool, VersionError> {
+        match self {
+            Self::Generic => Ok(false),
+            Self::Protected => Ok(true),
+            Self::Unclassified => Err(VersionError::UnclassifiedWrite),
+        }
+    }
+}
+
+#[cfg(test)]
+mod class_tests {
+    use super::{DocumentVersionClass, VersionError};
+
+    #[test]
+    fn null_database_class_stays_unclassified() {
+        assert_eq!(
+            DocumentVersionClass::from_database(None),
+            DocumentVersionClass::Unclassified
+        );
+        assert_eq!(
+            DocumentVersionClass::from_database(Some(false)),
+            DocumentVersionClass::Generic
+        );
+        assert_eq!(
+            DocumentVersionClass::from_database(Some(true)),
+            DocumentVersionClass::Protected
+        );
+        assert!(matches!(
+            DocumentVersionClass::Unclassified.database_value(),
+            Err(VersionError::UnclassifiedWrite)
+        ));
+    }
 }
 
 /// Trait for document version storage.
@@ -43,7 +98,7 @@ pub trait DocumentVersionStore: Send + Sync {
         content_hash: &str,
         content: &str,
         entities_json: Value,
-        protected: bool,
+        class: DocumentVersionClass,
     ) -> Result<i64, VersionError>;
 
     /// List all versions for `document_id` belonging to `tenant`, newest first. A
@@ -76,7 +131,7 @@ pub struct DocumentVersion {
     pub content: String,
     pub entities_json: Value,
     /// Whether this version was created through the protected processing profile.
-    pub protected: bool,
+    pub class: DocumentVersionClass,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -101,8 +156,9 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
         content_hash: &str,
         content: &str,
         entities_json: Value,
-        protected: bool,
+        class: DocumentVersionClass,
     ) -> Result<i64, VersionError> {
+        let protected = class.database_value()?;
         let tenant_id = tenant.as_str();
         let mut tx = self.pool.begin().await?;
 
@@ -145,7 +201,7 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
 
         if let Some(row) = &existing {
             if row.try_get::<String, _>("content_hash")? == content_hash
-                && row.try_get::<bool, _>("protected")? == protected
+                && DocumentVersionClass::from_database(row.try_get("protected")?) == class
             {
                 tx.commit().await?;
                 return Ok(row.try_get("version_sequence")?);
@@ -210,7 +266,7 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
                     content_hash: row.try_get("content_hash")?,
                     content: row.try_get("content")?,
                     entities_json: row.try_get("entities_json")?,
-                    protected: row.try_get("protected")?,
+                    class: DocumentVersionClass::from_database(row.try_get("protected")?),
                     created_at: row.try_get("created_at")?,
                 })
             })
@@ -245,7 +301,7 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
                 content_hash: row.try_get("content_hash")?,
                 content: row.try_get("content")?,
                 entities_json: row.try_get("entities_json")?,
-                protected: row.try_get("protected")?,
+                class: DocumentVersionClass::from_database(row.try_get("protected")?),
                 created_at: row.try_get("created_at")?,
             })
         })
@@ -331,6 +387,45 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn migration_0013_preserves_legacy_payload_as_unclassified() {
+        test_support::block_on_shared(async {
+            let pool = test_support::shared().await.pool();
+            let mut tx = pool.begin().await.expect("begin disposable fixture");
+            sqlx::raw_sql(
+                "CREATE TEMP TABLE document_versions (\
+                    content TEXT NOT NULL, entities_json JSONB NOT NULL\
+                 ); \
+                 INSERT INTO document_versions VALUES (\
+                    'UNCLASSIFIED_LEGACY_CANARY', \
+                    '[{\"text\":\"\",\"start\":7,\"end\":27}]'\
+                 );",
+            )
+            .execute(&mut *tx)
+            .await
+            .expect("create synthetic pre-0013 row");
+
+            sqlx::raw_sql(include_str!(
+                "../../../migrations/0013_document_version_protected.sql"
+            ))
+            .execute(&mut *tx)
+            .await
+            .expect("apply migration 0013 to synthetic legacy row");
+
+            let (content, entities, protected): (String, Value, Option<bool>) =
+                sqlx::query_as("SELECT content, entities_json, protected FROM document_versions")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .expect("read migrated legacy row");
+            assert_eq!(content, "UNCLASSIFIED_LEGACY_CANARY");
+            assert_eq!(entities[0]["start"], 7);
+            assert_eq!(entities[0]["end"], 27);
+            assert_eq!(protected, None);
+            tx.rollback().await.expect("discard synthetic fixture");
+        });
+    }
+
+    #[test]
+    #[ignore]
     fn should_create_and_list_versions_round_trip() {
         test_support::block_on_shared(async {
             let store = test_store().await;
@@ -343,7 +438,7 @@ mod tests {
                     "hash-1",
                     "redacted content v1",
                     json!([]),
-                    false,
+                    DocumentVersionClass::Generic,
                 )
                 .await
                 .expect("create_version failed");
@@ -354,7 +449,7 @@ mod tests {
                     "hash-2",
                     "redacted content v2",
                     json!([{"type": "EMAIL", "start": 0, "end": 5}]),
-                    false,
+                    DocumentVersionClass::Generic,
                 )
                 .await
                 .expect("create_version failed");
@@ -369,7 +464,7 @@ mod tests {
                     "hash-2",
                     "redacted content v2",
                     json!([{"type": "EMAIL", "start": 0, "end": 5}]),
-                    false,
+                    DocumentVersionClass::Generic,
                 )
                 .await
                 .expect("create_version failed");
@@ -398,7 +493,7 @@ mod tests {
                     "hash-2",
                     "redacted content v2",
                     json!([{"type": "EMAIL", "start": 0, "end": 5}]),
-                    true,
+                    DocumentVersionClass::Protected,
                 )
                 .await
                 .expect("protected classification must create a version");
@@ -408,8 +503,29 @@ mod tests {
                 .await
                 .expect("get_version failed")
                 .expect("protected version must exist");
-            assert!(protected.protected);
-            assert!(!versions[0].protected);
+            assert_eq!(protected.class, DocumentVersionClass::Protected);
+            assert_eq!(versions[0].class, DocumentVersionClass::Generic);
+
+            let pool = test_support::shared().await.pool();
+            sqlx::query(
+                "UPDATE document_versions SET protected = NULL \
+                 WHERE document_id = $1 AND tenant_id = $2 AND version_sequence = 3",
+            )
+            .bind(document_id)
+            .bind({
+                let tenant = t();
+                tenant.as_str().to_owned()
+            })
+            .execute(&pool)
+            .await
+            .expect("mark synthetic legacy row unclassified");
+            let unclassified = store
+                .get_version(&t(), document_id, 3)
+                .await
+                .expect("get_version failed")
+                .expect("unclassified row must remain readable to the store");
+            assert_eq!(unclassified.class, DocumentVersionClass::Unclassified);
+            assert_eq!(unclassified.content, "redacted content v2");
         });
     }
 
@@ -432,7 +548,7 @@ mod tests {
                             &format!("hash-{i}"),
                             &format!("content-{i}"),
                             json!([]),
-                            false,
+                            DocumentVersionClass::Generic,
                         )
                         .await
                 }));
@@ -477,7 +593,14 @@ mod tests {
             let document_id = Uuid::new_v4();
 
             store
-                .create_version(&t(), document_id, "hash-1", "content", json!([]), false)
+                .create_version(
+                    &t(),
+                    document_id,
+                    "hash-1",
+                    "content",
+                    json!([]),
+                    DocumentVersionClass::Generic,
+                )
                 .await
                 .expect("create_version failed");
 
@@ -520,7 +643,7 @@ mod tests {
                     "hash-a-1",
                     "tenant a content",
                     json!([]),
-                    false,
+                    DocumentVersionClass::Generic,
                 )
                 .await
                 .expect("tenant a create_version failed");
@@ -531,7 +654,7 @@ mod tests {
                     "hash-b-1",
                     "tenant b content",
                     json!([]),
-                    false,
+                    DocumentVersionClass::Generic,
                 )
                 .await
                 .expect("tenant b create_version failed");

@@ -365,6 +365,10 @@ impl From<hacienda_core::store::postgres::versions::VersionError> for ApiError {
                 tracing::error!(error = %err, "version store error processing request");
                 ApiError::internal()
             }
+            VersionError::UnclassifiedWrite => {
+                tracing::error!(error = %err, "refusing to create an unclassified version");
+                ApiError::internal()
+            }
         }
     }
 }

@@ -30,6 +30,39 @@ const DEFAULT_JOB_LIST_LIMIT: usize = 50;
 /// Upper bound on `limit` for `GET /v1/jobs`, regardless of what the caller requests.
 const MAX_JOB_LIST_LIMIT: usize = 200;
 
+fn safe_job_result(
+    status: hacienda_core::jobs::JobStatus,
+    result_json: Option<&str>,
+    error: Option<String>,
+) -> (
+    hacienda_core::jobs::JobStatus,
+    Option<serde_json::Value>,
+    Option<String>,
+) {
+    // Historical async diff jobs stored bare line arrays; their source classification is unknown.
+    let parsed: Option<serde_json::Value> = result_json.and_then(|s| serde_json::from_str(s).ok());
+    let legacy_diff_result = parsed.as_ref().is_some_and(|value| {
+        value.as_array().is_some_and(|lines| {
+            lines.is_empty()
+                || lines.iter().all(|line| {
+                    line.get("op").is_some()
+                        && line.get("text").is_some_and(serde_json::Value::is_string)
+                })
+        })
+    });
+    (
+        if legacy_diff_result {
+            hacienda_core::jobs::JobStatus::Failed
+        } else {
+            status
+        },
+        parsed.filter(|_| !legacy_diff_result),
+        error.or_else(|| {
+            legacy_diff_result.then(|| "Stored job result is unavailable; request it again.".into())
+        }),
+    )
+}
+
 /// `GET /v1/jobs/{id}`
 #[utoipa::path(
     get,
@@ -197,25 +230,24 @@ pub async fn get_job_result(
         }
     }
 
-    let result = job
-        .result_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok());
+    let (status, result, error) =
+        safe_job_result(job.status, job.result_json.as_deref(), job.error);
 
     let progress = job
         .progress_json
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
     Ok(Json(JobResultResponse {
-        status: job.status,
+        status,
         result,
         progress,
-        error: job.error,
+        error,
     }))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::safe_job_result;
     use crate::{
         routes::build_router,
         state::{ApiLimits, ApiState},
@@ -232,6 +264,29 @@ mod tests {
     };
     use std::sync::Arc;
     use tower::ServiceExt;
+
+    #[test]
+    fn legacy_diff_job_result_is_not_returned_by_generic_job_endpoint() {
+        let result = r#"[{"op":"equal","text":"PRIVATE_CANARY_LEGACY_DIFF"}]"#;
+        let (status, value, error) = safe_job_result(
+            hacienda_core::jobs::JobStatus::Succeeded,
+            Some(result),
+            None,
+        );
+
+        assert_eq!(status, hacienda_core::jobs::JobStatus::Failed);
+        assert!(value.is_none());
+        assert!(!error.unwrap().contains("PRIVATE_CANARY"));
+
+        let (status, value, error) = safe_job_result(
+            hacienda_core::jobs::JobStatus::Succeeded,
+            Some(r#"[{"document_id":"synthetic"}]"#),
+            None,
+        );
+        assert_eq!(status, hacienda_core::jobs::JobStatus::Succeeded);
+        assert!(value.is_some());
+        assert!(error.is_none());
+    }
 
     /// Two principals. `DevTokenResolver` cannot be used here: it maps every token to the
     /// principal `dev-user`, so an ownership test built on it would compare a principal
