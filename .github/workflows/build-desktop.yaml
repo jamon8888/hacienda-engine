@@ -30,9 +30,10 @@ on:
       - "desktop-v*"
   pull_request:
     # Include feature bases so stacked client PRs run the native tests/builds.
-    branches: [main, 'feat/**']
+    branches: [main, 'feat/**', 'fix/calamine-advisory']
     paths:
       - "apps/hacienda-secrecy-client/**"
+      - ".github/cmake/**"
       - ".github/workflows/build-desktop.yaml"
 
 permissions:
@@ -203,6 +204,7 @@ jobs:
         working-directory: apps/hacienda-secrecy-client
         run: npx tauri build --target x86_64-apple-darwin
         env:
+          CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/.github/cmake/macos-x86_64.cmake
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
