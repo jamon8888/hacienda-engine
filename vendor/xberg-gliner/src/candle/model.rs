@@ -511,6 +511,141 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "loads the registry-pinned Fastino GLiNER2 checkpoint; set HACIENDA_NER_MODEL_DIR"]
+    fn pinned_model_detects_names_that_cross_real_tokenizer_window_boundaries() {
+        let model_dir = std::path::PathBuf::from(
+            std::env::var("HACIENDA_NER_MODEL_DIR")
+                .expect("HACIENDA_NER_MODEL_DIR must point at the verified checkpoint"),
+        );
+        let model = Gliner2Candle::from_local(&model_dir).expect("load pinned model");
+        let limits = InferenceLimits::default();
+
+        for (language, filler, name, labels) in [
+            (
+                "en",
+                "context",
+                "Carol King",
+                [
+                    "person",
+                    "organization",
+                    "location",
+                    "email",
+                    "phone",
+                    "date",
+                    "time",
+                    "money",
+                    "percent",
+                    "url",
+                ],
+            ),
+            (
+                "fr",
+                "contexte",
+                "Claire Dubois",
+                [
+                    "person",
+                    "organization",
+                    "location",
+                    "email",
+                    "phone",
+                    "date",
+                    "time",
+                    "money",
+                    "percent",
+                    "url",
+                ],
+            ),
+        ] {
+            let mut crossing = None;
+            for filler_count in 0..1_000 {
+                let (leading, middle, trailing) = if language == "en" {
+                    (
+                        "Alice Smith alice.start@example.test",
+                        "Bob Jones bob.middle@example.test",
+                        "carol.boundary@example.test Jane Doe jane.end@example.test",
+                    )
+                } else {
+                    (
+                        "Maître Élodie Martin elodie.start@example.test",
+                        "André Bernard andre.middle@example.test",
+                        "claire.boundary@example.test Jean Dupont jean.end@example.test",
+                    )
+                };
+                let text = format!(
+                    "{leading} {} {middle} {} {name} {trailing}",
+                    format!("{filler} ").repeat(480),
+                    format!("{filler} ").repeat(filler_count)
+                );
+                let encoded = crate::encode_v2(
+                    &text,
+                    &labels
+                        .iter()
+                        .map(|label| (*label).to_owned())
+                        .collect::<Vec<_>>(),
+                    &model.tokenizer,
+                    &model.splitter,
+                )
+                .expect("encode using the model tokenizer and splitter");
+                let word_costs: Vec<_> = encoded
+                    .text_positions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &start)| {
+                        encoded
+                            .text_positions
+                            .get(index + 1)
+                            .copied()
+                            .map_or(encoded.input_ids.len(), |end| end as usize)
+                            - start as usize
+                    })
+                    .collect();
+                let windows = plan_windows(
+                    &word_costs,
+                    encoded.text_positions[0] as usize,
+                    model.encoder.config.max_position_embeddings,
+                    &limits,
+                )
+                .expect("valid window plan");
+                let name_start_text = name.split_whitespace().next().unwrap().to_lowercase();
+                let Some(name_start) = encoded
+                    .words
+                    .iter()
+                    .position(|word| word.text() == name_start_text)
+                else {
+                    continue;
+                };
+                let name_end = name_start + 2;
+                if let Some(boundary) = windows
+                    .windows(2)
+                    .map(|pair| pair[0].1)
+                    .find(|&boundary| name_start < boundary && boundary < name_end)
+                {
+                    assert!(
+                        windows
+                            .iter()
+                            .any(|&(start, end)| start <= name_start && name_end <= end),
+                        "{language} phrase [{name_start}, {name_end}) crossing window boundary {boundary} is not wholly covered: {windows:?}"
+                    );
+                    eprintln!(
+                        "{language}: {filler_count} {filler} words; phrase [{name_start}, {name_end}) crosses boundary {boundary}; windows={windows:?}"
+                    );
+                    crossing = Some(text);
+                    break;
+                }
+            }
+            let text = crossing.expect("find a tokenizer-derived crossing phrase");
+            let spans = model
+                .extract_ner_bounded(&text, &labels, 0.5, &limits)
+                .unwrap_or_else(|error| panic!("{language} bounded extraction failed: {error}"));
+            assert!(
+                spans.iter().any(|span| span.text() == name),
+                "{language} crossing name was not detected: {spans:?}"
+            );
+        }
+    }
+
     #[test]
     fn window_planning_fails_closed_when_chunk_or_token_budget_is_exceeded() {
         let mut limits = InferenceLimits {

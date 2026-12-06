@@ -40,12 +40,23 @@ checkpoint file against `model-assets/registry.json` before inference. It uses t
 checkpoint installed by the Secrecy Client and contains only synthetic English and French
 data.
 
-The focused regression was extended to require detection and masking of the synthetic
-English `Carol King` and French `Claire Dubois` names placed immediately after 480
-tokenizer-split filler words, in addition to the existing boundary email canaries. It
-passed on 2026-12-06 with the registry-verified checkpoint; `model.safetensors` SHA-256:
-`0280f6f39f6012da50b6640bad438d9b7e763a1b0102094115d1b710c4dd79b6`. This proves the
-end-to-end detection and redaction at the tested near-boundary positions. The current
-test does not expose or assert the runtime tokenizer-derived window indices, so exact
-placement across the window cut still needs explicit instrumentation before claiming
-that acceptance criterion is verified.
+The focused regression now requires detection and masking of synthetic English `Carol
+King` and French `Claire Dubois` names placed across actual planned window cuts. A
+vendor unit test uses the checkpoint's private tokenizer, splitter, schema positions,
+encoder position limit, and the production `plan_windows` function to find each crossing
+in the same synthetic inputs and asserts that a planned window contains the full two-word
+name. With the default Hacienda labels, English words `[935, 937)` cross cut `936` in
+windows `[(0, 471), (464, 936), (929, 941)]`; French words `[698, 700)` cross cut `699`
+in windows `[(0, 236), (229, 469), (462, 699), (692, 704)]`. In each case the following
+window contains the complete phrase. The pinned-model vendor extraction detected both
+names, and the Hacienda pipeline regression redacted both names while retaining its
+start/middle/end canary checks. Both tests passed on 2026-12-06 using the registry-verified
+checkpoint; `model.safetensors` SHA-256 is
+`0280f6f39f6012da50b6640bad438d9b7e763a1b0102094115d1b710c4dd79b6`.
+
+Commands: `HACIENDA_NER_MODEL_DIR=<verified-checkpoint> cargo test -p xberg-gliner
+--features candle pinned_model_detects_names_that_cross_real_tokenizer_window_boundaries
+-- --ignored --nocapture` (1 passed, 294.06 s), and
+`HACIENDA_NER_MODEL_DIR=<verified-checkpoint> cargo test --locked -p hacienda-core
+--features ner-candle gliner2_bounded_windows_cover_long_synthetic_en_fr_inputs
+-- --ignored --nocapture` (1 passed, 247.24 s). These tests use only synthetic text.

@@ -1154,12 +1154,12 @@ mod tests {
         let english = format!(
             "Alice Smith alice.start@example.test {} Bob Jones bob.middle@example.test {} Carol King carol.boundary@example.test Jane Doe jane.end@example.test",
             "context ".repeat(480),
-            "context ".repeat(30),
+            "context ".repeat(449),
         );
         let french = format!(
             "Maître Élodie Martin elodie.start@example.test {} André Bernard andre.middle@example.test {} Claire Dubois claire.boundary@example.test Jean Dupont jean.end@example.test",
             "contexte ".repeat(480),
-            "contexte ".repeat(30),
+            "contexte ".repeat(211),
         );
 
         for (language, text, tail_name, raw_values) in [
@@ -1217,7 +1217,10 @@ mod tests {
                 "Claire Dubois"
             };
             assert!(
-                result.entities.iter().any(|entity| entity.text == boundary_name),
+                result
+                    .entities
+                    .iter()
+                    .any(|entity| entity.text == boundary_name),
                 "{language} name near the overlapping-window boundary was not detected"
             );
             assert!(
