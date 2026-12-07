@@ -1191,6 +1191,7 @@ function PseudonymKeyLifecycle() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [rotationSupported, setRotationSupported] = useState(false);
+  const passphraseLength = [...passphrase].length;
 
   useEffect(() => {
     void invoke("pseudonym-key-rotation-supported")
@@ -1200,7 +1201,7 @@ function PseudonymKeyLifecycle() {
 
   async function rotate(event) {
     event.preventDefault();
-    if (busy || passphrase.length < 12) return;
+    if (busy || passphraseLength < 12) return;
     setBusy(true);
     setStatus("");
     try {
@@ -1220,7 +1221,7 @@ function PseudonymKeyLifecycle() {
     try {
       setStatus(await invoke("restore-local-pseudonym-key-backup", { request: { passphrase } }));
     } catch (error) {
-      setStatus(typeof error === "string" ? error : "Key backup could not be restored; the current keyring was left unchanged.");
+      setStatus(typeof error === "string" ? error : "The restore outcome could not be confirmed. Restart Hacienda and verify the key state before retrying.");
     } finally {
       setPassphrase("");
       setBusy(false);
@@ -1240,12 +1241,10 @@ function PseudonymKeyLifecycle() {
           type="password"
           autoComplete="new-password"
           value={passphrase}
-          onChange={(event) => setPassphrase(event.target.value)}
-          minLength={12}
-          maxLength={1024}
+          onChange={(event) => setPassphrase([...event.target.value].slice(0, 1024).join(""))}
           disabled={busy}
         />
-        <button type="submit" disabled={busy || !rotationSupported || passphrase.length < 12}>
+        <button type="submit" disabled={busy || !rotationSupported || passphraseLength < 12}>
           Sauvegarder et tourner la clé
         </button>
         <button type="button" disabled={busy || !passphrase} onClick={() => void restore()}>

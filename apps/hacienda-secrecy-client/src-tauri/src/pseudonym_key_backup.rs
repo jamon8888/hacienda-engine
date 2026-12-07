@@ -199,7 +199,10 @@ fn valid_passphrase(passphrase: &str) -> bool {
 
 fn valid_key_set(active: &str, keys: &[(String, Zeroizing<[u8; KEY_BYTES]>)]) -> bool {
     let ids: std::collections::HashSet<_> = keys.iter().map(|(id, _)| id.as_str()).collect();
-    valid_id(active) && ids.len() == keys.len() && ids.contains(active)
+    valid_id(active)
+        && ids.len() == keys.len()
+        && ids.contains(active)
+        && ids.iter().all(|id| valid_id(id))
 }
 
 #[cfg(test)]
@@ -287,6 +290,18 @@ mod tests {
                 "synthetic passphrase"
             ),
             Err(BackupError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_retired_key_id_before_encryption() {
+        let keys = vec![
+            ("local".to_owned(), Zeroizing::new([1_u8; KEY_BYTES])),
+            ("retired-key".to_owned(), Zeroizing::new([2_u8; KEY_BYTES])),
+        ];
+        assert!(matches!(
+            encrypt("vault-synthetic", "local", &keys, "synthetic passphrase"),
+            Err(BackupError::InvalidKeySet)
         ));
     }
 }

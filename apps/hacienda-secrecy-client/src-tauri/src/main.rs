@@ -211,6 +211,7 @@ const LOCAL_KEYRING_SERVICE: &str = "org.hacienda.secrecy-client";
 const LOCAL_KEYRING_USER: &str = "local-full-pseudonym-key-v1";
 const LOCAL_KEYRING_MANIFEST: &str = "local-full-pseudonym-key-manifest-v1";
 const LOCAL_KEYRING_ROTATION_STATE: &str = "local-full-pseudonym-key-rotation-state-v1";
+const LOCAL_KEYRING_RESTORE_STATE: &str = "local-full-pseudonym-key-restore-state-v1";
 const LOCAL_KEY_INIT_LOCK_FILE: &str = "local-key-initialization.lock";
 const LOCAL_KEYRING_MUTATION_LOCK_FILE: &str = "org.hacienda.secrecy-client-keyring.lock";
 /// Upper bound on waiting for another launch to release the initialization lock.
@@ -524,6 +525,14 @@ impl OsCredentialKeyStore {
             });
         }
         manifestless_key_state(rotation_state.as_deref())?;
+        let restore_state_entry =
+            keyring::Entry::new(LOCAL_KEYRING_SERVICE, LOCAL_KEYRING_RESTORE_STATE)
+                .map_err(|_| VaultError::Locked)?;
+        match restore_state_entry.get_secret() {
+            Ok(_) => return Err(VaultError::IncompleteKeySet),
+            Err(keyring::Error::NoEntry) => {}
+            Err(_) => return Err(VaultError::Locked),
+        }
         let key = load_or_create_key(self.0.as_deref(), legacy_io, |secret| {
             legacy_entry
                 .set_secret(secret)
@@ -612,6 +621,13 @@ impl OsCredentialKeyStore {
             Err(keyring::Error::NoEntry) => None,
             Err(_) => return Err(KeyLifecycleError::Unavailable),
         };
+        let restore_state_entry =
+            keyring::Entry::new(LOCAL_KEYRING_SERVICE, LOCAL_KEYRING_RESTORE_STATE)
+                .map_err(|_| KeyLifecycleError::Unavailable)?;
+        match restore_state_entry.get_secret() {
+            Ok(_) | Err(keyring::Error::NoEntry) => {}
+            Err(_) => return Err(KeyLifecycleError::Unavailable),
+        }
         let manifest_entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, LOCAL_KEYRING_MANIFEST)
             .map_err(|_| KeyLifecycleError::Unavailable)?;
         let current_manifest = match manifest_entry.get_secret() {
@@ -663,12 +679,16 @@ impl OsCredentialKeyStore {
             restored,
         )?;
         if keys.active != "local" || keys.keys.keys().any(|id| id != "local") {
-            self.write_rotation_state(&keys.active)?;
+            if rotation_state.is_none() && current_manifest.is_none() {
+                restore_state_entry
+                    .set_secret(keys.active.as_bytes())
+                    .map_err(|_| KeyLifecycleError::Unavailable)?;
+            }
         }
         for (id, key) in &keys.keys {
             let entry = keyring::Entry::new(LOCAL_KEYRING_SERVICE, &keyring_user_for_key(id))
                 .map_err(|_| KeyLifecycleError::Unavailable)?;
-            match entry.get_secret() {
+            match entry.get_secret().map(Zeroizing::new) {
                 Ok(existing) if existing.as_slice() == key.as_ref() => continue,
                 Ok(_) => return Err(KeyLifecycleError::AlreadyConfigured),
                 Err(keyring::Error::NoEntry) => entry
@@ -678,6 +698,10 @@ impl OsCredentialKeyStore {
             }
         }
         self.write_manifest(&keys)?;
+        if rotation_state.is_none() && keys.active != "local" {
+            self.write_rotation_state(&keys.active)?;
+        }
+        let _ = restore_state_entry.delete_credential();
         Ok(())
     }
 
@@ -883,10 +907,9 @@ fn backup_matches_keyset(
 /// path after the open: the lock is bound to the descriptor opened here, not to
 /// whatever the name resolves to later.
 ///
-/// The global lock lives in `temp_dir()`, which must resolve consistently for
-/// Hacienda processes sharing this user's OS credential store. If an operator
-/// deliberately runs the same user under isolated temporary directories, those
-/// processes do not share the advisory lock; they should not run concurrently.
+/// The keyring lock lives in a private per-user state directory shared by
+/// Hacienda processes that use this OS account. Processes with isolated user
+/// state directories must not mutate the shared keyring concurrently.
 struct KeyInitializationLock {
     file: std::fs::File,
 }
@@ -907,8 +930,31 @@ impl KeyInitializationLock {
     }
 
     fn acquire_keyring_with(timeout: Duration, poll: Duration) -> Result<Self, VaultError> {
+        #[cfg(unix)]
+        let parent = env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+            .ok_or(VaultError::StorageUnavailable)?
+            .join("hacienda-secrecy-client");
+        #[cfg(windows)]
+        let parent = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .ok_or(VaultError::StorageUnavailable)?
+            .join("Hacienda/Secrecy Client");
+        #[cfg(not(any(unix, windows)))]
+        let parent = env::temp_dir();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&parent)
+                .map_err(|_| VaultError::StorageUnavailable)?;
+        }
         Self::acquire_path_with(
-            &env::temp_dir().join(LOCAL_KEYRING_MUTATION_LOCK_FILE),
+            &parent.join(LOCAL_KEYRING_MUTATION_LOCK_FILE),
             timeout,
             poll,
         )
@@ -1137,6 +1183,43 @@ mod local_key_store_tests {
             merge_restored_keys(HashMap::new(), None, Some("k0123456789abcde"), stale),
             Err(KeyLifecycleError::StateChanged)
         ));
+    }
+
+    #[test]
+    fn incomplete_restore_state_does_not_block_a_new_backup_choice() {
+        assert_eq!(restore_expected_active(None, None), None);
+        assert_eq!(
+            restore_expected_active(None, Some("k1123456789abcde")),
+            Some("k1123456789abcde")
+        );
+    }
+
+    #[test]
+    fn search_aliases_include_active_and_retired_key_tokens() {
+        let keys = rotated_keyset(&LocalPseudonymKeySet::legacy(Zeroizing::new(
+            [7_u8; KEY_BYTES],
+        )))
+        .unwrap();
+        let active = Pseudonymiser::new(
+            &LocalKeyResolver(keys.clone()),
+            &TenantId::default_tenant(),
+            &keys.retired_ids().unwrap(),
+        )
+        .unwrap()
+        .token(&PiiCategory::Email, "synthetic@example.test")
+        .unwrap();
+        let aliases = local_search_aliases(&keys, "synthetic@example.test", &active).unwrap();
+        let retired = Pseudonymiser::with_active(
+            &LocalKeyResolver(keys.clone()),
+            &TenantId::default_tenant(),
+            KeyId::new("local").unwrap(),
+            &[],
+        )
+        .unwrap()
+        .token(&PiiCategory::Email, "synthetic@example.test")
+        .unwrap();
+        assert!(aliases.contains(&active));
+        assert!(aliases.contains(&retired));
     }
 
     #[test]
@@ -1898,6 +1981,89 @@ fn configured_document_runtime(
     Ok((facade, issuer))
 }
 
+fn local_search_aliases(
+    keys: &LocalPseudonymKeySet,
+    query: &str,
+    active_alias: &str,
+) -> Result<Vec<String>, String> {
+    let resolver = LocalKeyResolver(keys.clone());
+    let tenant = TenantId::default_tenant();
+    let mut ids = keys
+        .keys
+        .keys()
+        .filter(|id| *id != &keys.active)
+        .cloned()
+        .collect::<Vec<_>>();
+    ids.sort();
+    let mut aliases = vec![active_alias.to_owned()];
+    for id in ids {
+        let id =
+            KeyId::new(&id).map_err(|_| "LocalFull pseudonym keys are unavailable".to_owned())?;
+        let pseudonymiser = Pseudonymiser::with_active(&resolver, &tenant, id, &[])
+            .map_err(|_| "LocalFull pseudonym keys are unavailable".to_owned())?;
+        for category in [
+            PiiCategory::Email,
+            PiiCategory::PhoneNumber,
+            PiiCategory::Address,
+            PiiCategory::Ssn,
+            PiiCategory::PassportNumber,
+            PiiCategory::DriversLicense,
+            PiiCategory::EuVat,
+            PiiCategory::FrNir,
+            PiiCategory::FrSiren,
+            PiiCategory::FrSiret,
+            PiiCategory::NationalId,
+            PiiCategory::TaxId,
+            PiiCategory::CreditCard,
+            PiiCategory::Iban,
+            PiiCategory::BankAccount,
+            PiiCategory::RoutingNumber,
+            PiiCategory::SwiftBic,
+            PiiCategory::CryptoWallet,
+            PiiCategory::MedicalRecordNumber,
+            PiiCategory::HealthPlanNumber,
+            PiiCategory::Diagnosis,
+            PiiCategory::Medication,
+            PiiCategory::Username,
+            PiiCategory::Password,
+            PiiCategory::ApiKey,
+            PiiCategory::SecretToken,
+            PiiCategory::JwtToken,
+            PiiCategory::IpAddress,
+            PiiCategory::MacAddress,
+            PiiCategory::Url,
+            PiiCategory::LicensePlate,
+            PiiCategory::VehicleVin,
+            PiiCategory::DateOfBirth,
+            PiiCategory::FullName,
+            PiiCategory::Person,
+            PiiCategory::Organization,
+            PiiCategory::FirstName,
+            PiiCategory::MiddleName,
+            PiiCategory::LastName,
+            PiiCategory::StreetAddress,
+            PiiCategory::City,
+            PiiCategory::StateOrRegion,
+            PiiCategory::PostalCode,
+            PiiCategory::Country,
+            PiiCategory::GovernmentId,
+            PiiCategory::PaymentCard,
+            PiiCategory::CardExpiry,
+            PiiCategory::CardCvv,
+        ] {
+            if !active_alias.contains(&format!("[{}:", category).to_uppercase()) {
+                continue;
+            }
+            if let Ok(alias) = pseudonymiser.token(&category, query) {
+                aliases.push(alias);
+            }
+        }
+    }
+    aliases.sort();
+    aliases.dedup();
+    Ok(aliases)
+}
+
 fn validate_bundled_tessdata_dir(path: &Path) -> Result<(), String> {
     for language in ["eng", "fra"] {
         if !path.join(format!("{language}.traineddata")).is_file() {
@@ -1939,6 +2105,7 @@ struct LocalRuntimeParts {
     issuer: Arc<TrustedEditorRevisionIssuer>,
     backend: Backend,
     store: Arc<LanceDbStore>,
+    keys: LocalPseudonymKeySet,
 }
 
 #[derive(Clone)]
@@ -1959,16 +2126,17 @@ impl LocalFullRuntime {
         let root = self.root.clone();
         let parts = self
             .parts
-            .get_or_try_init(|| async move {
+            .get_or_try_init(|| async {
                 let runtime_root = root.clone();
-                let (facade, issuer) = tokio::task::spawn_blocking(move || {
+                let (facade, issuer, keys) = tokio::task::spawn_blocking(move || {
                     let keys = OsCredentialKeyStore(Some(runtime_root.clone()))
                         .load_or_create()
                         .map_err(|error| match error {
                             VaultError::ExistingDataWithoutKey | VaultError::IncompleteKeySet => "LocalFull key state is incomplete; restore a verified backup matching the last rotation".to_owned(),
                             _ => "LocalFull pseudonym vault is unavailable".to_owned(),
                         })?;
-                    configured_document_runtime(&keys, &runtime_root)
+                    let (facade, issuer) = configured_document_runtime(&keys, &runtime_root)?;
+                    Ok::<_, String>((facade, issuer, keys))
                 })
                 .await
                 .map_err(|_| "LocalFull document runtime initialization failed".to_owned())??;
@@ -1993,6 +2161,7 @@ impl LocalFullRuntime {
                     issuer: Arc::new(issuer),
                     backend,
                     store: Arc::new(store),
+                    keys,
                 }))
             })
             .await?;
@@ -2014,6 +2183,7 @@ struct LocalFullDocumentService {
     embedding_ready: bool,
     audit: Arc<dyn AuditStore>,
     facade: Arc<hacienda_core::HaciendaFacade>,
+    keys: LocalPseudonymKeySet,
     issuer: Arc<TrustedEditorRevisionIssuer>,
     vault: Option<Arc<tokio::sync::Mutex<VaultIntegration>>>,
     documents: HashMap<String, StoredLocalDocument>,
@@ -2038,6 +2208,7 @@ impl LocalFullDocumentService {
         vault: Option<Arc<tokio::sync::Mutex<VaultIntegration>>>,
     ) -> Result<Self, String> {
         let facade = Arc::clone(&parts.facade);
+        let keys = parts.keys.clone();
         let issuer = Arc::clone(&parts.issuer);
         let backend = parts.backend.clone();
         let store = Arc::clone(&parts.store);
@@ -2133,6 +2304,7 @@ impl LocalFullDocumentService {
             embedding_ready: false,
             audit,
             facade,
+            keys,
             issuer,
             vault,
             documents,
@@ -2534,6 +2706,7 @@ impl LocalFullDocumentService {
             return Err("Activate the local multilingual retrieval model first".to_owned());
         }
         let tokenized_query = self.redact_local_text(&request.query).await?;
+        let search_queries = local_search_aliases(&self.keys, &request.query, &tokenized_query)?;
         let query_vector = self
             .embedder
             .as_ref()
@@ -2548,38 +2721,41 @@ impl LocalFullDocumentService {
             .backend
             .collection_name(LOCAL_EMBEDDING_COLLECTION)
             .map_err(|_| "Local search collection is unavailable".to_owned())?;
-        let output = self
-            .store
-            .retrieve(
-                &collection,
-                &RetrieveQuery {
-                    mode: RetrieveMode::Hybrid,
-                    query_text: Some(tokenized_query),
-                    query_vector: Some(query_vector),
-                    top_k: 8,
-                    filter: None,
-                    candidate_multiplier: Some(4),
-                    group_by_document: true,
-                    include_content: true,
-                    include_document: true,
-                    ..RetrieveQuery::vector(8)
-                },
-            )
-            .await
-            .map_err(|_| "Local hybrid search failed closed".to_owned())?;
+        let mut chunks = Vec::new();
+        for query_text in search_queries {
+            let output = self
+                .store
+                .retrieve(
+                    &collection,
+                    &RetrieveQuery {
+                        mode: RetrieveMode::Hybrid,
+                        query_text: Some(query_text),
+                        query_vector: Some(query_vector.clone()),
+                        top_k: 8,
+                        filter: None,
+                        candidate_multiplier: Some(4),
+                        group_by_document: true,
+                        include_content: true,
+                        include_document: true,
+                        ..RetrieveQuery::vector(8)
+                    },
+                )
+                .await
+                .map_err(|_| "Local hybrid search failed closed".to_owned())?;
+            chunks.extend(output.chunks);
+        }
         let active_chunk_ids: HashSet<_> = self
             .documents
             .values()
             .flat_map(|stored| stored.backend_document.chunks())
             .filter_map(|chunk| chunk.external_id.as_deref())
             .collect();
-        let mut results = Vec::with_capacity(output.chunks.len());
-        for chunk in output.chunks {
-            if !chunk
-                .external_id
-                .as_deref()
-                .is_some_and(|external_id| active_chunk_ids.contains(external_id))
-            {
+        let mut seen = HashSet::new();
+        let mut results = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if !chunk.external_id.as_deref().is_some_and(|external_id| {
+                active_chunk_ids.contains(external_id) && seen.insert(external_id.to_owned())
+            }) {
                 continue;
             }
             let Some(content) = chunk.content else {
@@ -4421,30 +4597,33 @@ async fn rotate_local_pseudonym_key(
     if !cfg!(unix) {
         return Err("Key rotation is disabled because durable backup directory synchronization is unavailable on this platform.".to_owned());
     }
-    let passphrase = Zeroizing::new(request.passphrase);
+    let passphrase = Arc::new(Zeroizing::new(request.passphrase));
     if !(12..=1024).contains(&passphrase.chars().count()) {
         return Err("Use a backup passphrase between 12 and 1024 characters.".to_owned());
     }
-    let store = OsCredentialKeyStore(Some(state.root.clone()));
-    let keys = store.load_or_create().map_err(|error| match error {
-        VaultError::ExistingDataWithoutKey | VaultError::IncompleteKeySet => "The key state is incomplete while local data exists. Restore a verified backup matching the last rotation; no replacement key was created.".to_owned(),
-        _ => "The LocalFull keyring is unavailable; no key was rotated.".to_owned(),
-    })?;
-    let vault_id = local_pseudonym_backup_vault_id(&state.root)?;
-    let mut expected_ids: Vec<_> = keys.keys.keys().cloned().collect();
-    expected_ids.sort();
-    let next = rotated_keyset(&keys).map_err(|_| {
-        "Could not prepare a new pseudonym key; the active key was not changed.".to_owned()
-    })?;
-    let mut encrypted =
-        pseudonym_key_backup::encrypt(&vault_id, &next.active, &next.backup_entries(), &passphrase)
+    let root = state.root.clone();
+    let passphrase_for_encrypt = Arc::clone(&passphrase);
+    let (store, keys, vault_id, next, expected_ids, encrypted) = tokio::task::spawn_blocking(move || {
+        let store = OsCredentialKeyStore(Some(root.clone()));
+        let keys = store.load_or_create().map_err(|error| match error {
+            VaultError::ExistingDataWithoutKey | VaultError::IncompleteKeySet => "The key state is incomplete while local data exists. Restore a verified backup matching the last rotation; no replacement key was created.".to_owned(),
+            _ => "The LocalFull keyring is unavailable; no key was rotated.".to_owned(),
+        })?;
+        let vault_id = local_pseudonym_backup_vault_id(&root)?;
+        let mut expected_ids: Vec<_> = keys.keys.keys().cloned().collect();
+        expected_ids.sort();
+        let next = rotated_keyset(&keys).map_err(|_| "Could not prepare a new pseudonym key; the active key was not changed.".to_owned())?;
+        let encrypted = pseudonym_key_backup::encrypt(&vault_id, &next.active, &next.backup_entries(), &passphrase_for_encrypt)
             .map_err(|error| format_backup_error(error).to_owned())?;
+        Ok::<_, String>((store, keys, vault_id, next, expected_ids, encrypted))
+    }).await.map_err(|_| "Key rotation preparation failed.".to_owned())??;
     let Some(destination) = rfd::AsyncFileDialog::new()
         .add_filter("Hacienda pseudonym key backup", &["hckey"])
         .set_file_name("hacienda-pseudonym-keys.hckey")
         .save_file()
         .await
     else {
+        let mut encrypted = encrypted;
         encrypted.zeroize();
         return Err("Backup cancelled; the active key was not changed.".to_owned());
     };
@@ -4456,38 +4635,52 @@ async fn rotate_local_pseudonym_key(
         options.mode(0o600);
     }
     let path = destination.path().to_path_buf();
-    let mut file = options.open(&path).map_err(|_| "Could not create a new backup file at that location; the active key was not changed. Choose a new filename and retry.".to_owned())?;
+    let encrypted_len = encrypted.len();
+    let encrypted = Zeroizing::new(encrypted);
+    let (path, mut file) = tokio::task::spawn_blocking(move || options.open(&path).map(|file| (path, file)))
+        .await.map_err(|_| "Could not create a new backup file at that location; the active key was not changed. Choose a new filename and retry.".to_owned())?
+        .map_err(|_| "Could not create a new backup file at that location; the active key was not changed. Choose a new filename and retry.".to_owned())?;
     use std::io::{Read, Seek, SeekFrom, Write};
-    let write_result = (|| -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let write_result = tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, Zeroizing<Vec<u8>>)> {
         file.write_all(&encrypted)?;
         file.sync_all()?;
         file.seek(SeekFrom::Start(0))?;
-        let mut readback = Zeroizing::new(Vec::with_capacity(encrypted.len()));
+        let mut readback = Zeroizing::new(Vec::with_capacity(encrypted_len));
         file.read_to_end(&mut readback)?;
-        Ok(readback)
-    })();
-    encrypted.zeroize();
-    let readback = write_result.map_err(|_| {
+        Ok((file, readback))
+    }).await.map_err(|_| "Could not verify the encrypted backup file; the active key was not changed. Choose a new filename and retry.".to_owned())?;
+    let (file, readback) = write_result.map_err(|_| {
         let _ = std::fs::remove_file(&path);
         "Could not verify the encrypted backup file; the active key was not changed. Choose a new filename and retry.".to_owned()
     })?;
-    let verified = pseudonym_key_backup::decrypt(&readback, &passphrase).map_err(|_| {
-        "The written backup failed encryption verification; the active key was not changed."
-            .to_owned()
-    })?;
+    let verified =
+        tokio::task::spawn_blocking(move || pseudonym_key_backup::decrypt(&readback, &passphrase))
+            .await
+            .map_err(|_| {
+                "The written backup failed encryption verification; the active key was not changed."
+                    .to_owned()
+            })?
+            .map_err(|_| {
+                "The written backup failed encryption verification; the active key was not changed."
+                    .to_owned()
+            })?;
     if !backup_matches_keyset(&verified, &vault_id, &next) {
         return Err("The written backup does not match the pending key set; the active key was not changed.".to_owned());
     }
-    let result = backup_durability::commit_after_sync(&path, || {
-        store.commit_rotation(&next, &keys.active, &expected_ids)
-    })
-    .map_err(|_| {
+    let success_key_id = next.active.clone();
+    let expected_active = keys.active.clone();
+    let result = tokio::task::spawn_blocking(move || backup_durability::commit_after_sync(&path, || {
+        store.commit_rotation(&next, &expected_active, &expected_ids)
+    })).await.map_err(|_| {
+        "The keyring commit outcome could not be confirmed. Restart Hacienda and verify the active key state before retrying.".to_owned()
+    })?.map_err(|_| {
         "The backup file could not be durably recorded in its directory; rotation was not applied. Choose a local disk destination and retry.".to_owned()
     })?;
+    drop(file);
     match result {
-        Ok(()) => Ok(format!("Encrypted backup created. Key {} is active after you restart Hacienda.", next.active)),
+        Ok(()) => Ok(format!("Encrypted backup created. Key {} is active after you restart Hacienda.", success_key_id)),
         Err(KeyLifecycleError::StateChanged) => Err("Another process changed the key set. The encrypted backup was created, but rotation was not applied; restart and retry.".to_owned()),
-        Err(KeyLifecycleError::ManifestUncertain) => Err("The backup is durable, but the keyring may have committed the new active key. Restart Hacienda and verify the active key state before retrying.".to_owned()),
+        Err(KeyLifecycleError::ManifestUncertain) => Err("The backup is durable, but the keyring may have committed the new active key. Restart Hacienda and verify the active key state. If restart reports an incomplete key set, restore the backup created by this attempt before retrying.".to_owned()),
         Err(_) => Err("The encrypted backup was created, but key rotation did not complete. The previous active key remains in use unless the keyring committed the update; restart Hacienda before continuing.".to_owned()),
     }
 }
@@ -4513,50 +4706,42 @@ async fn restore_local_pseudonym_key_backup(
         return Err("No backup file was selected; no key was restored.".to_owned());
     };
     let path = source.path().to_path_buf();
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = options
-        .open(&path)
-        .map_err(|_| "The selected backup is unavailable or corrupt.".to_owned())?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| "The selected backup is unavailable or corrupt.".to_owned())?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.len() > pseudonym_key_backup::MAX_BACKUP_BYTES as u64
-    {
-        return Err("The selected backup is not a valid key backup file.".to_owned());
-    }
-    use std::io::Read;
-    let mut encrypted = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
-    file.take((pseudonym_key_backup::MAX_BACKUP_BYTES + 1) as u64)
-        .read_to_end(&mut encrypted)
-        .map_err(|_| "The selected backup is unavailable or corrupt.".to_owned())?;
-    if encrypted.len() > pseudonym_key_backup::MAX_BACKUP_BYTES {
-        return Err("The selected backup is too large.".to_owned());
-    }
-    let restored = pseudonym_key_backup::decrypt(&encrypted, &passphrase)
-        .map_err(|error| format_backup_error(error).to_owned())?;
-    let vault_id = local_pseudonym_backup_vault_id(&state.root)?;
-    if restored.vault_id != vault_id {
-        return Err(
-            "This backup belongs to a different local vault; no key was restored.".to_owned(),
-        );
-    }
-    OsCredentialKeyStore(Some(state.root.clone()))
-        .restore(restored)
-        .map_err(|error| restore_error_message(error).to_owned())?;
+    let root = state.root.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = options.open(&path).map_err(|_| "The selected backup is unavailable or corrupt.".to_owned())?;
+        let metadata = file.metadata().map_err(|_| "The selected backup is unavailable or corrupt.".to_owned())?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > pseudonym_key_backup::MAX_BACKUP_BYTES as u64 {
+            return Err("The selected backup is not a valid key backup file.".to_owned());
+        }
+        use std::io::Read;
+        let mut encrypted = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
+        file.take((pseudonym_key_backup::MAX_BACKUP_BYTES + 1) as u64).read_to_end(&mut encrypted)
+            .map_err(|_| "The selected backup is unavailable or corrupt.".to_owned())?;
+        if encrypted.len() > pseudonym_key_backup::MAX_BACKUP_BYTES {
+            return Err("The selected backup is too large.".to_owned());
+        }
+        let restored = pseudonym_key_backup::decrypt(&encrypted, &passphrase)
+            .map_err(|error| format_backup_error(error).to_owned())?;
+        let vault_id = local_pseudonym_backup_vault_id(&root)?;
+        if restored.vault_id != vault_id {
+            return Err("This backup belongs to a different local vault; no key was restored.".to_owned());
+        }
+        OsCredentialKeyStore(Some(root)).restore(restored)
+            .map_err(|error| restore_error_message(error).to_owned())
+    }).await.map_err(|_| "Key restore failed before its outcome could be confirmed; restart Hacienda and verify the key state before retrying.".to_owned())??;
     Ok("Pseudonym keys restored to the OS keyring. Restart Hacienda to use them; the SQLite vault key is separate and was not restored.".to_owned())
 }
 
