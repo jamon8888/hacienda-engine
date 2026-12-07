@@ -36,6 +36,9 @@ pub trait DocumentVersionStore: Send + Sync {
     /// creating a version for the same `document_id` — a UUID the caller supplies, not
     /// one the store assigns, so a collision is entirely plausible — get independent
     /// version sequences starting at 1, never sharing or racing over one sequence.
+    ///
+    /// `protected` MUST be Some(true) for protected writes or Some(false) for generic writes.
+    /// None is rejected — every new version must have an explicit protection class.
     async fn create_version(
         &self,
         tenant: &TenantId,
@@ -43,7 +46,7 @@ pub trait DocumentVersionStore: Send + Sync {
         content_hash: &str,
         content: &str,
         entities_json: Value,
-        protected: bool,
+        protected: Option<bool>,
     ) -> Result<i64, VersionError>;
 
     /// List all versions for `document_id` belonging to `tenant`, newest first. A
@@ -75,8 +78,9 @@ pub struct DocumentVersion {
     pub content_hash: String,
     pub content: String,
     pub entities_json: Value,
-    /// Whether this version was created through the protected processing profile.
-    pub protected: bool,
+    /// Protection class: Some(true) = protected, Some(false) = generic, None = unclassified (legacy).
+    /// Unclassified versions are excluded from all queries (fail closed).
+    pub protected: Option<bool>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -101,8 +105,15 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
         content_hash: &str,
         content: &str,
         entities_json: Value,
-        protected: bool,
+        protected: Option<bool>,
     ) -> Result<i64, VersionError> {
+        // Every new write MUST have an explicit protection class.
+        let protected = protected.ok_or_else(|| {
+            VersionError::Database(sqlx::Error::Protocol(
+                "protection class (protected) must be explicitly set for new versions".into(),
+            ))
+        })?;
+
         let tenant_id = tenant.as_str();
         let mut tx = self.pool.begin().await?;
 
@@ -130,10 +141,11 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
         // Scoped to this tenant's own versions: two tenants racing to create the first
         // version of the same document_id must each start their own sequence at 1, not
         // observe (and idempotently short-circuit against) the other tenant's version.
+        // Unclassified (NULL) rows are excluded from the idempotency check.
         let existing = sqlx::query(
             r#"
             SELECT version_sequence, content_hash, protected FROM document_versions
-            WHERE document_id = $1 AND tenant_id = $2
+            WHERE document_id = $1 AND tenant_id = $2 AND protected IS NOT NULL
             ORDER BY version_sequence DESC
             LIMIT 1
             "#,
@@ -145,7 +157,7 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
 
         if let Some(row) = &existing {
             if row.try_get::<String, _>("content_hash")? == content_hash
-                && row.try_get::<bool, _>("protected")? == protected
+                && row.try_get::<Option<bool>, _>("protected")? == Some(protected)
             {
                 tx.commit().await?;
                 return Ok(row.try_get("version_sequence")?);
@@ -188,11 +200,12 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
         tenant: &TenantId,
         document_id: Uuid,
     ) -> Result<Vec<DocumentVersion>, VersionError> {
+        // Exclude unclassified (NULL) rows — fail closed for legacy content.
         let rows = sqlx::query(
             r#"
             SELECT id, document_id, version_sequence, content_hash, content, entities_json, protected, created_at
             FROM document_versions
-            WHERE document_id = $1 AND tenant_id = $2
+            WHERE document_id = $1 AND tenant_id = $2 AND protected IS NOT NULL
             ORDER BY version_sequence DESC
             "#
         )
@@ -224,11 +237,12 @@ impl DocumentVersionStore for PostgresDocumentVersionStore {
         document_id: Uuid,
         version_sequence: i64,
     ) -> Result<Option<DocumentVersion>, VersionError> {
+        // Exclude unclassified (NULL) rows — fail closed for legacy content.
         let row = sqlx::query(
             r#"
             SELECT id, document_id, version_sequence, content_hash, content, entities_json, protected, created_at
             FROM document_versions
-            WHERE document_id = $1 AND version_sequence = $2 AND tenant_id = $3
+            WHERE document_id = $1 AND version_sequence = $2 AND tenant_id = $3 AND protected IS NOT NULL
             "#
         )
         .bind(document_id)
@@ -343,7 +357,7 @@ mod tests {
                     "hash-1",
                     "redacted content v1",
                     json!([]),
-                    false,
+                    Some(false),
                 )
                 .await
                 .expect("create_version failed");
@@ -354,7 +368,7 @@ mod tests {
                     "hash-2",
                     "redacted content v2",
                     json!([{"type": "EMAIL", "start": 0, "end": 5}]),
-                    false,
+                    Some(false),
                 )
                 .await
                 .expect("create_version failed");
@@ -369,7 +383,7 @@ mod tests {
                     "hash-2",
                     "redacted content v2",
                     json!([{"type": "EMAIL", "start": 0, "end": 5}]),
-                    false,
+                    Some(false),
                 )
                 .await
                 .expect("create_version failed");
@@ -398,7 +412,7 @@ mod tests {
                     "hash-2",
                     "redacted content v2",
                     json!([{"type": "EMAIL", "start": 0, "end": 5}]),
-                    true,
+                    Some(true),
                 )
                 .await
                 .expect("protected classification must create a version");
@@ -408,8 +422,8 @@ mod tests {
                 .await
                 .expect("get_version failed")
                 .expect("protected version must exist");
-            assert!(protected.protected);
-            assert!(!versions[0].protected);
+            assert_eq!(protected.protected, Some(true));
+            assert_eq!(versions[0].protected, Some(false));
         });
     }
 
@@ -432,7 +446,7 @@ mod tests {
                             &format!("hash-{i}"),
                             &format!("content-{i}"),
                             json!([]),
-                            false,
+                            Some(false),
                         )
                         .await
                 }));
@@ -477,7 +491,14 @@ mod tests {
             let document_id = Uuid::new_v4();
 
             store
-                .create_version(&t(), document_id, "hash-1", "content", json!([]), false)
+                .create_version(
+                    &t(),
+                    document_id,
+                    "hash-1",
+                    "content",
+                    json!([]),
+                    Some(false),
+                )
                 .await
                 .expect("create_version failed");
 
@@ -520,7 +541,7 @@ mod tests {
                     "hash-a-1",
                     "tenant a content",
                     json!([]),
-                    false,
+                    Some(false),
                 )
                 .await
                 .expect("tenant a create_version failed");
@@ -531,7 +552,7 @@ mod tests {
                     "hash-b-1",
                     "tenant b content",
                     json!([]),
-                    false,
+                    Some(false),
                 )
                 .await
                 .expect("tenant b create_version failed");
@@ -552,6 +573,183 @@ mod tests {
                 .expect("get_version failed")
                 .expect("tenant b version must exist");
             assert_eq!(b_version.content, "tenant b content");
+        });
+    }
+
+    /// Migration 0013: unclassified (NULL protected) legacy rows are excluded from queries.
+    #[test]
+    #[ignore]
+    fn migration_0013_unclassified_legacy_rows_are_excluded_from_list_and_get() {
+        test_support::block_on_shared(async {
+            let pool = test_support::shared().await.pool();
+            let store = PostgresDocumentVersionStore::new(pool.clone());
+            test_support::ensure_tenant(&pool, &t()).await;
+            let document_id = Uuid::new_v4();
+
+            // Simulate a legacy row created before migration 0013 (protected IS NULL)
+            sqlx::query(
+                r#"
+                INSERT INTO document_versions (document_id, tenant_id, version_sequence, content_hash, content, entities_json, protected, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, NULL, now())
+                "#,
+            )
+            .bind(document_id)
+            .bind(t().as_str())
+            .bind(1)
+            .bind("legacy-hash")
+            .bind("legacy content")
+            .bind(json!([{"category": "person", "text": "PRIVATE_LEGACY"}]))
+            .execute(&pool)
+            .await
+            .expect("insert legacy row");
+
+            // list_versions must exclude unclassified rows
+            let versions = store
+                .list_versions(&t(), document_id)
+                .await
+                .expect("list_versions failed");
+            assert!(
+                versions.is_empty(),
+                "unclassified legacy rows must not appear in list_versions"
+            );
+
+            // get_version must return None for unclassified rows (fail closed)
+            let version = store
+                .get_version(&t(), document_id, 1)
+                .await
+                .expect("get_version failed");
+            assert!(
+                version.is_none(),
+                "unclassified legacy rows must not be returned by get_version"
+            );
+
+            // Now create a classified version — it should be visible
+            let v2 = store
+                .create_version(
+                    &t(),
+                    document_id,
+                    "new-hash",
+                    "new content",
+                    json!([]),
+                    Some(false),
+                )
+                .await
+                .expect("create_version failed");
+            assert_eq!(v2, 2); // sequence continues from legacy
+
+            let versions = store
+                .list_versions(&t(), document_id)
+                .await
+                .expect("list_versions failed");
+            assert_eq!(versions.len(), 1, "only classified versions appear");
+            assert_eq!(versions[0].version_sequence, 2);
+            assert_eq!(versions[0].protected, Some(false));
+        });
+    }
+
+    /// Migration 0013: create_version rejects None (unclassified) for new writes.
+    #[test]
+    #[ignore]
+    fn create_version_rejects_none_protected() {
+        test_support::block_on_shared(async {
+            let store = test_store().await;
+            let document_id = Uuid::new_v4();
+
+            let err = store
+                .create_version(
+                    &t(),
+                    document_id,
+                    "hash-1",
+                    "content",
+                    json!([]),
+                    None, // Must be Some(true) or Some(false)
+                )
+                .await
+                .expect_err("create_version with None must fail");
+
+            match err {
+                VersionError::Database(sqlx::Error::Protocol(msg)) => {
+                    assert!(
+                        msg.contains("protection class"),
+                        "error must mention protection class: {msg}"
+                    );
+                }
+                other => panic!("expected Protocol error about protection class, got: {other:?}"),
+            }
+        });
+    }
+
+    /// Migration 0013: idempotency check ignores unclassified rows.
+    #[test]
+    #[ignore]
+    fn idempotency_ignores_unclassified_rows() {
+        test_support::block_on_shared(async {
+            let pool = test_support::shared().await.pool();
+            let store = PostgresDocumentVersionStore::new(pool.clone());
+            test_support::ensure_tenant(&pool, &t()).await;
+            let document_id = Uuid::new_v4();
+
+            // Legacy unclassified row with same content hash
+            sqlx::query(
+                r#"
+                INSERT INTO document_versions (document_id, tenant_id, version_sequence, content_hash, content, entities_json, protected, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, NULL, now())
+                "#,
+            )
+            .bind(document_id)
+            .bind(t().as_str())
+            .bind(1)
+            .bind("same-hash")
+            .bind("legacy content")
+            .bind(json!([{"category": "person"}]))
+            .execute(&pool)
+            .await
+            .expect("insert legacy row");
+
+            // Creating a new classified version with same hash must create a new version (not idempotent with unclassified)
+            let v2 = store
+                .create_version(
+                    &t(),
+                    document_id,
+                    "same-hash",
+                    "legacy content",
+                    json!([]),
+                    Some(false),
+                )
+                .await
+                .expect("create_version failed");
+            assert_eq!(
+                v2, 2,
+                "new classified version gets next sequence, ignoring unclassified"
+            );
+
+            // Now re-uploading same content+class must be idempotent
+            let v2_again = store
+                .create_version(
+                    &t(),
+                    document_id,
+                    "same-hash",
+                    "legacy content",
+                    json!([]),
+                    Some(false),
+                )
+                .await
+                .expect("create_version failed");
+            assert_eq!(v2_again, 2, "idempotent with same class");
+
+            // Different class with same content creates new version
+            let v3 = store
+                .create_version(
+                    &t(),
+                    document_id,
+                    "same-hash",
+                    "legacy content",
+                    json!([]),
+                    Some(true),
+                )
+                .await
+                .expect("create_version failed");
+            assert_eq!(v3, 3, "different class creates new version");
         });
     }
 }

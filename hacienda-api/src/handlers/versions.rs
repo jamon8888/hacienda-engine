@@ -70,22 +70,23 @@ fn document_envelope(
     let version_sequence = version.version_sequence;
     let content = version.content;
     let created_at = version.created_at;
-    if version.protected {
-        DocumentEnvelopeProjection::Protected(ProtectedDocumentEnvelopeResponse {
+    // Store queries already exclude unclassified (NULL) rows — this branch is exhaustive for Some(true)/Some(false).
+    match version.protected {
+        Some(true) => DocumentEnvelopeProjection::Protected(ProtectedDocumentEnvelopeResponse {
             document_id,
             version_sequence,
             entities: protected_entities_from_json(&version.entities_json),
             content,
             created_at,
-        })
-    } else {
-        DocumentEnvelopeProjection::Generic(DocumentEnvelopeResponse {
+        }),
+        Some(false) => DocumentEnvelopeProjection::Generic(DocumentEnvelopeResponse {
             document_id,
             version_sequence,
             entities: entities_from_json(&version.entities_json),
             content,
             created_at,
-        })
+        }),
+        None => unreachable!("unclassified versions are filtered at the store layer"),
     }
 }
 
@@ -428,18 +429,19 @@ mod tests {
             "confidence": 0.99, "source": "model", "format_preserving": false,
             "redact_template": "[PERSON]"
         }]);
-        let make_version = |protected| hacienda_core::store::postgres::versions::DocumentVersion {
-            id: uuid::Uuid::nil(),
-            document_id: uuid::Uuid::nil(),
-            version_sequence: 1,
-            content_hash: "synthetic".into(),
-            content: "[PERSON]".into(),
-            entities_json: stored.clone(),
-            protected,
-            created_at: chrono::Utc::now(),
-        };
+        let make_version =
+            |protected: Option<bool>| hacienda_core::store::postgres::versions::DocumentVersion {
+                id: uuid::Uuid::nil(),
+                document_id: uuid::Uuid::nil(),
+                version_sequence: 1,
+                content_hash: "synthetic".into(),
+                content: "[PERSON]".into(),
+                entities_json: stored.clone(),
+                protected,
+                created_at: chrono::Utc::now(),
+            };
 
-        let protected = serde_json::to_value(document_envelope(make_version(true))).unwrap();
+        let protected = serde_json::to_value(document_envelope(make_version(Some(true)))).unwrap();
         let protected_json = protected.to_string();
         assert!(
             !protected_json.contains("PRIVATE_CANARY_PERSON"),
@@ -454,8 +456,30 @@ mod tests {
             "{protected_json}"
         );
 
-        let generic = serde_json::to_value(document_envelope(make_version(false))).unwrap();
+        let generic = serde_json::to_value(document_envelope(make_version(Some(false)))).unwrap();
         assert_eq!(generic["entities"][0]["start"], 7);
         assert_eq!(generic["entities"][0]["end"], 27);
+    }
+
+    #[test]
+    #[should_panic(expected = "unclassified versions are filtered at the store layer")]
+    fn unclassified_version_panics_in_projection() {
+        let stored = serde_json::json!([{
+            "category": "person", "text": "PRIVATE_CANARY_PERSON", "start": 7, "end": 27,
+            "confidence": 0.99, "source": "model", "format_preserving": false,
+            "redact_template": "[PERSON]"
+        }]);
+        let version = hacienda_core::store::postgres::versions::DocumentVersion {
+            id: uuid::Uuid::nil(),
+            document_id: uuid::Uuid::nil(),
+            version_sequence: 1,
+            content_hash: "synthetic".into(),
+            content: "[PERSON]".into(),
+            entities_json: stored,
+            protected: None, // unclassified/legacy
+            created_at: chrono::Utc::now(),
+        };
+        // This should panic — store layer must filter these before reaching the API.
+        let _ = document_envelope(version);
     }
 }

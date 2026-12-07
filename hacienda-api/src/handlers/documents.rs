@@ -196,7 +196,7 @@ async fn process_documents_with_policy(
                     &content_hash,
                     &doc.content,
                     entities_json,
-                    protected,
+                    Some(protected),
                 )
                 .await
                 .map_err(ApiError::from)?;

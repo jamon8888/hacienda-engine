@@ -57,8 +57,41 @@ outside `document_versions`.
 
 ## Migration 0013: document version protection class
 
-Migration `0013_document_version_protected.sql` adds a required `protected` class to each
-version. Existing rows are classified as generic (`false`): protected version writes are
-introduced by the follow-up API change, so no prior row can have been created through that
-route. New writes must set the class explicitly. The class controls the entity wire
-projection; it does not make legacy `content` safe or change the 0012 purge requirements.
+Migration `0013_document_version_protected.sql` adds a nullable `protected` BOOLEAN column
+to `document_versions`. The three states are:
+
+- `NULL` (unclassified) — legacy rows created before this migration. These are **excluded
+  from all version queries** (`list_versions`, `get_version`, `GET /v1/documents/{id}`,
+  `GET /v1/documents/{id}/diff`). The API fails closed: unclassified rows return 404/empty
+  as if they do not exist. This prevents silent downgrading of protected legacy content to
+  generic.
+- `true` (protected) — versions created via the protected processing endpoint.
+- `false` (generic) — versions created via the generic processing endpoint.
+
+**New writes must supply `protected` explicitly** (`Some(true)` or `Some(false)`). The store
+rejects `None` at write time. There is no DEFAULT on the column.
+
+The class controls the entity wire projection; it does **not** make legacy `content` safe
+or change the 0012 purge requirements. Operational purge of pre-0012 unclassifiable content
+is still required for data at rest. API refusal is enforced even if the purge step is
+skipped: unclassified rows are never returned by the API.
+
+### Verification queries
+
+```sql
+-- Count unclassified (legacy) rows — must be purged for data-at-rest compliance
+SELECT COUNT(*) AS unclassified_legacy_rows
+FROM document_versions
+WHERE protected IS NULL;
+
+-- Optional: clear unclassified content while retaining metadata (destructive, requires
+-- retention decision)
+BEGIN;
+UPDATE document_versions
+SET content = '', entities_json = '[]'::jsonb
+WHERE protected IS NULL;
+COMMIT;
+```
+
+The first count is the audit record. Keep only counts and the migration version in the change
+record. Do not place raw-content backups in ordinary logs or developer storage.
