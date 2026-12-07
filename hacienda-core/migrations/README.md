@@ -25,26 +25,27 @@ legacy job results shaped like a Hacienda extraction result. It cannot determine
 that column unchanged. Treat **all pre-0012 non-empty version content as unclassifiable** unless
 the operator can establish its provenance without exporting or logging the content.
 
-Before enabling document ingestion after deploying 0012, audit and purge unclassifiable content
-with an authorized database operator. These queries expose counts only; run them in the
+Before enabling document ingestion after deploying 0012 and 0013, audit and purge unclassifiable
+content with an authorized database operator. These queries expose counts only; run them in the
 deployment database, never against a customer copy on a developer machine. Do not select or export
 the content values. If a count is non-zero and provenance cannot be established from trusted
-metadata, clear all non-empty version content while retaining version metadata:
+metadata, clear non-empty content only for unclassified rows, retaining version metadata and any
+newly classified versions:
 
 ```sql
 BEGIN;
 
 SELECT COUNT(*) AS nonempty_legacy_content_rows
 FROM document_versions
-WHERE content <> '';
+WHERE protected IS NULL AND content <> '';
 
 UPDATE document_versions
 SET content = ''
-WHERE content <> '';
+WHERE protected IS NULL AND content <> '';
 
 SELECT COUNT(*) AS remaining_nonempty_content_rows
 FROM document_versions
-WHERE content <> '';
+WHERE protected IS NULL AND content <> '';
 
 COMMIT;
 ```
@@ -52,46 +53,20 @@ COMMIT;
 The first count is the audit record; the final count must be zero. Keep only those counts and the
 migration version in the change record. Do not place a raw-content backup in ordinary logs or
 developer storage. This procedure is intentionally destructive to legacy version text; obtain any
-required retention decision before running it. It does not purge document source files stored
-outside `document_versions`.
+required retention decision before running it. It does not purge entity offsets or document source
+files stored outside `document_versions`.
 
 ## Migration 0013: document version protection class
 
-Migration `0013_document_version_protected.sql` adds a nullable `protected` BOOLEAN column
-to `document_versions`. The three states are:
+Migration `0013_document_version_protected.sql` adds a nullable `protected` class. Existing
+rows remain `NULL` (`unclassified`): protected writes existed before this migration and
+there is no trusted provenance in the row to distinguish them from generic writes. New
+writes explicitly store `false` (generic) or `true` (protected); the database has no default.
 
-- `NULL` (unclassified) — legacy rows created before this migration. These are **excluded
-  from all version queries** (`list_versions`, `get_version`, `GET /v1/documents/{id}`,
-  `GET /v1/documents/{id}/diff`). The API fails closed: unclassified rows return 404/empty
-  as if they do not exist. This prevents silent downgrading of protected legacy content to
-  generic.
-- `true` (protected) — versions created via the protected processing endpoint.
-- `false` (generic) — versions created via the generic processing endpoint.
-
-**New writes must supply `protected` explicitly** (`Some(true)` or `Some(false)`). The store
-rejects `None` at write time. There is no DEFAULT on the column.
-
-The class controls the entity wire projection; it does **not** make legacy `content` safe
-or change the 0012 purge requirements. Operational purge of pre-0012 unclassifiable content
-is still required for data at rest. API refusal is enforced even if the purge step is
-skipped: unclassified rows are never returned by the API.
-
-### Verification queries
-
-```sql
--- Count unclassified (legacy) rows — must be purged for data-at-rest compliance
-SELECT COUNT(*) AS unclassified_legacy_rows
-FROM document_versions
-WHERE protected IS NULL;
-
--- Optional: clear unclassified content while retaining metadata (destructive, requires
--- retention decision)
-BEGIN;
-UPDATE document_versions
-SET content = '', entities_json = '[]'::jsonb
-WHERE protected IS NULL;
-COMMIT;
-```
-
-The first count is the audit record. Keep only counts and the migration version in the change
-record. Do not place raw-content backups in ordinary logs or developer storage.
+The API refuses to return content, entities, or diff lines for unclassified versions, even
+if the operational purge below is skipped. This refusal protects data in transit only; it
+does not remove or make safe the content or offsets still stored at rest. Operators must
+still audit and purge unclassifiable non-empty legacy content before enabling ingestion,
+using the count-only procedure above. Do not mark rows generic or protected without trusted
+provenance. Rows that remain unclassified stay unavailable through full-version and diff
+retrieval APIs, while version summaries continue to expose only sequence, hash, and timestamp.
