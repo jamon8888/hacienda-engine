@@ -13,7 +13,10 @@ use axum::{
     Json,
 };
 use hacienda_core::jobs::JobStatus;
-use hacienda_core::store::postgres::versions::DocumentVersionStore;
+use hacienda_core::store::postgres::versions::{
+    DocumentVersion, DocumentVersionClass, DocumentVersionStore,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,8 +25,9 @@ use uuid::Uuid;
 use crate::{
     dto::{
         DiffJobAcceptedResponse, DiffJobResultResponse, DiffLineDto, DocumentDiffQuery,
-        DocumentDiffResponse, DocumentEnvelopeResponse, DocumentVersionListResponse,
-        DocumentVersionSummaryDto, EntityDto,
+        DocumentDiffResponse, DocumentEnvelopeProjection, DocumentEnvelopeResponse,
+        DocumentVersionListResponse, DocumentVersionSummaryDto, EntityDto,
+        ProtectedDocumentEnvelopeResponse, ProtectedEntityDto,
     },
     error::ApiError,
     extract::Query,
@@ -34,6 +38,35 @@ use crate::{
 /// Wall-clock budget a synchronous `GET /v1/documents/{id}/diff` gets before falling
 /// back to `202 Accepted` + `diff_job_id`, per §4.3 of the platform-parity spec.
 const DIFF_SYNC_BUDGET: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DiffJobPayload {
+    lines: Vec<DiffLineDto>,
+}
+
+fn diff_job_result_response(
+    status: JobStatus,
+    result_json: Option<&str>,
+    error: Option<String>,
+) -> DiffJobResultResponse {
+    // Older diff jobs stored bare line arrays. Their source version classification is
+    // unknown, so never return those cached lines after the class-aware API deploys.
+    let payload: Option<DiffJobPayload> = result_json.and_then(|s| serde_json::from_str(s).ok());
+    let legacy_result = status == JobStatus::Succeeded && payload.is_none();
+
+    DiffJobResultResponse {
+        status: if legacy_result {
+            JobStatus::Failed
+        } else {
+            status
+        },
+        lines: payload.map(|payload| payload.lines),
+        error: error.or_else(|| {
+            legacy_result
+                .then(|| "Stored diff result is unavailable; request the diff again.".into())
+        }),
+    }
+}
 
 fn require_store(state: &ApiState) -> Result<&Arc<dyn DocumentVersionStore>, ApiError> {
     state.version_store.as_ref().ok_or_else(|| {
@@ -52,6 +85,51 @@ fn entities_from_json(entities_json: &Value) -> Vec<EntityDto> {
         .into_iter()
         .map(EntityDto::without_text)
         .collect()
+}
+
+fn protected_entities_from_json(entities_json: &Value) -> Vec<ProtectedEntityDto> {
+    serde_json::from_value::<Vec<hacienda_core::pii::MergedEntity>>(entities_json.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(ProtectedEntityDto::from)
+        .collect()
+}
+
+fn require_classified(version: &DocumentVersion) -> Result<(), ApiError> {
+    if version.class == DocumentVersionClass::Unclassified {
+        tracing::error!(
+            document_id = %version.document_id,
+            version_sequence = version.version_sequence,
+            "refusing to return an unclassified document version"
+        );
+        return Err(ApiError::internal());
+    }
+    Ok(())
+}
+
+fn document_envelope(version: DocumentVersion) -> Result<DocumentEnvelopeProjection, ApiError> {
+    require_classified(&version)?;
+    let document_id = version.document_id;
+    let version_sequence = version.version_sequence;
+    let content = version.content;
+    let created_at = version.created_at;
+    Ok(if version.class == DocumentVersionClass::Protected {
+        DocumentEnvelopeProjection::Protected(ProtectedDocumentEnvelopeResponse {
+            document_id,
+            version_sequence,
+            entities: protected_entities_from_json(&version.entities_json),
+            content,
+            created_at,
+        })
+    } else {
+        DocumentEnvelopeProjection::Generic(DocumentEnvelopeResponse {
+            document_id,
+            version_sequence,
+            entities: entities_from_json(&version.entities_json),
+            content,
+            created_at,
+        })
+    })
 }
 
 /// `GET /v1/documents/{id}/versions` — newest first.
@@ -101,16 +179,17 @@ pub async fn list_document_versions(
     security(("bearerAuth" = [])),
     params(("id" = Uuid, Path, description = "Client-supplied document id")),
     responses(
-        (status = 200, description = "Latest version, extraction result inline", body = DocumentEnvelopeResponse),
+        (status = 200, description = "Latest classified version, extraction result inline. Protected versions omit entity source text and offsets; unclassified legacy versions return an error without content or entities.", body = DocumentEnvelopeProjection),
         (status = 400, description = "Document versioning is not enabled on this server"),
-        (status = 404, description = "No version exists for this document id")
+        (status = 404, description = "No version exists for this document id"),
+        (status = 500, description = "Version privacy class is unknown; content and entities are withheld")
     )
 )]
 pub async fn get_document(
     State(state): State<ApiState>,
     parts: Parts,
     Path(document_id): Path<Uuid>,
-) -> Result<Json<DocumentEnvelopeResponse>, ApiError> {
+) -> Result<Json<DocumentEnvelopeProjection>, ApiError> {
     let store = require_store(&state)?;
 
     let ctx = extract_auth_context(&parts);
@@ -126,13 +205,8 @@ pub async fn get_document(
         .next()
         .ok_or_else(ApiError::not_found)?;
 
-    Ok(Json(DocumentEnvelopeResponse {
-        document_id,
-        version_sequence: latest.version_sequence,
-        entities: entities_from_json(&latest.entities_json),
-        content: latest.content,
-        created_at: latest.created_at,
-    }))
+    let envelope = document_envelope(latest)?;
+    Ok(Json(envelope))
 }
 
 /// Hand-written line-based diff (LCS over `str::lines()`). No diff crate exists in the
@@ -216,7 +290,8 @@ fn compute_line_diff(from: &str, to: &str) -> Vec<DiffLineDto> {
         (status = 200, description = "Line diff, computed synchronously", body = DocumentDiffResponse),
         (status = 202, description = "Over the 2s sync budget; poll diff_job_id", body = DiffJobAcceptedResponse),
         (status = 400, description = "Document versioning is not enabled on this server"),
-        (status = 404, description = "Unknown from/to version")
+        (status = 404, description = "Unknown from/to version"),
+        (status = 500, description = "A version privacy class is unknown; diff content is withheld")
     )
 )]
 pub async fn diff_document(
@@ -242,6 +317,9 @@ pub async fn diff_document(
         .map_err(ApiError::from)?
         .ok_or_else(ApiError::not_found)?;
 
+    require_classified(&from)?;
+    require_classified(&to)?;
+
     let job = state.jobs.create(&tenant, None).await.map_err(|e| {
         tracing::error!(error = %e, "failed to create diff job");
         ApiError::internal()
@@ -263,7 +341,10 @@ pub async fn diff_document(
         result = &mut handle => {
             match result {
                 Ok(lines) => {
-                    let json = serde_json::to_string(&lines).unwrap_or_else(|_| "[]".to_string());
+                    let json = serde_json::to_string(&DiffJobPayload {
+                        lines: lines.clone(),
+                    })
+                    .unwrap_or_else(|_| "{}".to_string());
                     let _ = state.jobs.finish(&tenant, &job_id, json).await;
                     Ok(Json(DocumentDiffResponse {
                         document_id,
@@ -290,7 +371,8 @@ pub async fn diff_document(
             tokio::spawn(async move {
                 match handle.await {
                     Ok(lines) => {
-                        let json = serde_json::to_string(&lines).unwrap_or_else(|_| "[]".to_string());
+                        let json = serde_json::to_string(&DiffJobPayload { lines })
+                            .unwrap_or_else(|_| "{}".to_string());
                         if let Err(e) = task_jobs.finish(&task_tenant, &task_job_id, json).await {
                             tracing::error!(job_id = %task_job_id, error = %e, "failed to record diff result");
                         }
@@ -357,21 +439,18 @@ pub async fn get_diff_job(
         })?
         .ok_or_else(ApiError::not_found)?;
 
-    let lines: Option<Vec<DiffLineDto>> = job
-        .result_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok());
-
-    Ok(Json(DiffJobResultResponse {
-        status: job.status,
-        lines,
-        error: job.error,
-    }))
+    Ok(Json(diff_job_result_response(
+        job.status,
+        job.result_json.as_deref(),
+        job.error,
+    )))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::entities_from_json;
+    use super::{diff_job_result_response, document_envelope, entities_from_json};
+    use hacienda_core::jobs::JobStatus;
+    use hacienda_core::store::postgres::versions::DocumentVersionClass;
 
     #[test]
     fn legacy_version_entities_do_not_reveal_span_text() {
@@ -389,5 +468,92 @@ mod tests {
         let json = serde_json::to_string(&entities_from_json(&stored)).unwrap();
 
         assert!(!json.contains("PRIVATE_CANARY_PERSON"), "{json}");
+    }
+
+    #[test]
+    fn protected_version_read_omits_text_and_offsets_but_generic_read_keeps_offsets() {
+        let stored = serde_json::json!([{
+            "category": "person", "text": "PRIVATE_CANARY_PERSON", "start": 7, "end": 27,
+            "confidence": 0.99, "source": "model", "format_preserving": false,
+            "redact_template": "[PERSON]"
+        }]);
+        let make_version = |class| hacienda_core::store::postgres::versions::DocumentVersion {
+            id: uuid::Uuid::nil(),
+            document_id: uuid::Uuid::nil(),
+            version_sequence: 1,
+            content_hash: "synthetic".into(),
+            content: "[PERSON]".into(),
+            entities_json: stored.clone(),
+            class,
+            created_at: chrono::Utc::now(),
+        };
+
+        let protected = serde_json::to_value(
+            document_envelope(make_version(DocumentVersionClass::Protected)).unwrap(),
+        )
+        .unwrap();
+        let protected_json = protected.to_string();
+        assert!(
+            !protected_json.contains("PRIVATE_CANARY_PERSON"),
+            "{protected_json}"
+        );
+        assert!(
+            protected["entities"][0].get("start").is_none(),
+            "{protected_json}"
+        );
+        assert!(
+            protected["entities"][0].get("end").is_none(),
+            "{protected_json}"
+        );
+
+        let generic = serde_json::to_value(
+            document_envelope(make_version(DocumentVersionClass::Generic)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(generic["entities"][0]["start"], 7);
+        assert_eq!(generic["entities"][0]["end"], 27);
+    }
+
+    #[test]
+    fn unclassified_version_fails_closed_without_serializing_content_or_entities() {
+        use super::document_envelope;
+        let version = hacienda_core::store::postgres::versions::DocumentVersion {
+            id: uuid::Uuid::nil(),
+            document_id: uuid::Uuid::nil(),
+            version_sequence: 1,
+            content_hash: "synthetic".into(),
+            content: "PRIVATE_CANARY_UNCLASSIFIED_CONTENT".into(),
+            entities_json: serde_json::json!([{"text":"PRIVATE_CANARY_ENTITY","start":1,"end":2}]),
+            class: DocumentVersionClass::Unclassified,
+            created_at: chrono::Utc::now(),
+        };
+
+        let error = document_envelope(version).unwrap_err();
+        let json = serde_json::to_string(&error.to_string()).unwrap();
+        assert!(!json.contains("PRIVATE_CANARY"), "{json}");
+    }
+
+    #[test]
+    fn legacy_diff_cache_payload_is_not_accepted_as_safe() {
+        let legacy = r#"[{"op":"equal","text":"PRIVATE_CANARY_LEGACY_DIFF"}]"#;
+        let response = diff_job_result_response(JobStatus::Succeeded, Some(legacy), None);
+        let json = serde_json::to_string(&response).unwrap();
+
+        assert_eq!(response.status, JobStatus::Failed);
+        assert!(response.lines.is_none());
+        assert!(!json.contains("PRIVATE_CANARY"), "{json}");
+    }
+
+    #[test]
+    fn versioned_diff_cache_payload_remains_readable() {
+        let payload = serde_json::json!({
+            "lines": [{"op": "equal", "text": "[PERSON]"}]
+        })
+        .to_string();
+        let response = diff_job_result_response(JobStatus::Succeeded, Some(&payload), None);
+
+        assert_eq!(response.status, JobStatus::Succeeded);
+        assert_eq!(response.lines.unwrap()[0].text, "[PERSON]");
+        assert!(response.error.is_none());
     }
 }

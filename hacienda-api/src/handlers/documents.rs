@@ -13,7 +13,8 @@ use xberg::ExtractInput;
 use crate::{
     dto::{
         AsyncJobResponse, DocumentInput, DocumentResult, EntityDto, ProcessDocumentsRequest,
-        ProcessDocumentsResponse, StructuredExtractionDto,
+        ProcessDocumentsResponse, ProtectedDocumentResult, ProtectedEntityDto,
+        ProtectedProcessDocumentsResponse, StructuredExtractionDto,
     },
     error::ApiError,
     extract::Json as SafeJson,
@@ -63,7 +64,7 @@ pub async fn process_documents(
     State(state): State<ApiState>,
     parts: Parts,
     SafeJson(body): SafeJson<ProcessDocumentsRequest>,
-) -> Result<Json<ProcessDocumentsResponse>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     process_documents_with_policy(state, parts, body, false).await
 }
 
@@ -76,7 +77,7 @@ pub async fn process_documents(
     security(("bearerAuth" = [])),
     request_body = ProcessDocumentsRequest,
     responses(
-        (status = 200, description = "Pseudonymized extraction; requires a loaded NER model and pseudonymization key. Detection can miss identifiers and does not anonymize document facts.", body = ProcessDocumentsResponse),
+        (status = 200, description = "Pseudonymized extraction; requires a loaded NER model and pseudonymization key. Detection can miss identifiers and does not anonymize document facts.", body = ProtectedProcessDocumentsResponse),
         (status = 400, description = "Protected profile is not ready or input is invalid"),
         (status = 401, description = "Missing or invalid credentials"),
         (status = 403, description = "Caller lacks documents:process")
@@ -86,7 +87,7 @@ pub async fn process_documents_protected(
     State(state): State<ApiState>,
     parts: Parts,
     SafeJson(body): SafeJson<ProcessDocumentsRequest>,
-) -> Result<Json<ProcessDocumentsResponse>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     process_documents_with_policy(state, parts, body, true).await
 }
 
@@ -95,7 +96,7 @@ async fn process_documents_with_policy(
     parts: Parts,
     body: ProcessDocumentsRequest,
     protected: bool,
-) -> Result<Json<ProcessDocumentsResponse>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let start = Instant::now();
 
     // Enforce document count limit before decoding content.
@@ -155,10 +156,10 @@ async fn process_documents_with_policy(
     // disabled, discarding every extracted document; iterating `pii` by `.next()` alongside the
     // extraction results and falling back to no entities once it runs dry handles both cases
     // uniformly without relying on that length invariant holding exactly.
-    let mut documents: Vec<DocumentResult> = Vec::with_capacity(result.extraction.results.len());
+    let mut documents = Vec::with_capacity(result.extraction.results.len());
     let mut pii_results = result.pii.into_iter();
     for (input, doc) in body.documents.iter().zip(result.extraction.results) {
-        let entities = pii_results
+        let entities: Vec<MergedEntity> = pii_results
             .next()
             .map(|pii| pii.entities)
             .unwrap_or_default();
@@ -195,6 +196,11 @@ async fn process_documents_with_policy(
                     &content_hash,
                     &doc.content,
                     entities_json,
+                    if protected {
+                        hacienda_core::store::postgres::versions::DocumentVersionClass::Protected
+                    } else {
+                        hacienda_core::store::postgres::versions::DocumentVersionClass::Generic
+                    },
                 )
                 .await
                 .map_err(ApiError::from)?;
@@ -209,20 +215,32 @@ async fn process_documents_with_policy(
             StructuredExtractionDto::from_document(&doc)
         }
         .map_err(|_| ApiError::internal())?;
-        documents.push(DocumentResult {
-            content: doc.content,
-            entities: entities.into_iter().map(EntityDto::without_text).collect(),
-            document_id,
-            version_sequence,
-            structured,
-        });
+        let document = if protected {
+            serde_json::to_value(ProtectedDocumentResult {
+                content: doc.content,
+                entities: entities.into_iter().map(ProtectedEntityDto::from).collect(),
+                document_id,
+                version_sequence,
+                structured,
+            })
+        } else {
+            serde_json::to_value(DocumentResult {
+                content: doc.content,
+                entities: entities.into_iter().map(EntityDto::without_text).collect(),
+                document_id,
+                version_sequence,
+                structured,
+            })
+        }
+        .map_err(|_| ApiError::internal())?;
+        documents.push(document);
     }
 
-    Ok(Json(ProcessDocumentsResponse {
-        documents,
-        processing_time_ms: start.elapsed().as_millis() as u64,
-        audit_chain_tip,
-    }))
+    Ok(Json(serde_json::json!({
+        "documents": documents,
+        "processing_time_ms": start.elapsed().as_millis() as u64,
+        "audit_chain_tip": audit_chain_tip,
+    })))
 }
 
 fn require_protected_profile(
@@ -345,7 +363,7 @@ fn async_result_response(
     result: HaciendaResult,
     audit_chain_tip: Option<String>,
     protected: bool,
-) -> Result<ProcessDocumentsResponse, ApiError> {
+) -> Result<serde_json::Value, ApiError> {
     let document_count = result.extraction.results.len();
     if (protected && !result.metadata.pii_enabled)
         || !pii_result_shape_is_valid(
@@ -360,7 +378,7 @@ fn async_result_response(
     let mut pii_results = result.pii.into_iter();
     let mut documents = Vec::with_capacity(document_count);
     for doc in result.extraction.results {
-        let entities = pii_results
+        let entities: Vec<EntityDto> = pii_results
             .next()
             .map(|pii| {
                 pii.entities
@@ -375,20 +393,39 @@ fn async_result_response(
             StructuredExtractionDto::from_document(&doc)
         }
         .map_err(|_| ApiError::internal())?;
-        documents.push(DocumentResult {
-            content: doc.content,
-            entities,
-            document_id: None,
-            version_sequence: None,
-            structured,
-        });
+        let document = if protected {
+            serde_json::to_value(ProtectedDocumentResult {
+                content: doc.content,
+                entities: entities
+                    .into_iter()
+                    .map(|entity| ProtectedEntityDto {
+                        category: entity.category,
+                        confidence: entity.confidence,
+                        source: entity.source,
+                    })
+                    .collect(),
+                document_id: None,
+                version_sequence: None,
+                structured,
+            })
+        } else {
+            serde_json::to_value(DocumentResult {
+                content: doc.content,
+                entities,
+                document_id: None,
+                version_sequence: None,
+                structured,
+            })
+        }
+        .map_err(|_| ApiError::internal())?;
+        documents.push(document);
     }
 
-    Ok(ProcessDocumentsResponse {
-        documents,
-        processing_time_ms: result.metadata.processing_time_ms,
-        audit_chain_tip,
-    })
+    Ok(serde_json::json!({
+        "documents": documents,
+        "processing_time_ms": result.metadata.processing_time_ms,
+        "audit_chain_tip": audit_chain_tip,
+    }))
 }
 
 fn pii_result_shape_is_valid(pii_enabled: bool, pii_count: usize, document_count: usize) -> bool {
@@ -630,6 +667,8 @@ mod tests {
         let json = serde_json::to_string(&response).unwrap();
 
         assert!(!json.contains("PRIVATE_CANARY_PERSON"), "{json}");
+        assert!(!json.contains("\"start\""), "{json}");
+        assert!(!json.contains("\"end\""), "{json}");
         assert!(json.contains("[PERSON]"), "{json}");
     }
 
