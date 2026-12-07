@@ -393,22 +393,18 @@ pub async fn get_diff_job(
 #[cfg(test)]
 mod tests {
     use super::entities_from_json;
-    use crate::{
-        routes::build_router,
-        state::{ApiLimits, ApiState},
-    };
-    use axum::{body::Body, http::Request};
+    use crate::state::ApiLimits;
+    use axum::http::Request;
     use hacienda_core::{
         auth::{
-            authn::{InMemoryTokenStore, Token},
-            AuthContext, AuthExtension, AuthState, Capability, CapabilitySet,
+            authn::InMemoryTokenStore, AuthContext, AuthExtension, AuthState, Capability,
+            CapabilitySet,
         },
         jobs::InMemoryJobStore,
-        tenancy::{ActorId, TenantCtx, TenantId},
+        tenancy::TenantId,
         HaciendaConfig, HaciendaFacade,
     };
     use std::sync::Arc;
-    use tower::ServiceExt;
 
     #[test]
     fn legacy_version_entities_do_not_reveal_span_text() {
