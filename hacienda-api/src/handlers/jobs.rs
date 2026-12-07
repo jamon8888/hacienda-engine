@@ -580,4 +580,100 @@ mod tests {
             "alice-in-acme must still see her own job"
         );
     }
+
+    /// Regression test for CodeRabbit finding: with auth disabled (Trusted caller)
+    /// and durable job storage, a legacy diff job must not leak its cached lines
+    /// through GET /v1/jobs/{id} or GET /v1/jobs. The specialized polling endpoint
+    /// (GET /v1/jobs/{id}/result) already withholds legacy results via
+    /// `safe_job_result`; this test ensures the generic endpoints apply the same
+    /// withholding through `JobResponse::from`.
+    #[tokio::test]
+    async fn legacy_diff_job_with_auth_disabled_does_not_leak_through_generic_endpoints() {
+        use crate::state::ApiState;
+        use hacienda_core::jobs::InMemoryJobStore;
+
+        let facade = Arc::new(HaciendaFacade::new(HaciendaConfig::default()).unwrap());
+        let job_store = InMemoryJobStore::new().into_arc();
+        let auth = AuthState::new(Arc::new(InMemoryTokenStore::new())).with_enabled(false);
+        let state = ApiState::new(facade, Arc::clone(&job_store), auth, ApiLimits::default());
+        let app = build_router(state);
+
+        // Create a legacy diff job (status Succeeded, bare line array in result_json)
+        let tenant_ctx = TenantCtx::new(TenantId::new("default"), ActorId::new("trusted"));
+        let job = job_store
+            .create(&tenant_ctx.tenant, None)
+            .await
+            .expect("create must succeed");
+        job_store
+            .finish(
+                &tenant_ctx.tenant,
+                &job.id,
+                r#"[{"op":"equal","text":"PRIVATE_CANARY_LEGACY_DIFF"}]"#.to_string(),
+            )
+            .await
+            .expect("finish must succeed");
+
+        // GET /v1/jobs/{id} with auth disabled (Trusted caller)
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/jobs/{}", job.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["status"], "failed",
+            "legacy diff must be reported as failed"
+        );
+        assert!(
+            body["result"].is_null(),
+            "legacy diff result must be withheld, got: {}",
+            body["result"]
+        );
+        assert!(
+            !body.to_string().contains("PRIVATE_CANARY_LEGACY_DIFF"),
+            "legacy diff content must not appear in response"
+        );
+
+        // GET /v1/jobs (list) with auth disabled
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/jobs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let jobs = body["jobs"].as_array().expect("jobs must be an array");
+        assert_eq!(jobs.len(), 1, "exactly one job should be visible");
+        let job_resp = &jobs[0];
+        assert_eq!(
+            job_resp["status"], "failed",
+            "legacy diff in list must be reported as failed"
+        );
+        assert!(
+            job_resp["result"].is_null(),
+            "legacy diff result in list must be withheld"
+        );
+        assert!(
+            !job_resp.to_string().contains("PRIVATE_CANARY_LEGACY_DIFF"),
+            "legacy diff content must not appear in list response"
+        );
+    }
 }
