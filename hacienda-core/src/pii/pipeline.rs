@@ -504,7 +504,7 @@ mod tests {
         assert!(display.contains("retry the scan"));
         assert!(std::error::Error::source(&err).is_some());
     }
-    use crate::pii::types::PiiCategory;
+    use crate::pii::types::{EntitySource, PiiCategory};
     use crate::redaction::RedactionMode;
     use crate::tenancy::TenantId;
     use std::sync::Arc;
@@ -1322,5 +1322,381 @@ mod tests {
                 "{language} overlapping-window merge returned duplicate/overlapping spans"
             );
         }
+    }
+
+    // ── Focused deterministic regression tests for issue #203 gaps ────────────
+
+    /// Unicode source-offset correctness: entity at a multi-byte UTF-8 boundary.
+    #[tokio::test]
+    async fn should_preserve_unicode_offsets_at_multi_byte_boundaries() {
+        // 'é' is 2 bytes (0xC3 0xA9), '👨‍👩‍👧‍👦' is a grapheme cluster (family emoji, 11 bytes)
+        let text = "Maître Élodie Martin 👨‍👩‍👧‍👦 a signé";
+        let start = text.find("Élodie Martin").unwrap();
+        let entity = person("Élodie Martin", start as u32);
+        let result = pipeline(vec![entity]).process(text).await.unwrap();
+
+        assert_eq!(result.entities[0].start as usize, start);
+        assert_eq!(
+            result.entities[0].end as usize,
+            start + "Élodie Martin".len()
+        );
+        assert!(!result.redacted_text.contains("Élodie Martin"));
+    }
+
+    /// Unicode source-offset correctness: entity spanning across multi-byte characters.
+    #[tokio::test]
+    async fn should_preserve_unicode_offsets_spanning_multi_byte_chars() {
+        // Text with multi-byte chars before, inside, and after the entity
+        let text = "Préfixe Maître Élodie Martin suffixe";
+        let start = text.find("Maître Élodie Martin").unwrap();
+        let entity = person("Maître Élodie Martin", start as u32);
+        let result = pipeline(vec![entity]).process(text).await.unwrap();
+
+        assert_eq!(result.entities[0].start as usize, start);
+        assert_eq!(
+            result.entities[0].end as usize,
+            start + "Maître Élodie Martin".len()
+        );
+        assert!(!result.redacted_text.contains("Maître Élodie Martin"));
+    }
+
+    /// Unicode source-offset correctness: multiple Unicode entities in same text.
+    #[tokio::test]
+    async fn should_preserve_unicode_offsets_for_multiple_entities() {
+        let text = "Alice Martin et Maître Élodie Dubois sont ici";
+        let alice_start = text.find("Alice Martin").unwrap();
+        let elodie_start = text.find("Maître Élodie Dubois").unwrap();
+        let detector = NerDetector::new(Arc::new(StubBackend(vec![
+            person("Alice Martin", alice_start as u32),
+            person("Maître Élodie Dubois", elodie_start as u32),
+        ])));
+        let result = PiiPipeline::with_detector(config(), Some(detector))
+            .unwrap()
+            .process(text)
+            .await
+            .unwrap();
+
+        assert_eq!(result.entities.len(), 2);
+        assert_eq!(result.entities[0].start as usize, alice_start);
+        assert_eq!(result.entities[1].start as usize, elodie_start);
+        assert!(!result.redacted_text.contains("Alice Martin"));
+        assert!(!result.redacted_text.contains("Maître Élodie Dubois"));
+    }
+
+    /// Inference failure: NER backend fails → entire pipeline fails, no partial redaction.
+    #[tokio::test]
+    async fn should_fail_completely_when_ner_fails_even_if_regex_succeeds() {
+        let detector = NerDetector::new(Arc::new(FailingBackend));
+        let pipeline = PiiPipeline::with_detector(config(), Some(detector)).unwrap();
+
+        // Text contains an email (regex-detectable) and a name (NER-detectable)
+        let result = pipeline.process("Alice Smith alice@example.test").await;
+
+        // Must fail with Ner error, not return partially redacted text
+        assert!(matches!(result, Err(PiiError::Ner { .. })));
+    }
+
+    /// Inference failure: scan() also fails completely when NER fails.
+    #[tokio::test]
+    async fn should_fail_scan_completely_when_ner_fails() {
+        let detector = NerDetector::new(Arc::new(FailingBackend));
+        let pipeline = PiiPipeline::with_detector(config(), Some(detector)).unwrap();
+
+        let result = pipeline.scan("Alice Smith alice@example.test").await;
+
+        assert!(matches!(result, Err(PiiError::Ner { .. })));
+    }
+
+    /// Stable pseudonym consistency: same normalized value across window-boundary detections.
+    #[tokio::test]
+    async fn should_use_same_pseudonym_for_normalization_variants_across_windows() {
+        // Simulate the same person detected in two overlapping windows with different spellings
+        // that normalize to the same value (case + whitespace variants)
+        let text = "Alice Smith met ALICE  SMITH";
+        let first_start = text.find("Alice Smith").unwrap() as u32;
+        let second_start = text.rfind("ALICE  SMITH").unwrap() as u32;
+
+        let detector = NerDetector::new(Arc::new(StubBackend(vec![
+            person("Alice Smith", first_start),
+            person("ALICE  SMITH", second_start),
+        ])));
+        let config = PipelineConfig {
+            redaction: crate::redaction::RedactionConfig {
+                mode: RedactionMode::Pseudonymize,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pipeline = PiiPipeline::with_detector_and_pseudonymiser(
+            config,
+            Some(detector),
+            Some(env_pseudonymiser()),
+        )
+        .unwrap();
+
+        let result = pipeline.process(text).await.unwrap();
+        let tokens: Vec<_> = result
+            .redacted_text
+            .match_indices("[PERSON:")
+            .map(|(start, _)| {
+                let end = result.redacted_text[start..].find(']').unwrap() + start + 1;
+                &result.redacted_text[start..end]
+            })
+            .collect();
+        assert_eq!(tokens.len(), 2, "both mentions should be pseudonymized");
+        assert_eq!(
+            tokens[0], tokens[1],
+            "normalized variants must yield identical token"
+        );
+    }
+
+    /// Stable pseudonym consistency: cross-window detection (simulated) yields same token.
+    #[tokio::test]
+    async fn should_use_same_pseudonym_for_same_entity_across_simulated_windows() {
+        // Simulate an entity that crosses a window boundary: detected in window 1 (partial, e.g. "Carol")
+        // and window 2 (full "Carol King"). Both detections should produce the same pseudonym
+        // because they normalize to the same value.
+        let text = "Carol King carol.boundary@example.test";
+        let window1_start = text.find("Carol King").unwrap() as u32;
+        // Window 1 detects partial "Carol" at [0, 5)
+        // Window 2 detects full "Carol King" at [0, 10)
+        let detector = NerDetector::new(Arc::new(StubBackend(vec![
+            person("Carol", window1_start),      // Window 1: partial
+            person("Carol King", window1_start), // Window 2: full
+        ])));
+        let config = PipelineConfig {
+            redaction: crate::redaction::RedactionConfig {
+                mode: RedactionMode::Pseudonymize,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pipeline = PiiPipeline::with_detector_and_pseudonymiser(
+            config,
+            Some(detector),
+            Some(env_pseudonymiser()),
+        )
+        .unwrap();
+
+        let result = pipeline.process(text).await.unwrap();
+        // Should have 2 entities: 1 merged Person + 1 Email (from regex)
+        assert_eq!(result.entities.len(), 2);
+        // The Person entity should be the merged "Carol King"
+        let person_entity = result
+            .entities
+            .iter()
+            .find(|e| e.category == PiiCategory::Person)
+            .unwrap();
+        assert_eq!(person_entity.text, "Carol King");
+        assert_eq!(person_entity.start, 0);
+        assert_eq!(person_entity.end, 10);
+        // Only one PERSON token should be produced
+        let tokens: Vec<_> = result
+            .redacted_text
+            .match_indices("[PERSON:")
+            .map(|(start, _)| {
+                let end = result.redacted_text[start..].find(']').unwrap() + start + 1;
+                &result.redacted_text[start..end]
+            })
+            .collect();
+        assert_eq!(tokens.len(), 1);
+    }
+
+    /// Duplicate/overlapping spans: partial overlap (different start, overlapping end) merged.
+    #[tokio::test]
+    async fn should_merge_partially_overlapping_same_entity_spans() {
+        // "Alice Smith" at [0, 11) and "Smith" at [6, 11) - partial overlap
+        let result = pipeline(vec![person("Alice Smith", 0), person("Smith", 6)])
+            .process("Alice Smith signed")
+            .await
+            .unwrap();
+
+        assert_eq!(result.entities.len(), 1);
+        assert_eq!(result.entities[0].start, 0);
+        assert_eq!(result.entities[0].end, 11);
+        assert_eq!(result.entities[0].text, "Alice Smith");
+        assert!(!result.redacted_text.contains("Alice Smith"));
+        assert!(!result.redacted_text.contains("Smith"));
+    }
+
+    /// Duplicate/overlapping spans: nested span (one completely inside another) merged.
+    #[tokio::test]
+    async fn should_merge_nested_same_entity_spans() {
+        // "Alice Smith" at [0, 11) and "Alice" at [0, 5) - nested
+        let result = pipeline(vec![person("Alice Smith", 0), person("Alice", 0)])
+            .process("Alice Smith signed")
+            .await
+            .unwrap();
+
+        assert_eq!(result.entities.len(), 1);
+        assert_eq!(result.entities[0].start, 0);
+        assert_eq!(result.entities[0].end, 11);
+        assert_eq!(result.entities[0].text, "Alice Smith");
+        assert!(!result.redacted_text.contains("Alice Smith"));
+        assert!(!result.redacted_text.contains("Alice"));
+    }
+
+    /// Duplicate/overlapping spans: adjacent same-entity spans are NOT merged (no overlap).
+    /// The merge logic only combines spans that actually overlap (start < last.end).
+    /// Adjacent spans (end == start) are kept separate — this is correct behavior.
+    #[tokio::test]
+    async fn should_keep_adjacent_same_entity_spans_separate() {
+        // "Alice" at [0, 5) and "Smith" at [5, 10) - adjacent, no overlap
+        let mut e1 = person("Alice", 0);
+        e1.text = "Alice".into();
+        let mut e2 = person("Smith", 5);
+        e2.text = "Smith".into();
+        let result = pipeline(vec![e1, e2]).process("AliceSmith").await.unwrap();
+
+        // Adjacent spans are not merged because there's no overlap
+        assert_eq!(result.entities.len(), 2);
+        assert_eq!(result.entities[0].start, 0);
+        assert_eq!(result.entities[0].end, 5);
+        assert_eq!(result.entities[1].start, 5);
+        assert_eq!(result.entities[1].end, 10);
+    }
+
+    /// Duplicate/overlapping spans: regex + model overlap above threshold, regex wins (regex_first).
+    #[tokio::test]
+    async fn should_prefer_regex_span_when_regex_and_model_overlap_above_threshold() {
+        // Regex detects email at [0, 17), model detects person at [0, 12) - overlap ratio = 12/17 ≈ 0.7 > 0.5
+        // With regex_first (default), regex should win when overlap exceeds threshold
+        let regex_entities = vec![RegexEntity::new(PiiCategory::Email, 0, 17)];
+        let model_entities = vec![ModelEntity {
+            category: PiiCategory::Person,
+            text: "alice@example".to_string(),
+            start: 0,
+            end: 12,
+            confidence: 0.9,
+        }];
+
+        // Use a pipeline with regex_first = true (default)
+        let pipe = PiiPipeline::with_detector(config(), None).unwrap();
+        let merged =
+            crate::pii::merge::merge_entities(regex_entities, model_entities, &pipe.merge_config);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source, EntitySource::Regex);
+        assert_eq!(merged[0].category, PiiCategory::Email);
+    }
+
+    /// Duplicate/overlapping spans: model + model overlap above threshold, different categories, higher confidence wins.
+    #[tokio::test]
+    async fn should_pick_higher_confidence_when_model_spans_overlap_above_threshold() {
+        let config = MergeConfig {
+            priority: MergePriority::HigherConfidence,
+            ..Default::default()
+        };
+        // Person at [0, 8) "Alice Sm" and FullName at [0, 11) "Alice Smith" - overlap ratio = 8/11 ≈ 0.73 > 0.5
+        let merged = merge_entities(
+            vec![],
+            vec![
+                ModelEntity {
+                    category: PiiCategory::Person,
+                    text: "Alice Sm".to_string(),
+                    start: 0,
+                    end: 8,
+                    confidence: 0.4,
+                },
+                ModelEntity {
+                    category: PiiCategory::FullName,
+                    text: "Alice Smith".to_string(),
+                    start: 0,
+                    end: 11,
+                    confidence: 0.95,
+                },
+            ],
+            &config,
+        );
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].category, PiiCategory::FullName);
+        assert_eq!(merged[0].text, "Alice Smith");
+    }
+
+    /// Duplicate/overlapping spans: no source text left unredacted after merge.
+    #[tokio::test]
+    async fn should_not_leave_source_text_after_merging_overlapping_spans() {
+        // Multiple overlapping detections of the same person
+        let result = pipeline(vec![
+            person("Carol King", 0),
+            person("Carol", 0),
+            person("King", 6),
+            person("Carol King", 0),
+        ])
+        .process("Carol King works here")
+        .await
+        .unwrap();
+
+        assert_eq!(result.entities.len(), 1);
+        assert_eq!(result.entities[0].text, "Carol King");
+        assert!(!result.redacted_text.contains("Carol King"));
+        assert!(!result.redacted_text.contains("Carol"));
+        assert!(!result.redacted_text.contains("King"));
+    }
+
+    /// Unicode + pseudonym: Unicode entity gets consistent pseudonym.
+    #[tokio::test]
+    async fn should_pseudonymize_unicode_entity_consistently() {
+        let text = "Maître Élodie Martin a signé Maître Élodie Martin";
+        let first_start = text.find("Maître Élodie Martin").unwrap() as u32;
+        let second_start = text.rfind("Maître Élodie Martin").unwrap() as u32;
+
+        let detector = NerDetector::new(Arc::new(StubBackend(vec![
+            person("Maître Élodie Martin", first_start),
+            person("Maître Élodie Martin", second_start),
+        ])));
+        let config = PipelineConfig {
+            redaction: crate::redaction::RedactionConfig {
+                mode: RedactionMode::Pseudonymize,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pipeline = PiiPipeline::with_detector_and_pseudonymiser(
+            config,
+            Some(detector),
+            Some(env_pseudonymiser()),
+        )
+        .unwrap();
+
+        let result = pipeline.process(text).await.unwrap();
+        let tokens: Vec<_> = result
+            .redacted_text
+            .match_indices("[PERSON:")
+            .map(|(start, _)| {
+                let end = result.redacted_text[start..].find(']').unwrap() + start + 1;
+                &result.redacted_text[start..end]
+            })
+            .collect();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0], tokens[1]);
+    }
+
+    /// Work-limit style failure: detect_with_model_entities validates all entities first.
+    #[tokio::test]
+    async fn should_reject_all_model_entities_if_any_invalid_before_processing() {
+        let text = "Alice Martin works here";
+        let valid_entity = ModelEntity {
+            category: PiiCategory::Person,
+            text: "Alice Martin".to_string(),
+            start: 0,
+            end: 12,
+            confidence: 0.95,
+        };
+        let invalid_entity = ModelEntity {
+            category: PiiCategory::Person,
+            text: "Bob Jones".to_string(),
+            start: 0,
+            end: 12,
+            confidence: 0.95, // Text doesn't match span
+        };
+
+        let pipeline = PiiPipeline::with_detector(config(), None).unwrap();
+        let result = pipeline
+            .process_with_model_entities(text, vec![valid_entity, invalid_entity])
+            .await;
+
+        assert!(matches!(result, Err(PiiError::InvalidModelEntity { .. })));
     }
 }

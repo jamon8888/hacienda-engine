@@ -4,8 +4,8 @@
 //! which is what the `pii-fastino` stub this replaced never did — that stub returned an
 //! empty vector, so the model half of the pipeline detected nothing.
 
-use crate::pii::PiiError;
 use crate::pii::types::{ModelEntity, PiiCategory};
+use crate::pii::PiiError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use xberg::text::ner::NerBackend;
