@@ -196,11 +196,7 @@ async fn process_documents_with_policy(
                     &content_hash,
                     &doc.content,
                     entities_json,
-                    if protected {
-                        hacienda_core::store::postgres::versions::DocumentVersionClass::Protected
-                    } else {
-                        hacienda_core::store::postgres::versions::DocumentVersionClass::Generic
-                    },
+                    if protected { Some(true) } else { Some(false) },
                 )
                 .await
                 .map_err(ApiError::from)?;

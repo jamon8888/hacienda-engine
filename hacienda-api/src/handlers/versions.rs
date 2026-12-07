@@ -13,9 +13,7 @@ use axum::{
     Json,
 };
 use hacienda_core::jobs::JobStatus;
-use hacienda_core::store::postgres::versions::{
-    DocumentVersion, DocumentVersionClass, DocumentVersionStore,
-};
+use hacienda_core::store::postgres::versions::{DocumentVersion, DocumentVersionStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -96,7 +94,9 @@ fn protected_entities_from_json(entities_json: &Value) -> Vec<ProtectedEntityDto
 }
 
 fn require_classified(version: &DocumentVersion) -> Result<(), ApiError> {
-    if version.class == DocumentVersionClass::Unclassified {
+    // Store layer guarantees unclassified (None) rows are excluded from queries.
+    // This is a defense-in-depth check.
+    if version.protected.is_none() {
         tracing::error!(
             document_id = %version.document_id,
             version_sequence = version.version_sequence,
@@ -113,7 +113,7 @@ fn document_envelope(version: DocumentVersion) -> Result<DocumentEnvelopeProject
     let version_sequence = version.version_sequence;
     let content = version.content;
     let created_at = version.created_at;
-    Ok(if version.class == DocumentVersionClass::Protected {
+    Ok(if version.protected == Some(true) {
         DocumentEnvelopeProjection::Protected(ProtectedDocumentEnvelopeResponse {
             document_id,
             version_sequence,
@@ -450,7 +450,6 @@ pub async fn get_diff_job(
 mod tests {
     use super::{diff_job_result_response, document_envelope, entities_from_json};
     use hacienda_core::jobs::JobStatus;
-    use hacienda_core::store::postgres::versions::DocumentVersionClass;
 
     #[test]
     fn legacy_version_entities_do_not_reveal_span_text() {
@@ -477,39 +476,35 @@ mod tests {
             "confidence": 0.99, "source": "model", "format_preserving": false,
             "redact_template": "[PERSON]"
         }]);
-        let make_version = |class| hacienda_core::store::postgres::versions::DocumentVersion {
+        let make_version = |protected| hacienda_core::store::postgres::versions::DocumentVersion {
             id: uuid::Uuid::nil(),
             document_id: uuid::Uuid::nil(),
             version_sequence: 1,
             content_hash: "synthetic".into(),
             content: "[PERSON]".into(),
             entities_json: stored.clone(),
-            class,
+            protected,
             created_at: chrono::Utc::now(),
         };
 
-        let protected = serde_json::to_value(
-            document_envelope(make_version(DocumentVersionClass::Protected)).unwrap(),
-        )
-        .unwrap();
-        let protected_json = protected.to_string();
+        let protected_resp =
+            serde_json::to_value(document_envelope(make_version(Some(true))).unwrap()).unwrap();
+        let protected_json = protected_resp.to_string();
         assert!(
             !protected_json.contains("PRIVATE_CANARY_PERSON"),
             "{protected_json}"
         );
         assert!(
-            protected["entities"][0].get("start").is_none(),
+            protected_resp["entities"][0].get("start").is_none(),
             "{protected_json}"
         );
         assert!(
-            protected["entities"][0].get("end").is_none(),
+            protected_resp["entities"][0].get("end").is_none(),
             "{protected_json}"
         );
 
-        let generic = serde_json::to_value(
-            document_envelope(make_version(DocumentVersionClass::Generic)).unwrap(),
-        )
-        .unwrap();
+        let generic =
+            serde_json::to_value(document_envelope(make_version(Some(false))).unwrap()).unwrap();
         assert_eq!(generic["entities"][0]["start"], 7);
         assert_eq!(generic["entities"][0]["end"], 27);
     }
@@ -524,7 +519,7 @@ mod tests {
             content_hash: "synthetic".into(),
             content: "PRIVATE_CANARY_UNCLASSIFIED_CONTENT".into(),
             entities_json: serde_json::json!([{"text":"PRIVATE_CANARY_ENTITY","start":1,"end":2}]),
-            class: DocumentVersionClass::Unclassified,
+            protected: None,
             created_at: chrono::Utc::now(),
         };
 
