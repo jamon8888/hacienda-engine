@@ -145,8 +145,10 @@ pseudonymized output; detected entity values and nested structured extraction te
 Protected entity projections omit source offsets as well as source text. When a protected
 request records a version, its persisted protection class controls `GET /v1/documents/{id}`:
 the response keeps the generic envelope shape but omits protected entity offsets. Generic
-versions retain their existing entity fields. Migration `0013` classifies pre-existing versions
-as generic because protected version writes were introduced alongside that migration.
+versions retain their existing entity fields. Migration `0013` leaves pre-existing versions
+unclassified (`protected` IS NULL); the API withholds their content, entities, and diff lines.
+Separately, generic job responses withhold legacy diff payloads whose source classification is
+unknown.
 This is a protected projection, not a guarantee that all identifying facts were detected or that
 the document is anonymous.
 

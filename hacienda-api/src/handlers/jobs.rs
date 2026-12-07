@@ -17,7 +17,7 @@ use axum::{
 };
 
 use crate::{
-    dto::{JobListQuery, JobListResponse, JobResponse, JobResultResponse},
+    dto::{safe_job_result, JobListQuery, JobListResponse, JobResponse, JobResultResponse},
     error::ApiError,
     extract::Query,
     handlers::{caller_from_arc, extract_auth_context},
@@ -29,39 +29,6 @@ const DEFAULT_JOB_LIST_LIMIT: usize = 50;
 
 /// Upper bound on `limit` for `GET /v1/jobs`, regardless of what the caller requests.
 const MAX_JOB_LIST_LIMIT: usize = 200;
-
-fn safe_job_result(
-    status: hacienda_core::jobs::JobStatus,
-    result_json: Option<&str>,
-    error: Option<String>,
-) -> (
-    hacienda_core::jobs::JobStatus,
-    Option<serde_json::Value>,
-    Option<String>,
-) {
-    // Historical async diff jobs stored bare line arrays; their source classification is unknown.
-    let parsed: Option<serde_json::Value> = result_json.and_then(|s| serde_json::from_str(s).ok());
-    let legacy_diff_result = parsed.as_ref().is_some_and(|value| {
-        value.as_array().is_some_and(|lines| {
-            lines.is_empty()
-                || lines.iter().all(|line| {
-                    line.get("op").is_some()
-                        && line.get("text").is_some_and(serde_json::Value::is_string)
-                })
-        })
-    });
-    (
-        if legacy_diff_result {
-            hacienda_core::jobs::JobStatus::Failed
-        } else {
-            status
-        },
-        parsed.filter(|_| !legacy_diff_result),
-        error.or_else(|| {
-            legacy_diff_result.then(|| "Stored job result is unavailable; request it again.".into())
-        }),
-    )
-}
 
 /// `GET /v1/jobs/{id}`
 #[utoipa::path(
@@ -247,8 +214,8 @@ pub async fn get_job_result(
 
 #[cfg(test)]
 mod tests {
-    use super::safe_job_result;
     use crate::{
+        dto::safe_job_result,
         routes::build_router,
         state::{ApiLimits, ApiState},
     };

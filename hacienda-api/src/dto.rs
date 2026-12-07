@@ -502,29 +502,54 @@ pub struct JobResponse {
 
 impl From<hacienda_core::jobs::Job> for JobResponse {
     fn from(job: hacienda_core::jobs::Job) -> Self {
-        let result = job
-            .result_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
-        let progress = job
-            .progress_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
+        let (status, result, error) =
+            safe_job_result(job.status, job.result_json.as_deref(), job.error);
         Self {
             id: job.id,
-            status: job.status,
+            status,
             created_at: job.created_at,
             updated_at: job.updated_at,
             result,
-            progress,
-            // Do not forward internal error strings to the client verbatim;
-            // a short failure reason is acceptable but must not contain document content.
-            // The store records what the pipeline returned. We take it as-is here because
-            // the async handler writes the error string (see handlers/documents.rs) and
-            // is responsible for not writing PII into it.
-            error: job.error,
+            progress: job
+                .progress_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
+            error,
         }
     }
+}
+
+pub(crate) fn safe_job_result(
+    status: hacienda_core::jobs::JobStatus,
+    result_json: Option<&str>,
+    error: Option<String>,
+) -> (
+    hacienda_core::jobs::JobStatus,
+    Option<serde_json::Value>,
+    Option<String>,
+) {
+    // Historical async diff jobs stored bare line arrays; their source classification is unknown.
+    let parsed: Option<serde_json::Value> = result_json.and_then(|s| serde_json::from_str(s).ok());
+    let legacy_diff_result = parsed.as_ref().is_some_and(|value| {
+        value.as_array().is_some_and(|lines| {
+            lines.is_empty()
+                || lines.iter().all(|line| {
+                    line.get("op").is_some()
+                        && line.get("text").is_some_and(serde_json::Value::is_string)
+                })
+        })
+    });
+    (
+        if legacy_diff_result {
+            hacienda_core::jobs::JobStatus::Failed
+        } else {
+            status
+        },
+        parsed.filter(|_| !legacy_diff_result),
+        error.or_else(|| {
+            legacy_diff_result.then(|| "Stored job result is unavailable; request it again.".into())
+        }),
+    )
 }
 
 /// Query parameters for `GET /v1/jobs`.
@@ -1690,6 +1715,26 @@ mod tests {
         let json = serde_json::to_string(&EntityDto::without_text(entity)).unwrap();
 
         assert!(!json.contains("PRIVATE_CANARY_PERSON"), "{json}");
+    }
+
+    #[test]
+    fn generic_job_response_withholds_legacy_diff_payload() {
+        let response = JobResponse::from(hacienda_core::jobs::Job {
+            id: "synthetic-job".into(),
+            status: hacienda_core::jobs::JobStatus::Succeeded,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            result_json: Some(r#"[{"op":"equal","text":"PRIVATE_CANARY_LEGACY_DIFF"}]"#.into()),
+            error: None,
+            progress_json: None,
+            owner: Some("synthetic-owner".into()),
+            tenant_id: "synthetic-tenant".into(),
+        });
+        let json = serde_json::to_string(&response).unwrap();
+
+        assert_eq!(response.status, hacienda_core::jobs::JobStatus::Failed);
+        assert!(response.result.is_none());
+        assert!(!json.contains("PRIVATE_CANARY_LEGACY_DIFF"));
     }
 
     #[test]
