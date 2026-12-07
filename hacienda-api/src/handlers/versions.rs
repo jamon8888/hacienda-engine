@@ -242,7 +242,8 @@ pub async fn diff_document(
         .map_err(ApiError::from)?
         .ok_or_else(ApiError::not_found)?;
 
-    let job = state.jobs.create(&tenant, None).await.map_err(|e| {
+    let owner = caller.principal_id().map(str::to_owned);
+    let job = state.jobs.create(&tenant, owner).await.map_err(|e| {
         tracing::error!(error = %e, "failed to create diff job");
         ApiError::internal()
     })?;
@@ -320,9 +321,13 @@ pub async fn diff_document(
 /// previously applied no isolation at all (`JobStore::get` took no tenant), which meant
 /// a diff's line content — potentially containing PII the versioning system exists to
 /// protect — was readable by any authenticated caller who guessed or observed a job id.
-/// Still no per-owner check (unlike `/v1/jobs/{id}`): the diff job has no `owner` set
-/// (`diff_document` calls `jobs.create(&tenant, None)`), so owner-level isolation was
-/// never applicable here — only the newly-added tenant boundary is.
+///
+/// Owner-scoped: the diff job is created with the caller as owner (`diff_document` calls
+/// `jobs.create(&tenant, Some(caller))`). Like `/v1/jobs/{id}`, a caller who is not the
+/// job's owner receives 404, **not** 403. Returning 403 would confirm the job id exists
+/// — making the job store a membership oracle and enabling IDOR (OWASP A01). A job with
+/// `owner: None` (created by a trusted in-process caller) is not visible to any
+/// authenticated principal — only `Caller::Trusted` can see it.
 #[utoipa::path(
     get,
     path = "/v1/documents/{id}/diff/{diff_job_id}",
@@ -335,7 +340,7 @@ pub async fn diff_document(
     ),
     responses(
         (status = 200, description = "Diff job status (lines present once succeeded)", body = DiffJobResultResponse),
-        (status = 404, description = "No such diff job")
+        (status = 404, description = "No such diff job, or not owned by the caller")
     )
 )]
 pub async fn get_diff_job(
@@ -357,6 +362,22 @@ pub async fn get_diff_job(
         })?
         .ok_or_else(ApiError::not_found)?;
 
+    // Ownership check: see module-level doc for the 404-not-403 rationale. Tenant match
+    // is required alongside owner match (S1) — two different tenants can otherwise mint
+    // callers with the same `owner`/principal-id string, and without this check one
+    // would see the other's job (`cross_tenant_read_is_404_not_403`, S1 spec §9).
+    match (caller.principal_id(), &job.owner) {
+        // Trusted in-process caller can see all jobs, in every tenant.
+        (None, _) => {}
+        // Authenticated principal must match the job's owner *and* tenant.
+        (Some(caller_id), Some(owner_id))
+            if caller_id == owner_id && job.tenant_id == tenant.as_str() => {}
+        // Mismatch, cross-tenant, OR the job has no owner (trusted-only) — return 404.
+        _ => {
+            return Err(ApiError::not_found());
+        }
+    }
+
     let lines: Option<Vec<DiffLineDto>> = job
         .result_json
         .as_deref()
@@ -372,6 +393,22 @@ pub async fn get_diff_job(
 #[cfg(test)]
 mod tests {
     use super::entities_from_json;
+    use crate::{
+        routes::build_router,
+        state::{ApiLimits, ApiState},
+    };
+    use axum::{body::Body, http::Request};
+    use hacienda_core::{
+        auth::{
+            authn::{InMemoryTokenStore, Token},
+            AuthContext, AuthExtension, AuthState, Capability, CapabilitySet,
+        },
+        jobs::InMemoryJobStore,
+        tenancy::{ActorId, TenantCtx, TenantId},
+        HaciendaConfig, HaciendaFacade,
+    };
+    use std::sync::Arc;
+    use tower::ServiceExt;
 
     #[test]
     fn legacy_version_entities_do_not_reveal_span_text() {
@@ -389,5 +426,147 @@ mod tests {
         let json = serde_json::to_string(&entities_from_json(&stored)).unwrap();
 
         assert!(!json.contains("PRIVATE_CANARY_PERSON"), "{json}");
+    }
+
+    /// Direct handler tests for owner isolation on diff job polling.
+    /// These exercise `get_diff_job` via the handler directly, creating jobs
+    /// in the store first — the same pattern as `jobs.rs` tests.
+    ///
+    /// This avoids the silent early-return problem of HTTP integration tests
+    /// where the diff completes synchronously without a job id.
+    use crate::handlers::versions::get_diff_job;
+
+    /// A principal must not poll another principal's diff job in the same tenant (M-002 fix).
+    /// Returns 404, not 403, to avoid membership oracle (OWASP A01).
+    #[tokio::test]
+    async fn diff_job_same_tenant_cross_owner_is_404() {
+        use crate::state::ApiState;
+        use axum::extract::{Path, State};
+
+        let facade = Arc::new(HaciendaFacade::new(HaciendaConfig::default()).unwrap());
+        let job_store = InMemoryJobStore::new().into_arc();
+        let auth = AuthState::new(Arc::new(InMemoryTokenStore::new())).with_enabled(false);
+        let state = ApiState::new(facade, Arc::clone(&job_store), auth, ApiLimits::default());
+
+        // Create a job in the default tenant with owner "alice"
+        let job = job_store
+            .create(&TenantId::default_tenant(), Some("alice".to_string()))
+            .await
+            .expect("create must succeed");
+        let job_id = job.id.clone();
+
+        // Build parts for "bob" (different owner, same tenant)
+        let ctx = AuthContext::new("bob", CapabilitySet::new([Capability::DocumentsProcess]));
+        let mut parts = Request::new(()).into_parts().0;
+        parts.extensions.insert(AuthExtension(Arc::new(ctx)));
+
+        let cross_owner = get_diff_job(
+            State(state.clone()),
+            parts,
+            Path((uuid::Uuid::nil(), job_id.clone())),
+        )
+        .await;
+        assert!(
+            matches!(&cross_owner, Err(e) if e.code == crate::error::ApiErrorCode::NotFound),
+            "bob must not see alice's diff job, got: {cross_owner:?}"
+        );
+
+        // Same owner "alice" should succeed
+        let ctx = AuthContext::new("alice", CapabilitySet::new([Capability::DocumentsProcess]));
+        let mut parts = Request::new(()).into_parts().0;
+        parts.extensions.insert(AuthExtension(Arc::new(ctx)));
+
+        let same_owner = get_diff_job(State(state), parts, Path((uuid::Uuid::nil(), job_id))).await;
+        assert!(
+            same_owner.is_ok(),
+            "alice must still see her own diff job, got: {same_owner:?}"
+        );
+    }
+
+    /// A diff job with no owner (trusted in-process caller) must not be visible
+    /// to any authenticated principal — returns 404 like `/v1/jobs/{id}`.
+    #[tokio::test]
+    async fn diff_job_without_owner_invisible_to_authenticated() {
+        use crate::state::ApiState;
+        use axum::extract::{Path, State};
+
+        let facade = Arc::new(HaciendaFacade::new(HaciendaConfig::default()).unwrap());
+        let job_store = InMemoryJobStore::new().into_arc();
+        let auth = AuthState::new(Arc::new(InMemoryTokenStore::new())).with_enabled(false);
+        let state = ApiState::new(facade, Arc::clone(&job_store), auth, ApiLimits::default());
+
+        // Create a job with no owner (trusted caller)
+        let job = job_store
+            .create(&TenantId::default_tenant(), None)
+            .await
+            .expect("create must succeed");
+        let job_id = job.id.clone();
+
+        // Authenticated principal "alice" must not see it
+        let ctx = AuthContext::new("alice", CapabilitySet::new([Capability::DocumentsProcess]));
+        let mut parts = Request::new(()).into_parts().0;
+        parts.extensions.insert(AuthExtension(Arc::new(ctx)));
+
+        let result = get_diff_job(State(state), parts, Path((uuid::Uuid::nil(), job_id))).await;
+        assert!(
+            matches!(&result, Err(e) if e.code == crate::error::ApiErrorCode::NotFound),
+            "authenticated caller must not see owner-less diff job, got: {result:?}"
+        );
+    }
+
+    /// Cross-tenant diff job access must be 404, indistinguishable from missing.
+    /// Mirrors `cross_tenant_read_is_404_not_403` from jobs.rs.
+    #[tokio::test]
+    async fn diff_job_cross_tenant_is_404_not_403() {
+        use crate::state::ApiState;
+        use axum::extract::{Path, State};
+
+        let facade = Arc::new(HaciendaFacade::new(HaciendaConfig::default()).unwrap());
+        let job_store = InMemoryJobStore::new().into_arc();
+        let auth = AuthState::new(Arc::new(InMemoryTokenStore::new())).with_enabled(false);
+        let state = ApiState::new(facade, Arc::clone(&job_store), auth, ApiLimits::default());
+
+        // Job in tenant "acme" owned by "alice"
+        let acme = TenantId::new("acme");
+        let job = job_store
+            .create(&acme, Some("alice".to_string()))
+            .await
+            .expect("create must succeed");
+        let job_id = job.id.clone();
+
+        // Same principal id "alice" but in different tenant "globex"
+        fn parts_for(principal_id: &str, tenant: &str) -> axum::http::request::Parts {
+            let ctx = AuthContext::with_tenant(
+                principal_id,
+                TenantId::new(tenant),
+                CapabilitySet::new([Capability::DocumentsProcess]),
+            );
+            let mut parts = Request::new(()).into_parts().0;
+            parts.extensions.insert(AuthExtension(Arc::new(ctx)));
+            parts
+        }
+
+        let cross_tenant = get_diff_job(
+            State(state.clone()),
+            parts_for("alice", "globex"),
+            Path((uuid::Uuid::nil(), job_id.clone())),
+        )
+        .await;
+        assert!(
+            matches!(&cross_tenant, Err(e) if e.code == crate::error::ApiErrorCode::NotFound),
+            "alice-in-globex must not see acme's diff job"
+        );
+
+        // Same tenant "acme" must succeed
+        let same_tenant = get_diff_job(
+            State(state),
+            parts_for("alice", "acme"),
+            Path((uuid::Uuid::nil(), job_id)),
+        )
+        .await;
+        assert!(
+            same_tenant.is_ok(),
+            "alice-in-acme must still see her own diff job"
+        );
     }
 }
