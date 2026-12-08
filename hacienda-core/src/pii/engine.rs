@@ -569,7 +569,9 @@ mod tests {
         for (index, character) in text.char_indices() {
             if character.is_ascii_digit() {
                 assert!(
-                    entities.iter().any(|e| (e.start as usize..e.end as usize).contains(&index)),
+                    entities
+                        .iter()
+                        .any(|e| (e.start as usize..e.end as usize).contains(&index)),
                     "digit at {index} is outside every PII span: {entities:?}"
                 );
             }

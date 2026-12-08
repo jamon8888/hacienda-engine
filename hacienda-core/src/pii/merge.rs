@@ -69,9 +69,18 @@ pub fn merge_entities(
                 }
             }
             // A partial overlap below the threshold is still a real overlap. Redaction
-            // rewrites the text by slicing between spans, so keeping both would produce
-            // a reversed range. Drop the later span.
-            Some(last) if entity.start < last.end => {}
+            // rewrites the text by slicing between spans, so keeping the later span
+            // unclipped would produce a reversed range. Keep only the part of the
+            // later span that extends past the earlier one: the overlapped head is
+            // already redacted by `last`, and dropping the tail would leave validated
+            // characters visible.
+            Some(last) if entity.start < last.end => {
+                let mut clipped = entity;
+                clipped.start = clipped.start.max(last.end);
+                if clipped.end > clipped.start {
+                    merged.push(clipped);
+                }
+            }
             _ => merged.push(entity),
         }
     }
@@ -159,14 +168,38 @@ mod tests {
     }
 
     #[test]
-    fn should_drop_partial_overlaps_below_the_threshold() {
+    fn should_clip_partial_overlaps_to_the_earlier_span_end() {
         let merged = merge_entities(
             vec![regex_entity(PiiCategory::Email, 0, 10)],
             vec![model_entity(PiiCategory::Person, 8, 40, 0.9)],
             &MergeConfig::default(),
         );
-        assert_eq!(merged.len(), 1);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].start, 0);
         assert_eq!(merged[0].end, 10);
+        assert_eq!(merged[1].start, 10);
+        assert_eq!(merged[1].end, 40);
+    }
+
+    #[test]
+    fn should_keep_the_phone_tail_beyond_a_merged_model_span() {
+        // A model span that partially overlaps a longer regex detection at or
+        // below the configured threshold must not leave the regex tail
+        // unredacted: the clipped remainder keeps full coverage.
+        let merged = merge_entities(
+            vec![regex_entity(PiiCategory::PhoneNumber, 6, 17)],
+            vec![model_entity(PiiCategory::Person, 0, 11, 0.9)],
+            &MergeConfig::default(),
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].start, 0);
+        assert_eq!(merged[0].end, 11);
+        assert_eq!(merged[1].start, 11);
+        assert_eq!(merged[1].end, 17);
+        assert_eq!(merged[1].category, PiiCategory::PhoneNumber);
+        for pair in merged.windows(2) {
+            assert!(pair[0].end <= pair[1].start, "spans overlap: {pair:?}");
+        }
     }
 
     #[test]
