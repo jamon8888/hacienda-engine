@@ -559,6 +559,24 @@ mod tests {
     }
 
     #[test]
+    fn should_not_leave_ssn_digits_visible_when_a_longer_card_overlaps() {
+        // A card-shaped match can start with the first SSN and swallow the
+        // beginning of the second. Resolving that overlap must still cover
+        // every validated digit, including the second SSN's `-6789` tail.
+        let text = "SSN 123-45-6789 123-41-6789";
+        let entities = RegexEngine::new().unwrap().find_all(text);
+
+        for (index, character) in text.char_indices() {
+            if character.is_ascii_digit() {
+                assert!(
+                    entities.iter().any(|e| (e.start as usize..e.end as usize).contains(&index)),
+                    "digit at {index} is outside every PII span: {entities:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn should_find_nothing_in_text_without_pii() {
         assert!(categories("the quick brown fox").is_empty());
     }
