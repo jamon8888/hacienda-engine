@@ -203,6 +203,11 @@ jobs:
         working-directory: apps/hacienda-secrecy-client
         run: npx tauri build --target x86_64-apple-darwin
         env:
+          # rustc defaults the x86_64-apple-darwin link minimum to 10.13, below
+          # the 10.15 the CMake-built native objects require. `ld` then drops
+          # those archive members and reports "Undefined symbols for
+          # architecture x86_64" for tesseract symbols. Pin the same minimum.
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
