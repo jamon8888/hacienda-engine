@@ -1,0 +1,29 @@
+{
+  "name": "hacienda-linux-arm64-musl",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jamon8888/hacienda-engine.git"
+  },
+  "author": "Hacienda contributors",
+  "main": "hacienda-node.linux-arm64-musl.node",
+  "files": [
+    "hacienda-node.linux-arm64-musl.node"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "musl"
+  ],
+  "engines": {
+    "node": ">= 22"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

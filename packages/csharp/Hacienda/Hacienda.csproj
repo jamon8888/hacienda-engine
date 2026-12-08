@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Hacienda</RootNamespace>
+    <PackageId>Hacienda</PackageId>
+    <Version>0.1.0</Version>
+    <AssemblyVersion>0.1.0.0</AssemblyVersion>
+    <FileVersion>0.1.0.0</FileVersion>
+    <InformationalVersion>0.1.0</InformationalVersion>
+    <Description>xberg + PII/Compliance Distribution — GDPR/DORA/AI Act compliant document intelligence</Description>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
+    <RepositoryUrl>https://github.com/jamon8888/hacienda-engine</RepositoryUrl>
+    <Authors>Hacienda contributors</Authors>
+    <Company>Hacienda contributors</Company>
+    <Product>Hacienda</Product>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <!-- AnyCPU managed assembly so the PE `Machine` header stays processor-neutral
+         and consumers never see `warning CS8012: ... targets a different processor`.
+         Native asset resolution at consumer restore/build time is NOT this assembly's
+         own runtimes/<rid>/native/ payload — see the "Thin meta-package" note above,
+         this package carries none. It is NuGet's RID-fallback graph, driven by
+         runtime.json (rendered from runtime.json.template by CI) against
+         <RuntimeIdentifiers> below, which pulls in the matching
+         Hacienda.runtime.<rid> package for the consumer's RID. Keeping
+         <RuntimeIdentifiers> in sync with the RIDs actually published as
+         `*.runtime.<rid>` packages is enforced by
+         scripts/ci/check_csharp_rid_drift.py; a drift here reproduces the
+         `warning CS8012` / `FileNotFoundException` failure mode this list's
+         own doc comment describes. -->
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <RuntimeIdentifiers>win-x64;win-arm64;linux-x64;linux-arm64;osx-x64;osx-arm64</RuntimeIdentifiers>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../../../LICENSE" Pack="true" PackagePath="/" />
+    <!-- Thin meta-package: no runtimes/** payload here. Native closures ship in the
+         per-RID Hacienda.runtime.<rid> packages (see ../Hacienda.Runtime); this
+         package only carries the managed assembly plus runtime.json, which tells
+         NuGet's RID-fallback graph which runtime package to pull in for the
+         consumer's RID. runtime.json is rendered
+         from runtime.json.template by CI before pack; RequireRuntimeJson guards
+         against packing without it. -->
+    <None Include="runtime.json" Pack="true" PackagePath="/" Condition="Exists('runtime.json')" />
+  </ItemGroup>
+
+  <Target Name="RequireRuntimeJson" BeforeTargets="Pack">
+    <Error Condition="!Exists('runtime.json')"
+           Text="packages/csharp/Hacienda/runtime.json is missing. Render it from runtime.json.template (substituting {{VERSION}}) before packing Hacienda.csproj." />
+  </Target>
+
+  <ItemGroup>
+    <Compile Include="../src/**/*.cs" />
+  </ItemGroup>
+</Project>

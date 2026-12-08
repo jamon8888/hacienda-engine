@@ -4119,6 +4119,8 @@ mod tests {
             hierarchy: None,
             is_blank: None,
             layout_regions: None,
+            geometry: None,
+            viewports: None,
             speaker_notes: Some(format!("presenter note: {P7_CORPUS_EMAIL}")),
             section_name: None,
             sheet_name: None,
@@ -4137,6 +4139,9 @@ mod tests {
             subject: None,
             quad_points: None,
             marked_text: None,
+            vertices: None,
+            ink_list: None,
+            measure: None,
         };
 
         let form_field = xberg::PdfFormField {

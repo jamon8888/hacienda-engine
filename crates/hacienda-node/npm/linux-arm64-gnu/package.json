@@ -1,0 +1,29 @@
+{
+  "name": "hacienda-linux-arm64-gnu",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jamon8888/hacienda-engine.git"
+  },
+  "author": "Hacienda contributors",
+  "main": "hacienda-node.linux-arm64-gnu.node",
+  "files": [
+    "hacienda-node.linux-arm64-gnu.node"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "engines": {
+    "node": ">= 22"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
