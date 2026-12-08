@@ -657,7 +657,9 @@ impl ProviderTransportConfig {
 fn validate_egress_endpoint(value: &str) -> Result<(), TransportError> {
     let endpoint = reqwest::Url::parse(value).map_err(|_| TransportError::Failed)?;
     let host = endpoint.host_str().ok_or(TransportError::Failed)?;
-    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    // `Url::host_str` returns the bracketed IPv6 form (`[::1]`), so both spellings
+    // must satisfy the loopback rule or the documented address is rejected.
+    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]");
     if endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && loopback) {
         return Err(TransportError::Failed);
     }
@@ -2584,6 +2586,28 @@ mod tests {
         assert!(
             ProviderTransportConfig::new(
                 "http://127.0.0.1:8787/provider",
+                "local-model",
+                32,
+                "gateway-token",
+            )
+            .validate()
+            .is_ok()
+        );
+        // `Url::host_str` returns the bracketed IPv6 form; the documented IPv6
+        // loopback address must validate, not fall through to the egress denial.
+        assert!(
+            ProviderTransportConfig::new(
+                "http://[::1]:8787/provider",
+                "local-model",
+                32,
+                "gateway-token",
+            )
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            ProviderTransportConfig::new(
+                "http://localhost:8787/provider",
                 "local-model",
                 32,
                 "gateway-token",
