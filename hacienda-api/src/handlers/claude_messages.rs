@@ -752,9 +752,7 @@ fn json_schema_is_free_of_pii(schema: &Value) -> Result<(), ()> {
 
     match schema {
         Value::String(text) => contains_pii(text, engine),
-        Value::Array(items) => items
-            .iter()
-            .try_for_each(|item| json_schema_is_free_of_pii(item)),
+        Value::Array(items) => items.iter().try_for_each(json_schema_is_free_of_pii),
         Value::Object(object) => object.iter().try_for_each(|(key, child)| {
             // The property/definition name itself is PII-bearing content.
             contains_pii(key, engine)?;
