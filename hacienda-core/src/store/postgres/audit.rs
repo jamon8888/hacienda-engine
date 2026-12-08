@@ -523,9 +523,9 @@ fn row_to_entry(row: AuditEntryRow) -> Result<AuditEntry, AuditError> {
         // does not persist vertical provenance. Tracked separately from this fix, which
         // only restores compilation after `AuditEntry` gained the field.
         vertical: None,
-        // The `audit_entries` table has no `model` column yet; PostgreSQL currently
-        // stores neither model id nor checkpoint provenance.
-        model: None,
+        // `insert_entry` hashes the model id into the chain, so it must be read back or
+        // every verification recomputes a different hash and rejects the segment.
+        model: row.model,
         chain_hash: row.chain_hash,
     })
 }
