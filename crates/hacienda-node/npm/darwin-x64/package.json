@@ -1,0 +1,26 @@
+{
+  "name": "hacienda-darwin-x64",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jamon8888/hacienda-engine.git"
+  },
+  "author": "Hacienda contributors",
+  "main": "hacienda-node.darwin-x64.node",
+  "files": [
+    "hacienda-node.darwin-x64.node"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "engines": {
+    "node": ">= 22"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
