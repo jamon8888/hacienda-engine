@@ -7,12 +7,17 @@ réel quand les poids sont disponibles.
 ## Dépendances déclarées
 
 Xberg est consommé depuis l'upstream officiel, déjà déclaré dans les
-manifests (aucun ancien fork `jamon8888/xberg`):
+manifests (aucun ancien fork `jamon8888/xberg`). La façade publique `hacienda`
+ré-exporte Xberg ; la révision doit donc rester identique dans les manifests
+qui construisent cette surface. La révision courante fournit `calamine` 0.39.0
+(correctif de l'avis RUSTSEC-2026-0628) :
 
-- `Cargo.toml` (workspace): `xberg-io/xberg@507fca3d3cc5b8e71f0e416af4a8aec15e18d2cd`
+- `Cargo.toml` (workspace): `xberg-io/xberg@30ea0f7b5d9990042c3cf2ce1edffc9c157967a4`
 - `hacienda-core/Cargo.toml`: même révision, features `ner` (wasm32) / `ner-candle` (native)
-- `apps/hacienda-secrecy-client/src-tauri/Cargo.toml`: même révision, features
-  `tokio-runtime`, `embeddings`, `chunking`, `ort-dynamic`, pdf/office/email/etc.
+- `apps/hacienda-secrecy-client/src-tauri/Cargo.toml`: application Tauri autonome,
+  avec son propre pin et son propre `Cargo.lock`, alignés sur la même révision
+  `30ea0f7b5d9990042c3cf2ce1edffc9c157967a4` ; features `tokio-runtime`,
+  `embeddings`, `chunking`, `ort-dynamic`, pdf/office/email/etc.
 
 ## État de la préparation (warm-up)
 
