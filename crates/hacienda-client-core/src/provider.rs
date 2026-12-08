@@ -3132,20 +3132,64 @@ mod tests {
     }
 
     #[test]
-    fn provider_http_boundary_rejects_unlisted_destination_and_operation() {
-        let mut client =
-            ReqwestHttpClient::for_endpoint("https://gateway.example/v1").expect("HTTP client");
-        let request =
-            |method: &str, url: &str| ProviderHttpRequest::new(method, url, Vec::new(), Vec::new());
+    fn provider_http_boundary_rejects_unlisted_destination_and_operation_before_sending() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        // A local server answers any request that reaches it, so a removed guard
+        // cannot pass this test merely because a remote DNS lookup failed.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local boundary fixture");
+        let address = listener.local_addr().expect("fixture address");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking boundary fixture");
+        let reached_server = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_reached = Arc::clone(&reached_server);
+        let server_stop = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            while !server_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        server_reached.store(true, Ordering::SeqCst);
+                        socket
+                            .set_read_timeout(Some(Duration::from_millis(250)))
+                            .expect("fixture socket timeout");
+                        let mut request = [0_u8; 1024];
+                        let _ = socket.read(&mut request);
+                        let _ = socket.write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut client = ReqwestHttpClient::for_endpoint(format!("http://{address}/provider"))
+            .expect("loopback HTTP client");
+        let request = |method: &str, url: String| {
+            ProviderHttpRequest::new(method, url, Vec::new(), Vec::new())
+        };
+        let unlisted_rejected = client
+            .send(request("POST", format!("http://{address}/other")))
+            .is_err();
+        let method_rejected = client
+            .send(request("GET", format!("http://{address}/provider")))
+            .is_err();
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("boundary fixture thread");
+        assert!(unlisted_rejected, "unlisted destination was sent");
+        assert!(method_rejected, "non-POST operation was sent");
         assert!(
-            client
-                .send(request("POST", "https://other.example/v1"))
-                .is_err()
-        );
-        assert!(
-            client
-                .send(request("GET", "https://gateway.example/v1"))
-                .is_err()
+            !reached_server.load(Ordering::SeqCst),
+            "a rejected request reached the fixture server"
         );
         assert!(
             ProviderTransportConfig::new(
