@@ -14,10 +14,24 @@ Statut : **le mécanisme d’empaquetage `eng+fra` est implémenté; le paquet D
 
 ## Corpus OCR synthétique
 
-- `apps/hacienda-secrecy-client/scripts/generate_ocr_fixtures.py` génère le corpus et l’écrit dans `apps/hacienda-secrecy-client/src-tauri/tests/fixtures/`. Les fichiers sont commités en binaire parce que les runners natifs n’ont pas Pillow; le script documente la source de chaque fixture et ne contient que du texte synthétique.
+- `apps/hacienda-secrecy-client/scripts/generate_ocr_fixtures.py` génère cinq fichiers du corpus (`ocr-fra.png`, `ocr-eng.png`, `ocr-scanned.pdf`, `ocr-native.pdf`, `ocr-mixed.pdf`) dans `apps/hacienda-secrecy-client/src-tauri/tests/fixtures/`. Les fichiers sont commités en binaire parce que les runners natifs n’ont pas Pillow; le script documente la source de chaque fixture et ne contient que du texte synthétique.
+- `ocr-fra-eng.png` n’est **pas** généré par ce script: c’est une image bilingue de 1500×300 portant le texte `Bonjour Hacienda 2457`, ajoutée séparément au corpus. Pour la régénérer, rendre ce texte en noir sur fond blanc avec une police TrueType grasse et Pillow, puis committer le PNG obtenu dans le même dossier (le test attend `bonjour` et `hacienda`; une image équivalente suffit, sans correspondance octet pour octet). Depuis la racine du dépôt, par exemple:
+
+```sh
+python3 - <<'PY'
+from PIL import Image, ImageDraw, ImageFont
+
+font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 88)
+image = Image.new("RGB", (1500, 300), "white")
+ImageDraw.Draw(image).text((45, 80), "Bonjour Hacienda 2457", font=font, fill="black")
+image.save("apps/hacienda-secrecy-client/src-tauri/tests/fixtures/ocr-fra-eng.png", optimize=True)
+PY
+```
+
+Adapter le chemin de la police si elle n’est pas installée (Le de Vues: DejaVu Sans Bold, Liberation Sans Bold).
 - Le corpus couvre les formats annoncés par le ticket: image française (`ocr-fra.png`), image anglaise (`ocr-eng.png`), image français+anglais (`ocr-fra-eng.png`), PDF avec couche texte (`ocr-native.pdf`), PDF scanné image-only (`ocr-scanned.pdf`) et PDF mixte (`ocr-mixed.pdf`, page texte + page image).
 - Chaque cas est lu avec les langues annoncées: `fra` seul, `eng` seul, puis `fra+eng`. Le test exige un résultat unique, aucune erreur d’extraction, aucune page OCR non récupérée et la présence des mots attendus dans le texte extrait. Le texte OCR brut ne figure dans aucun message d’assertion: le client ne doit pas copier le texte extrait dans les logs.
-- Le test enfant tourne dans un processus séparé, avec `TESSDATA_PREFIX` pointant sur les packs embarqués, un cache Xberg isolé et le réseau fermé par un proxy local. Le test parent vérifie qu'aucun pack de langue n'a été matérialisé dans le cache.
+- Le test enfant tourne dans un processus séparé, avec `TESSDATA_PREFIX` pointant sur les packs embarqués, un cache Xberg isolé et des points de terminaison proxy injoignables (`127.0.0.1:9`) : le test ne désactive pas le réseau au niveau du système, il rend les téléchargements impossibles. Le test parent vérifie qu'aucun pack de langue n'a été matérialisé dans le cache.
 - `HACIENDA_OCR_TESSDATA_DIR` permet de rejouer le même corpus contre un autre dossier de packs. La CI desktop l'utilise pour rejouer le corpus contre les ressources réellement livrées par le bundle.
 
 ## Vérifications effectuées
@@ -25,7 +39,7 @@ Statut : **le mécanisme d’empaquetage `eng+fra` est implémenté; le paquet D
 - `npm run prepare:tessdata` a téléchargé les deux fichiers et validé les empreintes attendues.
 - Le test Rust du garde a passé; suite client complète après ajout du smoke OCR : **86 réussis, 1 ignoré**; `cargo check` du binaire et `cargo fmt --check` passent.
 - Le paquet Debian debug local a été construit avec `npm run tauri:build -- --debug --bundles deb`. `dpkg-deb -c` confirme que `eng.traineddata`, `fra.traineddata` et `NOTICE.txt` sont à `usr/lib/Hacienda Secrecy Client/resources/tessdata/`, soit le chemin résolu par `resource_dir/resources/tessdata`.
-- Un test Xberg extrait une image PNG synthétique (`Bonjour Hacienda 2457`) avec `TESSDATA_PREFIX` sur les modèles staged, un proxy local fermé et un cache Xberg temporaire vide. L’extraction réussit et aucun dossier de modèles n’est matérialisé dans le cache, preuve locale que la voie utilise les packs embarqués sans téléchargement.
+- Un test Xberg extrait une image PNG synthétique (`Bonjour Hacienda 2457`) avec `TESSDATA_PREFIX` sur les modèles staged, un cache Xberg temporaire vide et des points de terminaison proxy injoignables (`127.0.0.1:9`). L’extraction réussit et aucun dossier de modèles n’est matérialisé dans le cache, preuve locale que la voie utilise les packs embarqués sans téléchargement.
 - Le premier essai de bundle sans le sysroot GTK/GLib a échoué à `pkg-config`; le second, avec le préfixe de dépendances configuré, a réussi.
 - À exécuter après tout changement :
 
