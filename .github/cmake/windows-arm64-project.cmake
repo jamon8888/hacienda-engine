@@ -1,7 +1,9 @@
-# Leave CMAKE_SYSTEM_PROCESSOR at the toolchain's `ARM64` spelling. Tesseract's
-# CMakeLists matches "arm64" case-sensitively, and only that lowercase spelling
-# takes its `set(HAVE_NEON TRUE)` branch: simddetect.cpp is then compiled from
-# HAVE_NEON while dotproductneon.cpp stays out (it needs __ARM_NEON), which is
-# the LNK2019 for DotProductNEON seen on MSVC ARM64. Keeping `ARM64` falls
-# through to Tesseract's else() branch (HAVE_NEON FALSE), giving the generic
-# dot product and a consistent pair of guards.
+# Tesseract 5.5.5's NEON implementation does not compile with MSVC ARM64 intrinsics;
+# its case-sensitive architecture check keeps the generic OCR backend when this is uppercase.
+set(CMAKE_SYSTEM_PROCESSOR ARM64 CACHE STRING "" FORCE)
+
+# MSVC defines __aarch64__, which makes Tesseract reference NEON functions even
+# though its CMake architecture check intentionally selects the generic backend.
+if(MSVC)
+  add_compile_options(/U__aarch64__ /U__ARM_NEON)
+endif()
