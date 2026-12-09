@@ -203,6 +203,14 @@ jobs:
         working-directory: apps/hacienda-secrecy-client
         run: npx tauri build --target x86_64-apple-darwin
         env:
+          # Declare the Intel target processor. The job runs on an Apple Silicon
+          # runner, so without this CMake defaults CMAKE_SYSTEM_PROCESSOR to the
+          # host's arm64, which makes Tesseract compile its NEON sources for an
+          # x86_64 target where clang does not define __ARM_NEON -> undefined
+          # DotProductNEON / intSimdMatrixNEON at link time. Also pins the 10.15
+          # minimum baseapi.cpp needs.
+          CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/scripts/cmake/macos-x86_64-slice.cmake
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
