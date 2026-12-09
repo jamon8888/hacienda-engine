@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, 'feat/**', 'fix/**', 'codex/**', 'jamon8888/**']
 
 # Both jobs only read the repo and run tests against a locally-provisioned
 # Postgres — no job needs more than that.

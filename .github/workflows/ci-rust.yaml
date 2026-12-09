@@ -12,7 +12,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, 'feat/**', 'fix/**', 'codex/**', 'jamon8888/**']
 
 # Every job here only reads the repo and reports check results — no job needs
 # more than that, and the token must not outlive the job as writable

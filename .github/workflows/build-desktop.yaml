@@ -30,7 +30,7 @@ on:
       - "desktop-v*"
   pull_request:
     # Include feature bases so stacked client PRs run the native tests/builds.
-    branches: [main, 'feat/**']
+    branches: [main, 'feat/**', 'fix/**', 'codex/**', 'jamon8888/**']
     paths:
       - "apps/hacienda-secrecy-client/**"
       - ".github/workflows/build-desktop.yaml"
