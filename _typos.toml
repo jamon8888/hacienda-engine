@@ -121,6 +121,9 @@ Adresse = "Adresse"
 adresse = "adresse"
 autorisation = "autorisation"
 autoritative = "autoritative"
+# Same class again: docs/real-model-runtime.md (French) uses "ré-exporte", which the
+# English-only dictionary wants to collapse to "export".
+exporte = "exporte"
 confirme = "confirme"
 explicite = "explicite"
 existant = "existant"

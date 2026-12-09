@@ -576,7 +576,7 @@ impl TeamEmailClient {
             return Err(TeamEmailError::InvalidRequest);
         }
         let base = Url::parse(&base_url).map_err(|_| TeamEmailError::InvalidRequest)?;
-        if !matches!(base.scheme(), "http" | "https")
+        if base.scheme() != "https"
             || !base.username().is_empty()
             || base.password().is_some()
             || base.query().is_some()
@@ -586,6 +586,8 @@ impl TeamEmailClient {
         }
         let http = Client::builder()
             .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(|_| TeamEmailError::Unavailable)?;
         Ok(Self { http, base, token })
@@ -953,6 +955,8 @@ mod tests {
     #[test]
     fn client_rejects_credential_bearing_base_urls() {
         for url in [
+            "http://gateway.example",
+            "http://127.0.0.1:8000",
             "https://user:pass@gateway.example",
             "file:///etc/passwd",
             "https://gateway.example/?token=secret",
