@@ -96,7 +96,7 @@ Le contrat de topologie **existe déjà** et encode une bonne partie de la répo
 | T2 | **Aucune rotation ni récupération de clé** dans le client : `rotate`/`recover`/`backup` introuvables ; la clé est créée une fois dans le keyring, pas sauvegardée. Keychain perdu ⇒ tokens irréversibles. | `main.rs` (`OsCredentialKeyStore`) |
 | T3 | **Durabilité du coffre non prouvée** : les liaisons document/version/vault vivent en `HashMap` de session ; le rechargement après redémarrage n’est pas établi (#131 addendum). | `main.rs` (`LocalFullDocumentService`) |
 | T4 | **Pas de politique réseau/egress vérifiée** au-delà du flag `provider_send_enabled` : la « politique réseau complémentaire » de #121 n’a pas de point d’application dans le client. | `main.rs` |
-| T5 | **Audit local** : `FileAuditStore`/Postgres coexistent ; pour un dossier opposable il faut trancher ce que l’audit prouve (motif, document, token, horodatage) sans stocker de clair. Lien direct avec #122. | `hacienda_core::audit` |
+| T5 | **Audit local** : contrat minimal et limites documentés dans [`156-audit-local.md`](156-audit-local.md). Le schéma actuel est un journal par span, pas un journal d'opérations de dossier : acteur/motif/document/capacité ne sont pas persistés comme tels, le token reste absent et le timestamp n'est pas couvert par `chain_hash`. | `hacienda_core::audit` |
 
 ---
 

@@ -523,9 +523,9 @@ fn row_to_entry(row: AuditEntryRow) -> Result<AuditEntry, AuditError> {
         // does not persist vertical provenance. Tracked separately from this fix, which
         // only restores compilation after `AuditEntry` gained the field.
         vertical: None,
-        // The `audit_entries` table has no `model` column yet; PostgreSQL currently
-        // stores neither model id nor checkpoint provenance.
-        model: None,
+        // `insert_entry` hashes the model id into the chain, so it must be read back or
+        // every verification recomputes a different hash and rejects the segment.
+        model: row.model,
         chain_hash: row.chain_hash,
     })
 }
@@ -577,10 +577,8 @@ struct AuditEntryRow {
     pipeline_version: String,
     config_hash: String,
     principal: Option<String>,
-    // Part of the SELECT column list and of the audit provenance contract, but
-    // Postgres currently stores neither model id nor checkpoint provenance (see
-    // `model: None` at the insert site), so nothing reads it back yet.
-    #[expect(dead_code)]
+    // Persisted by `insert_entry` (it feeds the entry hash) and read back by
+    // `row_to_entry`, which needs it to recompute that same hash on verification.
     model: Option<String>,
     chain_hash: String,
     created_at: DateTime<Utc>,

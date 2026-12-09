@@ -1,0 +1,54 @@
+{
+  "name": "hacienda-wasm",
+  "version": "0.1.0",
+  "private": false,
+  "description": "xberg + PII/Compliance Distribution — GDPR/DORA/AI Act compliant document intelligence",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jamon8888/hacienda-engine",
+    "directory": "crates/hacienda-wasm"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "files": [
+    "pkg",
+    "*.wasm",
+    "*.d.ts",
+    "README.md"
+  ],
+  "main": "pkg/nodejs/hacienda_wasm.js",
+  "module": "pkg/web/hacienda_wasm.js",
+  "types": "pkg/nodejs/hacienda_wasm.d.ts",
+  "exports": {
+    ".": {
+      "types": "./pkg/nodejs/hacienda_wasm.d.ts",
+      "browser": "./pkg/web/hacienda_wasm.js",
+      "import": "./pkg/nodejs/hacienda_wasm.js",
+      "require": "./pkg/nodejs/hacienda_wasm.js",
+      "default": "./pkg/nodejs/hacienda_wasm.js"
+    }
+  },
+  "engines": {
+    "node": ">= 22"
+  },
+  "scripts": {
+    "build": "wasm-pack build --target nodejs --out-dir pkg/nodejs",
+    "build:ci": "wasm-pack build --release --target nodejs --out-dir pkg/nodejs",
+    "build:wasm:web": "wasm-pack build --release --target web --out-dir pkg/web",
+    "build:wasm:bundler": "wasm-pack build --release --target bundler --out-dir pkg/bundler",
+    "build:wasm:nodejs": "wasm-pack build --release --target nodejs --out-dir pkg/nodejs",
+    "build:wasm:deno": "wasm-pack build --release --target deno --out-dir pkg/deno",
+    "build:all": "npm run build:wasm:web && npm run build:wasm:bundler && npm run build:wasm:nodejs && npm run build:wasm:deno && find pkg -name .gitignore -delete",
+    "test": "vitest run",
+    "test:watch": "vitest watch",
+    "test:coverage": "vitest run --coverage",
+    "clean": "rm -rf pkg dist"
+  },
+  "devDependencies": {
+    "vitest": "^5.0.5",
+    "@vitest/coverage-v8": "^5.0.5"
+  }
+}

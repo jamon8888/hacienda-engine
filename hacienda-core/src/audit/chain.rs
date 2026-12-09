@@ -196,6 +196,22 @@ mod tests {
         }
     }
 
+    /// This test records the current limit explicitly: several serialized fields are
+    /// not included in the legacy chain hash and can be edited without detection.
+    #[test]
+    fn should_document_fields_not_covered_by_the_chain_hash() {
+        let mut chain = AuditChain::new("cfg");
+        chain.push(input("synthetic-id"));
+        let entry = &mut chain.entries[0];
+        entry.timestamp = "2000-01-01T00:00:00Z".into();
+        entry.span_length = 999;
+        entry.confidence = Some(0.25);
+        entry.source = EntitySource::Manual;
+        entry.pipeline_version = "synthetic-altered-version".into();
+
+        assert!(chain.verify().is_ok());
+    }
+
     /// Vertical provenance is inside the chain hash exactly like `principal` and
     /// `category` — rewriting it at rest must invalidate the entry, or the audit trail
     /// would answer "which vertical detected this" with a field an operator could edit
