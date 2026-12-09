@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { isDossierCapacityError } from "./dossier-errors.js";
 import {
   createRendererBridge,
   createTurnRequest,
@@ -8,6 +9,16 @@ import {
   readTokenizedChunks,
   tokenizedTextToDocument,
 } from "./tauri-bridge.js";
+
+test("dossier capacity failures stay distinct from ingestion failures", () => {
+  assert.equal(
+    isDossierCapacityError(
+      "Dossier inventory has insufficient encrypted space for pending status updates",
+    ),
+    true,
+  );
+  assert.equal(isDossierCapacityError(new Error("Dossier entry is unavailable")), false);
+});
 
 test("provider requests use the exact Tauri command and DTO wire shape", async () => {
   const calls = [];
@@ -252,6 +263,35 @@ test("local dossier bridge validates inventories and rejects unsafe paths", asyn
       ...inventory,
       entries: [{ ...inventory.entries[0], relative_path: "../outside.pdf" }],
     })).pickLocalDossier(),
+    /Invalid local dossier entry/,
+  );
+});
+
+test("local dossier restoration validates persisted per-file processing state", async () => {
+  const inventory = {
+    dossier_ref: "dossier_opaque",
+    complete: true,
+    entries: [{
+      reference: "entry_opaque",
+      relative_path: "nested/brief.pdf",
+      kind: "file",
+      status: "ready",
+      reason: null,
+    }],
+  };
+  const calls = [];
+  const bridge = createRendererBridge(async (...args) => {
+    calls.push(args);
+    return inventory;
+  });
+  assert.deepEqual(await bridge.restoreLocalDossier(), inventory);
+  assert.deepEqual(calls, [["restore-local-dossier"]]);
+  assert.equal(await createRendererBridge(async () => null).restoreLocalDossier(), null);
+  await assert.rejects(
+    createRendererBridge(async () => ({
+      ...inventory,
+      entries: [{ ...inventory.entries[0], status: "unknown" }],
+    })).restoreLocalDossier(),
     /Invalid local dossier entry/,
   );
 });
