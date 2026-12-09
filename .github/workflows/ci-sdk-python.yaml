@@ -15,7 +15,7 @@ on:
       - "hacienda-core/**"
       - ".github/workflows/ci-sdk-python.yaml"
   pull_request:
-    branches: [main]
+    branches: [main, 'feat/**', 'fix/**', 'codex/**', 'jamon8888/**']
     paths:
       - "sdks/python/**"
       - "sdks/scripts/**"

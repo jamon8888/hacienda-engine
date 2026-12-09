@@ -16,7 +16,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, 'feat/**', 'fix/**', 'codex/**', 'jamon8888/**']
   workflow_dispatch:
     inputs:
       upload_artifacts:
