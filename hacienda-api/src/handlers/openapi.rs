@@ -40,6 +40,8 @@ use crate::state::ApiState;
         crate::handlers::xberg_surface::cache_warm,
         crate::handlers::documents::process_documents,
         crate::handlers::documents::process_documents_async,
+        crate::handlers::documents::process_documents_protected,
+        crate::handlers::documents::process_documents_protected_async,
         crate::handlers::claude_messages::messages,
         crate::handlers::claude_mod::session,
         crate::handlers::claude_mod::events,

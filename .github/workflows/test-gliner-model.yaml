@@ -10,6 +10,10 @@ on:
       - "apps/hacienda-secrecy-client/src-tauri/src/**"
       - "apps/hacienda-secrecy-client/scripts/install_gliner2_pii.py"
       - "apps/hacienda-secrecy-client/models/gliner2-pii/manifest.json"
+      - "hacienda-api/Cargo.toml"
+      - "hacienda-api/src/**"
+      - "hacienda-api/tests/**"
+      - "hacienda-core/src/**"
       - ".github/workflows/test-gliner-model.yaml"
 
 permissions:
@@ -70,4 +74,13 @@ jobs:
           --manifest-path apps/hacienda-secrecy-client/src-tauri/Cargo.toml
           --bin hacienda-secrecy-client
           pinned_gliner2_model_redacts_claude_codex_requests_and_responses
+          -- --ignored --nocapture
+
+      - name: Test protected document HTTP responses
+        env:
+          HACIENDA_NER_MODEL_DIR: ${{ runner.temp }}/gliner2-pii
+        run: >-
+          cargo test --locked -p hacienda-api
+          --test protected_documents_model
+          pinned_gliner_protected_sync_and_async_routes_omit_source_pii
           -- --ignored --nocapture
