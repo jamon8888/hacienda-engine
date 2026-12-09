@@ -38,6 +38,7 @@ use hacienda_client_core::{
 };
 use hacienda_core::{
     auth::{AuthContext, Caller, Capability},
+    pii::RegexEngine,
     HaciendaError, HaciendaFacade,
 };
 use serde_json::{Map, Value};
@@ -459,9 +460,9 @@ fn validate_and_collect_text_paths(body: &Value) -> Result<Vec<String>, ()> {
     }
     for (index, message) in messages.iter().enumerate() {
         let message = message.as_object().ok_or(())?;
-        reject_unknown_keys(message, &["role", "content", "name"])?;
+        reject_unknown_keys(message, &["role", "content", "name", "output_config"])?;
         let role = require_string(message, "role")?;
-        if !matches!(role, "user" | "assistant") {
+        if !matches!(role, "user" | "assistant" | "system") {
             return Err(());
         }
         if let Some(name) = message.get("name") {
@@ -476,6 +477,9 @@ fn validate_and_collect_text_paths(body: &Value) -> Result<Vec<String>, ()> {
             vec!["messages".into(), index.to_string(), "content".into()],
             &mut paths,
         )?;
+        if let Some(output_config) = message.get("output_config") {
+            validate_output_config(output_config)?;
+        }
     }
     if let Some(system) = object.get("system") {
         collect_content(system, vec!["system".into()], &mut paths)?;
@@ -491,7 +495,6 @@ fn validate_and_collect_text_paths(body: &Value) -> Result<Vec<String>, ()> {
     }
     for key in [
         "thinking",
-        "output_config",
         "container",
         "context_management",
         "stop_sequences",
@@ -500,6 +503,9 @@ fn validate_and_collect_text_paths(body: &Value) -> Result<Vec<String>, ()> {
         if let Some(value) = object.get(key) {
             collect_all_strings(value, vec![key.into()], &mut paths)?;
         }
+    }
+    if let Some(output_config) = object.get("output_config") {
+        validate_output_config(output_config)?;
     }
     Ok(paths)
 }
@@ -535,7 +541,7 @@ fn collect_tools(value: &Value, path: Vec<String>, paths: &mut Vec<String>) -> R
         if !input_schema.is_object() {
             return Err(());
         }
-        collect_all_strings(input_schema, path_with(&tool_path, "input_schema"), paths)?;
+        json_schema_is_free_of_pii(input_schema)?;
         if let Some(cache_control) = tool.get("cache_control") {
             validate_cache_control(cache_control)?;
         }
@@ -677,15 +683,91 @@ fn collect_all_strings(
 }
 
 fn validate_cache_control(value: &Value) -> Result<(), ()> {
+    if value.is_null() {
+        return Err(());
+    }
     let object = value.as_object().ok_or(())?;
-    reject_unknown_keys(object, &["type"])?;
+    reject_unknown_keys(object, &["type", "ttl"])?;
     if !matches!(
         object.get("type").and_then(Value::as_str),
         Some("ephemeral")
     ) {
         return Err(());
     }
+    if object
+        .get("ttl")
+        .is_some_and(|ttl| !matches!(ttl.as_str(), Some("5m" | "1h")))
+    {
+        return Err(());
+    }
     Ok(())
+}
+
+fn validate_output_config(value: &Value) -> Result<(), ()> {
+    // Explicit nulls are refused rather than forwarded: the provider would
+    // reject the shape, and this handler fails closed with HTTP 400 instead of
+    // turning a client mistake into HTTP 500.
+    if value.is_null() {
+        return Err(());
+    }
+    let object = value.as_object().ok_or(())?;
+    reject_unknown_keys(object, &["effort", "format"])?;
+    if object.get("effort").is_some_and(|effort| {
+        !matches!(
+            effort.as_str(),
+            Some("low" | "medium" | "high" | "xhigh" | "max")
+        )
+    }) {
+        return Err(());
+    }
+    if let Some(format) = object.get("format") {
+        let format = format.as_object().ok_or(())?;
+        reject_unknown_keys(format, &["type", "schema"])?;
+        if format.get("type").and_then(Value::as_str) != Some("json_schema")
+            || !format.get("schema").is_some_and(Value::is_object)
+        {
+            return Err(());
+        }
+        let schema = format.get("schema").ok_or(())?;
+        json_schema_is_free_of_pii(schema)?;
+    }
+    Ok(())
+}
+
+/// A JSON Schema is a contract, not free text: rewriting its `enum`, `const`, or
+/// `pattern` values would change what the provider is asked to emit, and naming
+/// a property after real PII would forward that PII. Both are refused here —
+/// after this check the schema is forwarded byte-for-byte.
+///
+/// Property and definition names are exempt from the tenant-key rule: a schema
+/// may legitimately describe a field named after a tenant. Request fields keep
+/// their own checks (`reject_unknown_keys` at the call sites).
+fn json_schema_is_free_of_pii(schema: &Value) -> Result<(), ()> {
+    static ENGINE: std::sync::OnceLock<Option<RegexEngine>> = std::sync::OnceLock::new();
+    let engine = ENGINE
+        .get_or_init(|| RegexEngine::new().ok())
+        .as_ref()
+        // Fail closed: a schema that cannot be inspected is not forwarded.
+        .ok_or(())?;
+
+    match schema {
+        Value::String(text) => contains_pii(text, engine),
+        Value::Array(items) => items.iter().try_for_each(json_schema_is_free_of_pii),
+        Value::Object(object) => object.iter().try_for_each(|(key, child)| {
+            // The property/definition name itself is PII-bearing content.
+            contains_pii(key, engine)?;
+            json_schema_is_free_of_pii(child)
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn contains_pii(text: &str, engine: &RegexEngine) -> Result<(), ()> {
+    if engine.find_all(text).is_empty() {
+        Ok(())
+    } else {
+        Err(())
+    }
 }
 
 fn reject_unknown_keys(object: &Map<String, Value>, allowed: &[&str]) -> Result<(), ()> {
@@ -2046,6 +2128,114 @@ mod tests {
             "messages": [{"role": "user", "content": "hello"}]
         });
         assert!(validate_and_collect_text_paths(&tool).is_err());
+    }
+
+    #[test]
+    fn claude_code_output_config_is_supported_but_remains_strict() {
+        let body = serde_json::json!({
+            "model": "claude-code", "max_tokens": 32, "stream": true,
+            "output_config": {"effort": "high"},
+            "messages": [{
+                "role": "user", "content": [{"type": "text", "text": "hello",
+                    "cache_control": {"type": "ephemeral"}}]
+            }, {
+                "role": "system", "content": [],
+                "output_config": {"effort": "high"}
+            }]
+        });
+        assert!(validate_and_collect_text_paths(&body).is_ok());
+
+        let unknown = serde_json::json!({
+            "model": "claude-code", "max_tokens": 32, "stream": true,
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "system", "content": "hello",
+                "output_config": {"effort": "high", "future_option": true}}]
+        });
+        assert!(validate_and_collect_text_paths(&unknown).is_err());
+    }
+
+    #[test]
+    fn output_config_schema_constraints_are_forwarded_untouched() {
+        // `enum`/`const`/`pattern` are the schema's contract: rewriting them
+        // would change what the provider emits, so they must not be collected.
+        let body = serde_json::json!({
+            "model": "claude-code", "max_tokens": 32, "stream": true,
+            "output_config": {"format": {
+                "type": "json_schema",
+                "schema": {"type": "object", "properties": {
+                    "account": {"type": "string", "pattern": "^\\d{3}-\\d{2}$"},
+                    "status": {"enum": ["pending", "settled"]},
+                    "kind": {"const": "wire"}
+                }}
+            }},
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let paths = validate_and_collect_text_paths(&body).expect("supported schema request");
+        assert!(
+            paths
+                .iter()
+                .all(|path| !path.contains("/output_config/format/schema")),
+            "schema strings must not be collected for redaction: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn output_config_schema_with_pii_in_a_property_name_is_refused() {
+        // A property/definition name that carries PII cannot be redacted
+        // without breaking the schema, so the request is refused with 400.
+        let body = serde_json::json!({
+            "model": "claude-code", "max_tokens": 32, "stream": true,
+            "output_config": {"format": {
+                "type": "json_schema",
+                "schema": {"type": "object", "properties": {
+                    "bob@example.com": {"type": "string"}
+                }}
+            }},
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        assert!(validate_and_collect_text_paths(&body).is_err());
+    }
+
+    #[test]
+    fn output_config_schema_with_tenant_field_name_is_accepted() {
+        // The tenant-key rule guards request fields, not JSON Schema property
+        // names: a schema may legitimately describe a tenant-scoped field.
+        let body = serde_json::json!({
+            "model": "claude-code", "max_tokens": 32, "stream": true,
+            "output_config": {"format": {
+                "type": "json_schema",
+                "schema": {"type": "object", "properties": {
+                    "tenant_id": {"type": "string"},
+                    "tenant_codes": {"type": "array"}
+                }}
+            }},
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        assert!(validate_and_collect_text_paths(&body).is_ok());
+    }
+
+    #[test]
+    fn explicit_null_output_config_and_cache_control_are_refused() {
+        let null_output = serde_json::json!({
+            "model": "claude-code", "max_tokens": 32, "stream": true,
+            "output_config": null,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        assert!(validate_and_collect_text_paths(&null_output).is_err());
+
+        let null_format = serde_json::json!({
+            "model": "claude-code", "max_tokens": 32, "stream": true,
+            "output_config": {"format": null},
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        assert!(validate_and_collect_text_paths(&null_format).is_err());
+
+        let null_cache = serde_json::json!({
+            "model": "claude-code", "max_tokens": 32, "stream": true,
+            "messages": [{"role": "user", "content": [{"type": "text",
+                "text": "hello", "cache_control": null}]}]
+        });
+        assert!(validate_and_collect_text_paths(&null_cache).is_err());
     }
 
     #[tokio::test]

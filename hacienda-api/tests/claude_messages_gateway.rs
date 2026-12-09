@@ -395,6 +395,46 @@ async fn split_pii_is_redacted_before_any_delta_and_upstream_stays_token_only() 
 }
 
 #[tokio::test]
+async fn claude_code_output_config_reaches_provider_after_prompt_redaction() {
+    let provider = ScriptedProvider::new(text_block(&["safe reply"]));
+    let app = router(state(provider.clone()));
+    let mut body = request();
+    body["output_config"] = json!({"effort": "high"});
+    body["context_management"] = json!({"edits": []});
+    body["messages"][0]["output_config"] = json!({"effort": "high"});
+    body["messages"][0]["content"][0]["cache_control"] = json!({"type": "ephemeral", "ttl": "1h"});
+    body["messages"]
+        .as_array_mut()
+        .expect("messages")
+        .push(json!({
+            "role": "system",
+            "content": format!("Additional system context for {EMAIL}"),
+            "output_config": {"effort": "high"}
+        }));
+
+    let response = post(&app, body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = sse_body(response).await;
+
+    let bodies = provider.bodies.lock().expect("bodies lock");
+    assert_eq!(bodies.len(), 1);
+    let forwarded = &bodies[0];
+    assert_eq!(forwarded["output_config"]["effort"], "high");
+    assert_eq!(forwarded["context_management"]["edits"], json!([]));
+    assert_eq!(forwarded["messages"][0]["output_config"]["effort"], "high");
+    assert_eq!(forwarded["messages"][1]["output_config"]["effort"], "high");
+    assert_eq!(
+        forwarded["messages"][0]["content"][0]["cache_control"]["ttl"],
+        "1h"
+    );
+    let forwarded = serde_json::to_string(forwarded).expect("forwarded JSON");
+    assert!(
+        !forwarded.contains(EMAIL),
+        "provider received unredacted prompt text"
+    );
+}
+
+#[tokio::test]
 async fn keepalive_comments_are_relayed_as_content_free_frames() {
     let mut script = text_block(&["safe reply"]);
     let keepalive = ProviderSseEvent {
