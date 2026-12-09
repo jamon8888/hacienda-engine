@@ -10,8 +10,8 @@
 /** @typedef {{ documentRef: string, versionRef: string, originalRef: string, viewerRef: string, capabilityRef: string }} OpenOriginalReferences */
 /** @typedef {{ tokenized: TokenizedText, references: OpaqueTokenReference[] }} OpenLocalViewerRequest */
 /** @typedef {{ provider_send_enabled: boolean, detector: "local_model" | "regex_only" }} LocalPiiStatus */
-/** @typedef {{ schema_version: string, document_id: string, version_id: string, source: { mime_type: string, original_ref: string, viewer_ref: string, capability_ref: string }, metadata_token_only: Record<string, unknown>, editor: Record<string, unknown>, search_projection: Record<string, unknown>, provenance: Record<string, unknown>, review_required?: boolean, rag_ready?: boolean }} DocumentProjection */
-/** @typedef {{ reference: string, relative_path: string, kind: "file" | "directory" | "link" | "special" | "unknown", status: "discovered" | "excluded" | "failed" | "processing" | "needs_review" | "ready", reason: string | null }} LocalDossierEntry */
+/** @typedef {{ schema_version: string, document_id: string, version_id: string, source: { mime_type: string, original_ref: string, viewer_ref: string, capability_ref: string }, metadata_token_only: Record<string, unknown>, editor: Record<string, unknown>, search_projection: Record<string, unknown>, provenance: Record<string, unknown>, review_required?: boolean, rag_ready?: boolean, dossier_state_saved?: boolean }} DocumentProjection */
+/** @typedef {{ reference: string, document_ref?: string | null, relative_path: string, kind: "file" | "directory" | "link" | "special" | "unknown", status: "discovered" | "excluded" | "failed" | "processing" | "needs_review" | "ready", reason: string | null }} LocalDossierEntry */
 /** @typedef {{ dossier_ref: string, entries: LocalDossierEntry[], complete: boolean }} LocalDossierInventory */
 /** @typedef {{ source_ref: string, mailbox_ref: string, operation: { operation: string }, privacy_mode?: string, dossier_id?: string }} TeamIngestRequest */
 /** @typedef {{ job_id: string }} TeamJobRequest */
@@ -20,7 +20,7 @@
 /** @typedef {{ capability_ref: string }} TeamViewerActionRequest */
 /** @typedef {{ request: ProviderRequest | OpenOriginalRequest | OpenLocalViewerRequest | { category: string, value: string } | { query: string } | { dossier_ref: string, entry_ref: string } | { document_ref: string, version_ref: string } | { workspace_id: string } | { document_ref: string, version_ref: string, editor: Record<string, unknown> } | TeamIngestRequest | TeamJobRequest | TeamSearchRequest | TeamViewerCapabilityRequest | TeamViewerActionRequest } | { token: string } | { job_id: string } | { capability_ref: string }} InvokePayload */
 /** @typedef {{ title_token_only: string, content_token_only: string, ordinal: number, score: number }} LocalSearchResult */
-/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "ingest-dossier-entry" | "publish-tokenized-workspace" | "get-tokenized-workspace" | "revoke-tokenized-workspace" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
+/** @typedef {(command: "stream-claude" | "stream-codex" | "open-original" | "open-local-viewer" | "local-viewer-content" | "reveal-local-token" | "pseudonymize-selection" | "local-pii-status" | "pick-document" | "pick-local-dossier" | "restore-local-dossier" | "ingest-dossier-entry" | "publish-tokenized-workspace" | "get-tokenized-workspace" | "revoke-tokenized-workspace" | "install-local-rag-model" | "search-local-documents" | "load-document" | "list-local-documents" | "save-document" | "team-email-sources" | "team-email-ingest" | "team-email-job" | "team-email-job-result" | "team-email-search" | "team-viewer-capability" | "team-viewer-reveal" | "team-viewer-open" | "team-viewer-audit", payload?: InvokePayload) => Promise<unknown>} RendererInvoke */
 /** @typedef {{ workspace_id: string, path: string, document_count: number, excluded_count: number, partial: true, document_ref: string, version_ref: string }} TokenWorkspacePublication */
 /** @typedef {{ sequence: number, text: string, references: OpaqueTokenReference[] }} TokenizedChunk */
 /** @typedef {{ source_ref: string, mailbox_refs: string[] }} TeamEmailSource */
@@ -241,12 +241,9 @@ function isLocalDossierKind(value) {
   );
 }
 
-/** @param {unknown} value @returns {value is "discovered" | "excluded" | "failed"} */
+/** @param {unknown} value @returns {value is LocalDossierEntry["status"]} */
 function isLocalDossierStatus(value) {
-  return (
-    typeof value === "string" &&
-    ["discovered", "excluded", "failed"].includes(value)
-  );
+  return typeof value === "string" && ["discovered", "excluded", "processing", "ready", "needs_review", "failed"].includes(value);
 }
 
 /** @param {unknown} value @returns {value is DocumentProjection} */
@@ -268,7 +265,8 @@ function isDocumentProjection(value) {
     !isRecord(value.provenance) ||
     (value.review_required !== undefined &&
       typeof value.review_required !== "boolean") ||
-    (value.rag_ready !== undefined && typeof value.rag_ready !== "boolean")
+    (value.rag_ready !== undefined && typeof value.rag_ready !== "boolean") ||
+    (value.dossier_state_saved !== undefined && typeof value.dossier_state_saved !== "boolean")
   ) {
     return false;
   }
@@ -781,6 +779,7 @@ export function tokenizedTextToDocument(tokenizedText) {
  *   localPiiStatus: () => Promise<LocalPiiStatus>,
  *   pickDocument: () => Promise<DocumentProjection>,
  *   pickLocalDossier: () => Promise<LocalDossierInventory>,
+ *   restoreLocalDossier: () => Promise<LocalDossierInventory | null>,
  *   ingestDossierEntry: (request: { dossierRef: string, entryRef: string }) => Promise<DocumentProjection>,
  *   publishTokenizedWorkspace: (request: { documentRef: string, versionRef: string }) => Promise<TokenWorkspacePublication>,
  *   getTokenizedWorkspace: () => Promise<TokenWorkspacePublication | null>,
@@ -830,6 +829,9 @@ export function createRendererBridge(invoke) {
       },
       pickLocalDossier: async () => {
         throw new Error("Local dossier picker is unavailable");
+      },
+      restoreLocalDossier: async () => {
+        throw new Error("Local dossier restoration is unavailable");
       },
       ingestDossierEntry: async () => {
         throw new Error("Local dossier ingestion is unavailable");
@@ -952,6 +954,10 @@ export function createRendererBridge(invoke) {
     },
     async pickLocalDossier() {
       return readLocalDossierInventory(await invoke("pick-local-dossier"));
+    },
+    async restoreLocalDossier() {
+      const response = await invoke("restore-local-dossier");
+      return response === null ? null : readLocalDossierInventory(response);
     },
     /** @param {{ dossierRef: string, entryRef: string }} request */
     async ingestDossierEntry({ dossierRef, entryRef }) {

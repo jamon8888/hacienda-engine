@@ -47,7 +47,8 @@ mod token_workspace;
 mod vault_integration;
 mod vault_key;
 use local_dossier::{
-    is_supported_document, scan as scan_local_dossier, LocalDossierInventory, LocalDossierState,
+    is_supported_document, restore as restore_local_dossier, scan as scan_local_dossier,
+    LocalDossierInventory, LocalDossierSnapshot, LocalDossierState,
 };
 use team_email::{
     TeamAcceptedJob, TeamAuditResponse, TeamEmailClient, TeamEmailError, TeamIngestRequest,
@@ -135,6 +136,8 @@ struct DocumentProjectionResponse {
     provenance: serde_json::Value,
     review_required: bool,
     rag_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dossier_state_saved: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1523,13 +1526,16 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_document(&path).await?;
-        self.ingest_bytes(filename, expected_mime, bytes).await
+        self.ingest_bytes(filename, expected_mime, bytes, None)
+            .await
     }
 
     async fn ingest_open_file(
         &mut self,
         filename: String,
         file: std::fs::File,
+        document_ref: String,
+        expected_content_blake3: String,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         if !is_supported_document(std::ffi::OsStr::new(&filename)) {
             return Err("Selected document format is outside the local v1 allowlist".to_owned());
@@ -1537,7 +1543,21 @@ impl LocalFullDocumentService {
         let expected_mime = xberg::detect_mime_type(filename.clone(), false)
             .map_err(|_| "Selected document format is unsupported by this build".to_owned())?;
         let bytes = read_selected_file(file).await?;
-        self.ingest_bytes(filename, expected_mime, bytes).await
+        if !local_dossier::content_matches(&expected_content_blake3, &bytes) {
+            return Err("Dossier source changed after it was scanned".to_owned());
+        }
+        if let Some(stored) = self.documents.get(&document_ref) {
+            let binding = stored.binding.clone();
+            let projection = document_projection(
+                stored.backend_document.editor(),
+                &binding,
+                stored.review_required,
+                self.embedding_ready,
+            )?;
+            return Ok((projection, binding));
+        }
+        self.ingest_bytes(filename, expected_mime, bytes, Some(document_ref))
+            .await
     }
 
     async fn ingest_bytes(
@@ -1545,6 +1565,7 @@ impl LocalFullDocumentService {
         filename: String,
         expected_mime: String,
         bytes: Vec<u8>,
+        document_ref: Option<String>,
     ) -> Result<(DocumentProjectionResponse, OriginalBinding), String> {
         let detected_mime = xberg::detect_mime_type_from_bytes(&bytes)
             .map_err(|_| "Selected document format could not be identified".to_owned())?;
@@ -1564,7 +1585,7 @@ impl LocalFullDocumentService {
         let review_required = result.review_submitted > 0;
         let redacted = RedactedXbergDocument::from_hacienda_result(&result, 0)
             .map_err(|_| "LocalFull extraction did not produce a redacted document".to_owned())?;
-        let document_ref = opaque_reference("doc");
+        let document_ref = document_ref.unwrap_or_else(|| opaque_reference("doc"));
         let version_ref = opaque_reference("ver");
         let document = self
             .backend
@@ -2180,6 +2201,7 @@ fn document_projection(
             .map_err(|_| "Provenance projection is invalid".to_owned())?,
         review_required,
         rag_ready,
+        dossier_state_saved: None,
     })
 }
 
@@ -3804,14 +3826,72 @@ async fn pick_document(
 async fn pick_local_dossier(
     window: WebviewWindow,
     state: tauri::State<'_, LocalDossierState>,
+    documents: tauri::State<'_, LocalFullDocumentState>,
 ) -> Result<LocalDossierInventory, String> {
     require_main_window(&window)?;
     let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await else {
         return Err("Dossier selection was cancelled".to_owned());
     };
+    let _command_guard = state.serialize_commands().await;
     let (inventory, indexed) = scan_local_dossier(folder.path())?;
+    if !inventory.complete {
+        return Err(
+            "Selected dossier inventory is incomplete; the saved dossier was preserved".to_owned(),
+        );
+    }
+    persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
     state.replace(indexed)?;
     Ok(inventory)
+}
+
+#[tauri::command(rename = "restore-local-dossier")]
+async fn restore_local_dossier_command(
+    window: WebviewWindow,
+    state: tauri::State<'_, LocalDossierState>,
+    documents: tauri::State<'_, LocalFullDocumentState>,
+) -> Result<Option<LocalDossierInventory>, String> {
+    require_main_window(&window)?;
+    let _command_guard = state.serialize_commands().await;
+    let vault = documents
+        .vault
+        .as_ref()
+        .ok_or_else(|| "Durable local vault is unavailable".to_owned())?;
+    let snapshot_bytes = vault
+        .lock()
+        .await
+        .dossier_state()
+        .map_err(|_| "Saved dossier state cannot be opened".to_owned())?;
+    let Some(snapshot_bytes) = snapshot_bytes else {
+        return Ok(None);
+    };
+    let snapshot: LocalDossierSnapshot = serde_json::from_slice(&snapshot_bytes)
+        .map_err(|_| "Saved dossier state is invalid".to_owned())?;
+    let (inventory, indexed) = restore_local_dossier(snapshot)?;
+    if !inventory.complete {
+        return Ok(Some(inventory));
+    }
+    persist_local_dossier_snapshot(&documents, &indexed.snapshot()).await?;
+    state.replace(indexed)?;
+    Ok(Some(inventory))
+}
+
+async fn persist_local_dossier_snapshot(
+    documents: &LocalFullDocumentState,
+    snapshot: &LocalDossierSnapshot,
+) -> Result<(), String> {
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(snapshot)
+            .map_err(|_| "Dossier state cannot be serialized".to_owned())?,
+    );
+    let vault = documents
+        .vault
+        .as_ref()
+        .ok_or_else(|| "Durable local vault is unavailable".to_owned())?;
+    vault
+        .lock()
+        .await
+        .save_dossier_state(&bytes)
+        .map_err(|_| "Dossier state cannot be encrypted and saved".to_owned())
 }
 
 #[tauri::command(rename = "ingest-dossier-entry")]
@@ -3823,16 +3903,65 @@ async fn ingest_dossier_entry(
     request: IngestDossierEntryRequest,
 ) -> Result<DocumentProjectionResponse, String> {
     require_main_window(&window)?;
-    let (filename, file) = dossiers
-        .open_entry(&request.dossier_ref, &request.entry_ref)
-        .await?;
-    let mut service = state.service().await?;
-    let service = service
-        .as_mut()
-        .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
-    let (projection, binding) = service.ingest_open_file(filename, file).await?;
-    originals.register_original(binding);
-    Ok(projection)
+    let _command_guard = dossiers.serialize_commands().await;
+    let document_ref = dossiers.reserve_document_ref(
+        &request.dossier_ref,
+        &request.entry_ref,
+        &opaque_reference("doc"),
+    )?;
+    dossiers.update_status(&request.dossier_ref, &request.entry_ref, "processing", None)?;
+    persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await?;
+    let result = async {
+        let (filename, file, expected_fingerprint) = dossiers
+            .open_entry(&request.dossier_ref, &request.entry_ref)
+            .await?;
+        let mut service_guard = state.service().await?;
+        let service = service_guard
+            .as_mut()
+            .ok_or_else(|| "LocalFull document service is unavailable".to_owned())?;
+        service
+            .ingest_open_file(filename, file, document_ref, expected_fingerprint)
+            .await
+    }
+    .await;
+    match result {
+        Ok((mut projection, binding)) => {
+            originals.register_original(binding.clone());
+            dossiers.bind_document(
+                &request.dossier_ref,
+                &request.entry_ref,
+                &binding.document_ref,
+            )?;
+            dossiers.update_status(
+                &request.dossier_ref,
+                &request.entry_ref,
+                if projection.review_required {
+                    "needs_review"
+                } else {
+                    "ready"
+                },
+                None,
+            )?;
+            let state_saved = match dossiers.snapshot() {
+                Ok(snapshot) => persist_local_dossier_snapshot(&state, &snapshot)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            projection.dossier_state_saved = Some(state_saved);
+            Ok(projection)
+        }
+        Err(error) => {
+            dossiers.update_status(
+                &request.dossier_ref,
+                &request.entry_ref,
+                "failed",
+                Some("processing_failed"),
+            )?;
+            persist_local_dossier_snapshot(&state, &dossiers.snapshot()?).await?;
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command(rename = "publish-tokenized-workspace")]
@@ -4479,6 +4608,7 @@ fn main() {
             local_pii_status,
             pick_document,
             pick_local_dossier,
+            restore_local_dossier_command,
             ingest_dossier_entry,
             publish_tokenized_workspace,
             get_tokenized_workspace,
