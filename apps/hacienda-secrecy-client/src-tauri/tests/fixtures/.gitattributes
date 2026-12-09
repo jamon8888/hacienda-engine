@@ -1,0 +1,4 @@
+# The OCR fixtures are PDF binaries. Their cross-reference tables are fixed
+# width, so Git would otherwise read them as text and report the format's
+# own padding as trailing whitespace.
+*.pdf binary
