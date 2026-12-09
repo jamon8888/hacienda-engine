@@ -1,15 +1,17 @@
-# Intel slice of the macOS universal build. This runs on an Apple Silicon runner,
-# so CMake's default CMAKE_SYSTEM_PROCESSOR is the host's "arm64". Tesseract's
-# CMakeLists matches "arm64" case-sensitively and then sets HAVE_NEON TRUE, which
-# adds its NEON sources — but they are being compiled for x86_64, where clang
-# never defines __ARM_NEON, so each NEON file becomes an empty translation unit.
-# simddetect.cpp still references those symbols (HAVE_NEON comes from
-# config_auto.h), giving "Undefined symbols for architecture x86_64:
+# Intel slice of the macOS universal build, which runs on an Apple Silicon runner.
+#
+# CMAKE_SYSTEM_NAME must be set here: without it CMakeDetermineSystem takes the
+# "not crosscompiling" branch and overwrites CMAKE_SYSTEM_PROCESSOR with the
+# HOST's arm64, so Tesseract's arch check would select its NEON branch for an
+# x86_64 compile (HAVE_NEON TRUE, clang does not define __ARM_NEON, bodies
+# compile empty) -> "Undefined symbols for architecture x86_64:
 # tesseract::DotProductNEON / IntSimdMatrix::intSimdMatrixNEON".
 #
-# Declaring the real target processor takes Tesseract's x86 branch instead:
-# HAVE_NEON is FALSE, the NEON sources are not added, and no NEON symbol is
-# referenced. An x86 build was verified to produce zero NEON references.
+# With CMAKE_SYSTEM_NAME set, CMake leaves CMAKE_SYSTEM_PROCESSOR alone and the
+# declared x86_64 takes Tesseract's x86 branch instead: HAVE_NEON is FALSE, the
+# NEON sources are not added, and no NEON symbol is referenced. An x86 build was
+# verified to produce zero NEON references from simddetect.cpp.
+set(CMAKE_SYSTEM_NAME Darwin)
 set(CMAKE_SYSTEM_PROCESSOR x86_64 CACHE STRING "" FORCE)
 
 # Kept: baseapi.cpp uses std::filesystem::recursive_directory_iterator, whose
