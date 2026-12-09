@@ -93,7 +93,7 @@ Le contrat de topologie **existe déjà** et encode une bonne partie de la répo
 | # | Trou | Ancre |
 |---|---|---|
 | T1 | **Aucun updater, aucune vérification de signature** dans le client Tauri : `tauri-plugin-updater` et `minisign` absents du `Cargo.lock` ; les modèles sont épinglés par digest mais le binaire applicatif n’est pas protégé par une mise à jour signée. | `apps/hacienda-secrecy-client/src-tauri/Cargo.toml`, `Cargo.lock` |
-| T2 | **Aucune rotation ni récupération de clé** dans le client : `rotate`/`recover`/`backup` introuvables ; la clé est créée une fois dans le keyring, pas sauvegardée. Keychain perdu ⇒ tokens irréversibles. | `main.rs` (`OsCredentialKeyStore`) |
+| T2 | Rotation additive et sauvegarde/récupération chiffrée du jeu de clés de pseudonymisation ajoutées par #154 ; sans fichier de sauvegarde et sa phrase secrète, une perte du keyring reste irréversible. La clé distincte du coffre SQLite n’est pas incluse. | `main.rs` (`OsCredentialKeyStore`), [`154-key-rotation.md`](154-key-rotation.md) |
 | T3 | **Durabilité du coffre non prouvée** : les liaisons document/version/vault vivent en `HashMap` de session ; le rechargement après redémarrage n’est pas établi (#131 addendum). | `main.rs` (`LocalFullDocumentService`) |
 | T4 | **Pas de politique réseau/egress vérifiée** au-delà du flag `provider_send_enabled` : la « politique réseau complémentaire » de #121 n’a pas de point d’application dans le client. | `main.rs` |
 | T5 | **Audit local** : `FileAuditStore`/Postgres coexistent ; pour un dossier opposable il faut trancher ce que l’audit prouve (motif, document, token, horodatage) sans stocker de clair. Lien direct avec #122. | `hacienda_core::audit` |
@@ -107,7 +107,7 @@ Le contrat de topologie **existe déjà** et encode une bonne partie de la répo
 | Texte en clair | Mémoire éphémère (viewer ≤ 60 s, worker de redaction à l’ingestion) ; jamais indexé ni persisté en clair | Mémoire serveur scoped + viewer éphémère ; jamais indexé |
 | Coffre de pseudonymes | Coffre local chiffré (`EncryptedLocalVault`) ; clé dans keyring OS | Control plane (Postgres/coffre) ; clé derrière KMS/HSM |
 | Index RAG (LanceDB) | `LocalEmbedded`, chemin privé app data, **token-only** | `ServerTokenOnly` derrière la passerelle, **token-only**, un namespace/tenant |
-| Clés | Keyring OS ; référence `os-keychain:local-full` ; pas de sauvegarde aujourd’hui | KMS/HSM (cible #16) ; jamais en base |
+| Clés | Keyring OS ; sauvegarde pseudonymisation chiffrée explicite à chaque rotation ; clés retirées gardées en lecture. Clé du coffre SQLite séparée. | KMS/HSM (cible #16) ; jamais en base |
 | Passerelle Tauri | Gateway `Local` loopback HTTP | Gateway `AuthenticatedTenantScoped` HTTPS + tenant épinglé |
 | Hacienda Engine | In-process dans le client Tauri | Serveur autoritaire (control plane) |
 
@@ -116,7 +116,7 @@ Les cinq chemins de panne, dans cette matrice :
 | Panne | Local Full | Team On-Premise |
 |---|---|---|
 | Serveur indisponible | Sans objet (offline) ; mode dégradé** local | **Fail-closed** : pas de réhydratation, pas d’egress ; à décider si un cache token-only lecture seule est toléré |
-| Clé indisponible | Blocage ingestion + egress ; tokens existants **irrécupérables** aujourd’hui | Blocage ; clé KMS = surface de récupération à concevoir |
+| Clé indisponible | Blocage ingestion + egress ; restauration explicite seulement avec une sauvegarde chiffrée correspondante ; sans elle, tokens irrécupérables | Blocage ; clé KMS = surface de récupération à concevoir |
 | Politique absente | Doit échouer fermé (pas de défaut permissif) | Idem, au niveau passerelle |
 | Mise à jour non vérifiée | **Trou T1** : aucune signature de binaire | T1 côté client léger + T1 côté serveur |
 | Poste compromis | Non couvert (voir Option B) | Non couvert pour le poste ; partiellement borné par le serveur |
@@ -202,7 +202,7 @@ Chaque question attend une décision. Une recommandation est proposée comme poi
    *Reco : keyring pour l’ingestion, **secret utilisateur pour la réhydratation** ; sans cela, un code local lit la clé.*
 
 4. **Clé indisponible : perte de données irréversible assumée, ou sauvegarde/escrow de clé ?**
-   *Reco : aucune perte silencieuse — exiger une **sauvegarde de clé chiffrée explicite** (escrow local ou d’équipe) avant de prétendre à la durabilité (T2).*
+   *Reco : aucune perte silencieuse — exiger une **sauvegarde de clé chiffrée explicite** avant de prétendre à la récupération (T2, implémentation client décrite dans [`154-key-rotation.md`](154-key-rotation.md)).*
 
 5. **Rotation : additive (les `retired` restent révélables) ou destructive ? À quelle fréquence, déclenchée par qui ?**
    *Reco : additive, alignée sur le contrat Hacienda existant ; seuil de temps **et** révocation sur incident ; ne pas construire sur `EnvKeyResolver` (cf. #122).*
@@ -258,7 +258,7 @@ Chaque question attend une décision. Une recommandation est proposée comme poi
 
 3. **Un seul contrat de réhydratation.** Pseudonymes Hacienda stables par tenant/profil, capacité courte, éphémère, auditée, human-ward, re-dérivée de la projection token-only stockée (déjà dans `Backend::rehydrate`). Xberg `RehydrationMap` n’est admise qu’en Local Full document-local, marquée, jamais cross-document. On évite ainsi le trou « deux contrats concurrents » relevé en #122.
 
-4. **Fermer les quatre trous avant de prétendre à l’invariant.** Sans (T1) mise à jour signée, (T2) rotation/récupération de clé, (T3) durabilité du coffre, (T4) politique réseau/egress appliquée, l’invariant est un slogan. Ce sont des fermetures d’écart **indépendantes de l’arbitrage** et immédiatement planifiables.
+4. **Fermer les trous avant de prétendre à l’invariant.** T2 dispose désormais d’une rotation additive et d’une récupération pseudonymisation explicite, mais ne couvre pas la clé de coffre SQLite. T1 (mise à jour signée), T3 (durabilité du coffre) et T4 (politique réseau/egress appliquée) restent à fermer. Ces fermetures d’écart sont indépendantes de l’arbitrage.
 
 5. **Fail-closed sur les cinq chemins de panne.** Serveur indisponible, clé indisponible, politique absente, mise à jour non vérifiée : blocage, pas de fallback. Poste compromis : hors périmètre déclaré, borné par le confinement et l’éphémérité, mesuré par la preuve (#133), jamais promis.
 

@@ -29,6 +29,10 @@ h1 { margin-bottom: 0; font-size: 19px; font-weight: 600; letter-spacing: -.03em
 .document-workspace { margin-bottom: 24px; padding-bottom: 20px; border-bottom: 1px solid var(--line); }
 .document-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
 .document-actions button { padding: 7px 10px; font-size: 10px; }
+.key-lifecycle-form { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: end; }
+.key-lifecycle-form label { grid-column: 1 / -1; font-size: 12px; font-weight: 600; }
+.key-lifecycle-form input { width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; }
+.key-lifecycle-form button { min-height: 35px; padding: 7px 10px; }
 .local-search { display: grid; gap: 8px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line, #dedbd5); }
 .local-search label { font-weight: 600; }
 .local-search input { flex: 1 1 280px; min-width: 0; }
