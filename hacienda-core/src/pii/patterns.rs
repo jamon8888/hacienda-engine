@@ -5,8 +5,7 @@ use super::validators;
 
 /// The deterministic pattern set the [`RegexEngine`](super::engine::RegexEngine) compiles.
 ///
-/// Order matters: earlier patterns win when two matches overlap, because
-/// `RegexEngine::find_all` sorts by start offset and drops later overlapping spans.
+/// At the same start offset, longer matches win; declaration order breaks exact ties.
 pub fn builtin_patterns() -> Vec<PatternMeta> {
     vec![
         // Email (RFC 5322 simplified)
